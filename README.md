@@ -81,16 +81,22 @@ the way it was.
 
 ## Get started
 
-**1. Get it.** There is no release yet, so build it: with the MSVC C++ build
-tools (Visual Studio 2022 or the standalone Build Tools) and a Windows 10/11 SDK
-installed,
+**1. Get it.** Download `linkglass.exe` from the
+[latest release](https://github.com/FutureConfig/linkglass/releases/latest). That
+one file is the whole program; put it anywhere.
+
+The exe is not code-signed yet, so Windows SmartScreen will warn the first time
+you run it (*More info*, then *Run anyway*). If you would rather not trust a
+download, build it yourself: with the MSVC C++ build tools (Visual Studio 2022
+or the standalone Build Tools) and a Windows 10/11 SDK installed,
 
 ```powershell
+git clone https://github.com/FutureConfig/linkglass.git
+cd linkglass
 .\build.cmd
 ```
 
-produces `build\linkglass.exe`. That one file is the whole program; put it
-anywhere.
+produces `build\linkglass.exe`.
 
 **2. Make a key.** In UniFi Network, go to **Settings**, **Control Plane**,
 **Integrations** and choose **Create API key**.
