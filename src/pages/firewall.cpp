@@ -12,6 +12,7 @@ using net::Trial;
 int g_list = 0;            // the policies of the pair, or all of the owner's
 bool g_side = false;       // in a narrow window: trying instead of the rules
 std::string g_policy;      // the one that is picked
+bool g_reveal = false;     // it was picked on another page: the list goes to it
 End g_from, g_to;
 int g_proto = 0;           // TCP, UDP, ping
 TextField g_port;
@@ -27,9 +28,9 @@ std::vector<const net::Zone*> zones() {
   return v;
 }
 uint32_t reachColor(Reach r) { return r == Reach::All ? pal::green : r == Reach::Some ? pal::cyan : r == Reach::Nothing ? pal::badText : pal::dim; }
-const char* reachWord(Reach r) { return r == Reach::All ? "Allow" : r == Reach::Some ? "Some" : r == Reach::Nothing ? "Block" : ""; }
+const char* reachWord(Reach r) { return r == Reach::All ? "Allow" : r == Reach::Some ? "Partial" : r == Reach::Nothing ? "Block" : ""; }
 uint32_t actionColor(const std::string& a) { return a == "ALLOW" ? pal::green : pal::badText; }
-std::string actionWord(const std::string& a) { return a == "ALLOW" ? "Allow" : a == "REJECT" ? "Refuse" : "Block"; }
+std::string actionWord(const std::string& a) { return a == "ALLOW" ? "Allow" : a == "REJECT" ? "Reject" : "Block"; }
 int mineBetween(const std::string& a, const std::string& b) {
   int n = 0;
   for (const Policy& p : N->policies) n += !p.builtin && p.from.zoneId == a && p.to.zoneId == b;
@@ -45,8 +46,12 @@ std::string count(int64_t n) {
 std::pair<std::string, std::string> pairOf() {
   const std::string& id = view().id;
   if (const size_t p = id.find('>'); p != std::string::npos) return {id.substr(0, p), id.substr(p + 1)};
-  for (const Policy& p : N->policies)
-    if (p.id == id) return g_policy = id, std::pair(p.from.zoneId, p.to.zoneId);
+  if (const Policy* p = N->policy(id)) {
+    const std::pair on(p->from.zoneId, p->to.zoneId);
+    g_policy = p->id, g_list = 0, g_reveal = true;
+    pick(on.first + ">" + on.second);  // others can be picked from here
+    return on;
+  }
   const auto z = zones();
   if (z.size() < 2) return {};
   return {z[0]->id, z[1]->id};
@@ -74,14 +79,14 @@ void tryForward(const net::Forward& f) {
 float gridHigh(size_t n, float row) { return 34 + 26 + n * row + 10; }
 void grid(const R& r, const std::vector<const net::Zone*>& z, const std::pair<std::string, std::string>& on) {
   card(r, 12, col(pal::panel), col(pal::border));
-  const float tw = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::cyan), "WHO CAN REACH WHAT");
-  text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "From the left, to the top. The number is how many policies are yours.", r.w - tw - 41));
+  const float tw = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::cyan), "ZONE MATRIX");
+  text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "Sources on the left, destinations across the top. Numbers count custom policies.", r.w - tw - 41));
   const float head = std::clamp(r.w * 0.13f, 74.f, 120.f), w = (r.w - 24 - head) / z.size(), top = r.y + 60, h = (r.b() - 10 - top) / z.size();
   int hovRow = -1, hovCol = -1;
   for (size_t i = 0; i < z.size(); i++)
     for (size_t k = 0; k < z.size(); k++)
       if (hover({r.x + 12 + head + k * w, top + i * h, w, h})) hovRow = static_cast<int>(i), hovCol = static_cast<int>(k);
-  textC(r.x + 16, r.y + 46, F_SMALL, col(pal::dim), "From");
+  textC(r.x + 16, r.y + 46, F_SMALL, col(pal::dim), "Source");
   for (size_t k = 0; k < z.size(); k++) {
     const bool lit = z[k]->id == on.second || hovCol == static_cast<int>(k);
     textC(r.x + 12 + head + (k + 0.5f) * w, r.y + 46, F_SMALLB, col(lit ? pal::text : pal::dim), fit(F_SMALLB, zoneName(*N, z[k]->id), w - 6), 1);
@@ -117,8 +122,8 @@ void grid(const R& r, const std::vector<const net::Zone*>& z, const std::pair<st
         const auto v = net::between(*N, z[i]->id, z[k]->id);
         cursor(IDC_HAND);
         tip({{zoneName(*N, z[i]->id) + " to " + zoneName(*N, z[k]->id), col(pal::text), F_SMALLB},
-             {a == Reach::All ? "Everything gets through" : a == Reach::Nothing ? "Nothing gets through but answers" : "Some of it gets through", acc(color)},
-             {mine ? std::to_string(mine) + (mine == 1 ? " policy of yours, " : " policies of yours, ") + std::to_string(v.size() - mine) + " built in" : fc::plural(static_cast<long long>(v.size()), "built-in policy", "built-in policies"), col(pal::dim)}});
+             {a == Reach::All ? "All traffic allowed" : a == Reach::Nothing ? "Blocked, except return traffic" : "Some traffic allowed", acc(color)},
+             {mine ? std::to_string(mine) + (mine == 1 ? " custom policy, " : " custom policies, ") + std::to_string(v.size() - mine) + " built-in" : fc::plural(static_cast<long long>(v.size()), "built-in policy", "built-in policies"), col(pal::dim)}});
       }
       if (clicked(c)) pickPair(z[i]->id, z[k]->id);
     }
@@ -131,15 +136,15 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
   card(r, 12, col(pal::panel), col(pal::border));
   float sw = 0;
   if (show == Show::Either) {
-    const std::vector<std::string> names = {"This pair", "All of yours"};
+    const std::vector<std::string> names = {"Selected Zones", "All Custom"};
     sw = segmentedW(names);
     const int hit = segmented(r.r() - 12 - sw, r.y + 5, names, g_list);
     if (hit >= 0) g_list = hit, g_table.scroll = {}, dirty(2);
   }
   const bool mine = show == Show::Mine || (show == Show::Either && g_list);
-  const std::string title = mine ? "YOUR POLICIES" : fc::upper(zoneName(*N, on.first)) + " TO " + fc::upper(zoneName(*N, on.second));
+  const std::string title = mine ? "CUSTOM POLICIES" : fc::upper(zoneName(*N, on.first)) + " TO " + fc::upper(zoneName(*N, on.second));
   const float tw = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::blue), fit(F_CAPS, title, r.w - sw - 50));
-  if (r.w - sw - tw > 200) text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, mine ? "Click one to see its pair." : "Read from the top. The first one that matches decides.", r.w - sw - tw - 60));
+  if (r.w - sw - tw > 200) text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, mine ? "Click a policy to select its zones." : "Evaluated from the top. The first match applies.", r.w - sw - tw - 60));
 
   std::vector<const Policy*> v;
   if (mine) {
@@ -152,16 +157,16 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
 
   Table& t = show == Show::Mine ? g_mine : g_table;
   t.sort = -1;
-  if (mine) t.cols = {{"Between", 24}, {"Policy", 28}, {"Matches", 26}, {"Then", 10}, {"Matched", 12, 2}};
-  else t.cols = {{"", 5}, {"Policy", 33}, {"Matches", 35}, {"Then", 12}, {"Matched", 15, 2}};
+  if (mine) t.cols = {{"Zones", 24}, {"Policy", 28}, {"Match", 26}, {"Action", 10}, {"Hits", 12, 2}};
+  else t.cols = {{"", 5}, {"Policy", 33}, {"Match", 35}, {"Action", 12}, {"Hits", 15, 2}};
   t.head({r.x + 8, r.y + 34, r.w - 24, 24});
   t.sort = -1;
   const R list{r.x + 8, r.y + 59, r.w - 12, r.h - 66};
   if (v.empty()) {
-    if (untold(list, "policies", "its policies")) return;
-    if (mine) return empty(list, "You haven't written any", "Everything between the zones is decided by the policies that came with the gateway.");
+    if (untold(list, "policies", "policies")) return;
+    if (mine) return empty(list, "No custom policies", "Only the built-in policies apply.");
     const Reach a = net::reach(*N, on.first, on.second);
-    return empty(list, a == Reach::Never ? "Nothing to decide" : std::string("No policy, so the gateway's own rule: ") + reachWord(a), "");
+    return empty(list, a == Reach::Never ? "No policies" : std::string("No policies. Default action: ") + reachWord(a), "");
   }
   const bool fallback = !mine && std::none_of(v.begin(), v.end(), [](const Policy* p) { return net::catchesAll(*p); });
   const int picked = [&] {
@@ -169,13 +174,17 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
       if (v[i]->id == g_policy) return static_cast<int>(i);
     return -1;
   }();
+  if (g_reveal && show != Show::Mine) {
+    g_reveal = false;
+    if (picked >= 0) scrollTo(t.scroll, picked * 25.f, 29, list.h);
+  }
   const int rows = static_cast<int>(v.size()) + fallback;
   const int row = t.rows(list, rows, 25, picked, [&](int i, const R& row0, bool hov) {
     const R w{row0.x, row0.y, row0.w - 12, row0.h};
     if (i >= static_cast<int>(v.size())) {
       const Reach a = net::reach(*N, on.first, on.second);
-      t.put(w, 1, "Built in", col(pal::dim));
-      t.put(w, 2, "anything else", col(pal::dim));
+      t.put(w, 1, "Default", col(pal::dim));
+      t.put(w, 2, "All other traffic", col(pal::dim));
       if (a == Reach::All || a == Reach::Nothing) t.put(w, 3, reachWord(a), fade(col(reachColor(a)), 0.7f));
       return;
     }
@@ -184,16 +193,16 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
     if (mine) t.put(w, 0, zoneName(*N, p.from.zoneId) + " to " + zoneName(*N, p.to.zoneId), col(pal::text3));
     else t.put(w, 0, std::to_string(i + 1), col(pal::soft));
     const R b = t.cell(w, 1);
-    const std::string tag = !p.on ? "off" : unread ? "never read" : "";
+    const std::string tag = !p.on ? "Disabled" : unread ? "Shadowed" : "";
     const float gw = tag.empty() ? 0 : textW(F_NOTE, tag) + 8, nw = textC(b.x + 8, b.cy(), p.builtin ? F_BODY : F_BOLD, i == picked ? acc(pal::cyan) : col(quiet ? pal::dim : p.builtin ? pal::text3 : pal::text), fit(p.builtin ? F_BODY : F_BOLD, p.name.empty() ? "Unnamed" : p.name, b.w - 14 - gw));
     if (!tag.empty()) textC(b.x + 16 + nw, b.cy(), F_NOTE, col(pal::soft), tag);
     t.put(w, 2, net::describe(*N, p), col(quiet ? pal::dim : pal::text3));
     t.put(w, 3, actionWord(p.action), quiet ? fade(col(actionColor(p.action)), 0.6f) : p.action == "ALLOW" ? acc(actionColor(p.action)) : col(actionColor(p.action)));
-    if (p.hits >= 0) t.put(w, 4, p.hits ? count(p.hits) : "never", col(p.hits && !quiet ? pal::text3 : pal::dim));
+    if (p.hits >= 0) t.put(w, 4, count(p.hits), col(p.hits && !quiet ? pal::text3 : pal::dim));
     if (hov) {
       std::vector<TipLine> l = {{p.name.empty() ? "Unnamed" : p.name, col(pal::text), F_SMALLB}, {actionWord(p.action) + ": " + net::describe(*N, p), col(pal::text3)}};
-      if (p.lastHit > 0) l.push_back({"Last matched " + fc::agoOf(p.lastHit), col(pal::dim)});
-      if (unread) l.push_back({"The policies above it already decide about all of this", col(pal::warn)});
+      if (p.lastHit > 0) l.push_back({"Last hit " + fc::agoOf(p.lastHit), col(pal::dim)});
+      if (unread) l.push_back({"Earlier policies already match all of this traffic", col(pal::warn)});
       tip(l);
     }
   });
@@ -221,27 +230,33 @@ std::vector<Fact> policyFacts(const Policy& p) {
       const net::Network* w = m.what == net::Match::Networks ? N->network(s) : nullptr;
       v.push_back(c ? nameOf(*c) : w ? w->name : s);
     }
-    return (m.not_ ? "all but " : "") + fc::listOf(v);
+    return (m.not_ ? "all except " : "") + fc::listOf(v);
   };
-  f.push_back({"Then", p.action == "ALLOW" ? "let it through" : p.action == "REJECT" ? "refuse, and say so" : "drop it", p.action == "ALLOW" ? pal::green : pal::badText});
-  f.push_back({"From", zoneName(*N, p.from.zoneId), pal::text, std::nullopt});
-  if (p.from.what != net::Match::Any) f.push_back({"Only from", p.from.values.empty() ? "a saved list" : end(p.from)});
-  f.push_back({"To", zoneName(*N, p.to.zoneId)});
-  if (p.to.what != net::Match::Any) f.push_back({"Only to", p.to.values.empty() ? "a saved list" : end(p.to)});
-  f.push_back({"Matches", net::describe(*N, p)});
-  if (p.ip != "BOTH") f.push_back({"Only for", p.ip == "IPV6" ? "IPv6" : "IPv4"});
-  if (!p.schedule.empty()) f.push_back({"When", "at set times"});
-  if (p.log) f.push_back({"Writes to the log", "yes"});
-  if (p.hits >= 0) f.push_back({"Matched", p.hits ? count(p.hits) + (p.hits == 1 ? " time" : " times") : "never"});
-  if (p.lastHit > 0) f.push_back({"Last matched", fc::agoOf(p.lastHit)});
-  f.push_back({"Written by", p.builtin ? "the gateway" : "you"});
-  if (!p.on) f.push_back({"State", "turned off", pal::warn});
+  f.push_back({"Action", actionWord(p.action), p.action == "ALLOW" ? pal::green : pal::badText});
+  f.push_back({"Source Zone", zoneName(*N, p.from.zoneId), pal::text, std::nullopt});
+  if (p.from.what != net::Match::Any) f.push_back({"Source", p.from.values.empty() ? "Matching list" : end(p.from)});
+  if (!p.from.macs.empty()) f.push_back({"Source MAC Address", fc::listOf(p.from.macs)});
+  f.push_back({"Destination Zone", zoneName(*N, p.to.zoneId)});
+  if (p.to.what != net::Match::Any) f.push_back({"Destination", p.to.values.empty() ? "Matching list" : end(p.to)});
+  f.push_back({"Match", net::describe(*N, p)});
+  if (p.ip != "BOTH") f.push_back({"IP Version", p.ip == "IPV6" ? "IPv6" : "IPv4"});
+  if (!p.schedule.empty()) f.push_back({"Schedule", "At set times"});
+  if (p.hits >= 0) f.push_back({"Hits", count(p.hits)});
+  if (p.lastHit > 0) f.push_back({"Last Hit", fc::agoOf(p.lastHit)});
+  f.push_back({"Type", p.builtin ? "Built-in" : "Custom"});
+  auto set = [&](const char* name, bool on, net::Change::Kind k) {
+    f.push_back({name, "", pal::text});
+    f.back().change = net::Change{k, p.id, 0, !on};
+  };
+  set("Enabled", p.on, net::Change::Policy);
+  set("Logging", p.log, net::Change::Logging);
+  if (p.canReport) set("Flow Reporting", p.reports, net::Change::Reporting);
   return f;
 }
 
 // ---- trying a connection ------------------------------------------------------------------------------------------
 std::string endName(End e) {
-  if (e.kind == End::Client && e.id.empty()) return "Pick one";
+  if (e.kind == End::Client && e.id.empty()) return "Select";
   net::resolve(*N, e);
   return e.name.empty() ? e.id : e.name;
 }
@@ -256,8 +271,8 @@ std::vector<Choice> ends(const std::string& typed) {
   std::vector<Choice> v;
   const std::string q = fc::lower(typed);
   auto fits = [&](const std::string& s) { return q.empty() || fc::lower(s).find(q) != std::string::npos; };
-  if (fits("internet anywhere")) v.push_back({"internet", "Internet", "anywhere outside", I_GLOBE, acc(pal::down)});
-  if (fits("gateway " + (N->gateway() ? N->gateway()->name : ""))) v.push_back({"gateway", N->gateway() ? N->gateway()->name : "Gateway", "the gateway itself", I_GATEWAY, acc(pal::cyan)});
+  if (fits("internet anywhere")) v.push_back({"internet", "Internet", "Any external address", I_GLOBE, acc(pal::down)});
+  if (fits("gateway " + (N->gateway() ? N->gateway()->name : ""))) v.push_back({"gateway", N->gateway() ? N->gateway()->name : "Gateway", "This gateway", I_GATEWAY, acc(pal::cyan)});
   std::vector<const net::Client*> c;
   for (const net::Client& x : N->clients)
     if (fits(nameOf(x) + " " + x.ip + " " + x.host + " " + (N->network(x.networkId) ? N->network(x.networkId)->name : ""))) c.push_back(&x);
@@ -286,7 +301,7 @@ void endField(const R& r, const char* label, End& e, bool source) {
   textC(f.x + 30, f.cy(), F_BODY, col(pal::text), fit(F_BODY, endName(e), f.w - 52));
   icon("M4.5 6.500l3.500 3.500 3.500-3.500", f.r() - 20, f.cy() - 7, 14, col(pal::soft), 1.4f);
   if (hov) cursor(IDC_HAND);
-  if (clicked(f)) choose(f, "Name or address", ends, [source](const std::string& key) {
+  if (clicked(f)) choose(f, "Name or IP address", ends, [source](const std::string& key) {
     (source ? g_from : g_to) = endOf(key);
     follow();
   });
@@ -346,7 +361,7 @@ float trial(const R& at, float least, bool draw) {
   if (key_ != of) {
     of = key_;
     t = net::tryConnection(*N, g_from, g_to, g_proto == 0 ? "tcp" : g_proto == 1 ? "udp" : "icmp", port);
-    if (g_proto < 2 && !port) t = {}, t.verdict = "Which port?";
+    if (g_proto < 2 && !port) t = {}, t.verdict = "Enter a port.";
   }
   constexpr float kStep = 21;
   const float vh = para({0, 0, at.w - 32, 0}, F_BOLD, col(0), t.verdict, 20, false);
@@ -357,12 +372,12 @@ float trial(const R& at, float least, bool draw) {
   const R r{at.x, at.y, at.w, h};
   const uint32_t hue = t.answer == Trial::Allowed ? pal::green : t.answer == Trial::Blocked ? pal::bad : t.answer == Trial::Direct ? pal::cyan : pal::border;
   card(r, 12, col(pal::panel), t.answer == Trial::Unknown ? col(pal::border) : acc(hue, 0.4f));
-  const float tw = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::cyan), "TRY A CONNECTION");
-  text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "Nothing is sent. It reads the rules.", r.w - tw - 41));
+  const float tw = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::cyan), "CONNECTION TEST");
+  text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "Simulated. No traffic is sent.", r.w - tw - 41));
   float y = r.y + 36;
   const float half = (r.w - 32 - 10) / 2;
-  endField({r.x + 16, y, half, 52}, "From", g_from, true);
-  endField({r.x + 26 + half, y, half, 52}, "To", g_to, false);
+  endField({r.x + 16, y, half, 52}, "Source", g_from, true);
+  endField({r.x + 26 + half, y, half, 52}, "Destination", g_to, false);
   y += 62;
   const int hit = segmented(r.x + 16, y + 3, kProtos, g_proto);
   if (hit >= 0) g_proto = hit, dirty(2);
@@ -381,7 +396,7 @@ float trial(const R& at, float least, bool draw) {
   y += 76;
   para({r.x + 16, y, r.w - 32, vh}, F_BOLD, t.answer == Trial::Allowed ? acc(pal::green) : t.answer == Trial::Blocked ? col(pal::badText) : t.answer == Trial::Direct ? acc(pal::cyan) : col(pal::text2), t.verdict, 20);
   y += vh + 8;
-  if (skipped) textC(r.x + 37, y + kStep / 2, F_BODY, col(pal::dim), fc::plural(static_cast<long long>(skipped), "earlier policy", "earlier policies") + " passed over"), y += kStep;
+  if (skipped) textC(r.x + 37, y + kStep / 2, F_BODY, col(pal::dim), fc::plural(static_cast<long long>(skipped), "earlier policy", "earlier policies") + " skipped"), y += kStep;
   for (size_t i = skipped; i < t.steps.size(); i++) {
     const Trial::Step& s = t.steps[i];
     const Color c = s.mark == 1 ? acc(pal::green) : s.mark == 2 ? col(pal::badText) : s.mark == 3 ? acc(pal::warn) : col(pal::dim);
@@ -396,7 +411,7 @@ float trial(const R& at, float least, bool draw) {
     else if (link(r.x + 37, cy - lineH(F_BODY) / 2, F_BODY, line_, col(s.mark ? pal::text : pal::dim))) follow(), g_policy = s.policy, dirty(2);
     y += kStep;
   }
-  if (t.maybe) para({r.x + 16, y + 6, r.w - 32, 40}, F_SMALL, col(pal::dim), "A policy marked ? depends on something that can't be told from here, like a saved list or the time.", 17);
+  if (t.maybe) para({r.x + 16, y + 6, r.w - 32, 40}, F_SMALL, col(pal::dim), "A policy marked ? depends on a condition that can't be checked here, such as a matching list or a schedule.", 17);
   return at.y + h;
 }
 
@@ -407,10 +422,10 @@ float forwards(const R& at, float least, bool draw) {
   const float h = std::max(least, 36 + (v.empty() ? 64 : v.size() * kRow) + 10);
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "PORT FORWARDS", pal::orange, v.empty() ? "" : "Open to the internet. Click one to try it.");
+  panel(r, "PORT FORWARDS", pal::orange, v.empty() ? "" : "Open to the internet. Click to test.");
   if (v.empty()) {
     const R room{r.x, r.y + 30, r.w, r.h - 30};
-    if (!untold(room, "forwards", "its port forwards")) empty(room, "None", "The gateway passes no port on to a device here.");
+    if (!untold(room, "forwards", "port forwards")) empty(room, "No port forwards", "");
     return at.y + h;
   }
   float y = r.y + 36;
@@ -419,22 +434,16 @@ float forwards(const R& at, float least, bool draw) {
     y += kRow;
     const bool hov = hover(row);
     if (hov) rfill(row, 6, col(pal::row)), cursor(IDC_HAND);
-    std::string to = f.to;
-    for (const net::Client& c : N->clients)
-      if (c.ip == f.to || c.fixedIp == f.to) {
-        to = nameOf(c);
-        break;
-      }
-    std::string proto = f.proto == "tcp_udp" ? "TCP and UDP" : fc::upper(f.proto);
+    std::string proto = f.proto == "tcp_udp" ? "TCP/UDP" : fc::upper(f.proto);
     const float w = text(r.r() - 16, row.y + 4, F_BODY, col(f.on ? pal::text2 : pal::dim), proto + " " + net::portsText(f.port), 2);
     text(r.x + 16, row.y + 4, F_BOLD, col(f.on ? pal::text : pal::dim), fit(F_BOLD, f.name.empty() ? "Unnamed" : f.name, r.w - w - 44));
-    std::string about = "to " + to + (f.toPort.empty() || f.toPort == f.port ? "" : ", port " + net::portsText(f.toPort));
-    if (!f.on) about += ", turned off";
-    else if (f.from != "any" && !f.from.empty()) about += ", only from " + f.from;
-    const float bw = f.bytes > 1e5 ? text(r.r() - 16, row.y + 22, F_SMALL, col(pal::dim), amount(f.bytes) + " in", 2) : 0;
+    std::string about = "to " + net::whoHas(*N, f.to) + (f.toPort.empty() || f.toPort == f.port ? "" : ", port " + net::portsText(f.toPort));
+    if (!f.on) about += ", disabled";
+    else if (f.from != "any" && !f.from.empty()) about += ", source " + f.from;
+    const float bw = f.bytes > 1e5 ? text(r.r() - 16, row.y + 22, F_SMALL, col(pal::dim), amount(f.bytes) + " received", 2) : 0;
     const float aw = text(r.x + 16, row.y + 22, F_SMALL, col(pal::dim), fit(F_SMALL, about, r.w - 44 - bw));
-    if (f.upnp && r.w - aw - bw > 200) text(r.x + 24 + aw, row.y + 22, F_SMALL, acc(pal::warn), fit(F_SMALL, "it opened this itself", r.w - aw - bw - 52));
-    if (hov) tip({{(f.name.empty() ? "Unnamed" : f.name) + (f.on ? "" : ", turned off"), col(pal::text), F_SMALLB}, {proto + " " + net::portsText(f.port) + " " + about, col(pal::text3)}, {f.upnp ? "The device asked the gateway for this over UPnP" : "Written by you", col(f.upnp ? pal::warn : pal::dim)}});
+    if (f.upnp && r.w - aw - bw > 200) text(r.x + 24 + aw, row.y + 22, F_SMALL, acc(pal::warn), fit(F_SMALL, "Opened by UPnP", r.w - aw - bw - 52));
+    if (hov) tip({{(f.name.empty() ? "Unnamed" : f.name) + (f.on ? "" : " (disabled)"), col(pal::text), F_SMALLB}, {proto + " " + net::portsText(f.port) + " " + about, col(pal::text3)}, {f.upnp ? "Opened by the device using UPnP" : "Created manually", col(f.upnp ? pal::warn : pal::dim)}});
     if (clicked(row)) tryForward(f);
   }
   return at.y + h;
@@ -446,7 +455,7 @@ void side(const R& r, bool withForwards) {
     if (x.id == g_policy) p = &x;
   auto parts = [&](float y, bool draw) {
     const float top = y;
-    if (p) y = factPanel({r.x, y, r.w, 0}, fit(F_CAPS, fc::upper(p->name.empty() ? "This policy" : p->name), r.w - 32), pal::blue, "", policyFacts(*p), draw) + kGap;
+    if (p) y = factPanel({r.x, y, r.w, 0}, fit(F_CAPS, fc::upper(p->name.empty() ? "Policy" : p->name), r.w - 32), pal::blue, "", policyFacts(*p), draw) + kGap;
     return trial({r.x, y, r.w, 0}, withForwards || !draw ? 0 : r.h - (y - top), draw) + (withForwards ? kGap : 0);
   };
   const float top = parts(0, false), need = top + (withForwards ? forwards({0, 0, r.w, 0}, 0, false) : 0);
@@ -462,12 +471,12 @@ void side(const R& r, bool withForwards) {
 void firewallPage(const R& page) {
   int mine = 0;
   for (const Policy& p : N->policies) mine += !p.builtin;
-  const R a = header(page, "Firewall", {counted("zones", N->zones.size(), "zone", "zones"), counted("policies", mine, "policy of yours", "policies of yours"), N->told("policies") ? std::to_string(N->policies.size() - mine) + " built in" : "", counted("forwards", N->forwards.size(), "port forward", "port forwards")});
+  const R a = header(page, "Firewall", {counted("zones", N->zones.size(), "zone", "zones"), counted("policies", mine, "custom policy", "custom policies"), N->told("policies") ? std::to_string(N->policies.size() - mine) + " built-in" : "", counted("forwards", N->forwards.size(), "port forward", "port forwards")});
   const auto z = zones();
   if (z.size() < 2) {
     card(a, 12, col(pal::panel), col(pal::border));
     const bool failed = N->told("zones") || N->missing.count("zones");
-    return empty(a, failed ? "This console doesn't list its zones" : "Reading the rules", failed ? "The app shows the zone-based firewall that came with UniFi Network 9. This console may still use the older rules." : "");
+    return empty(a, failed ? "This console doesn't provide firewall zones" : "Loading firewall policies", failed ? "Zone-based policies need UniFi Network 9 or later. This console may still use the older firewall rules." : "");
   }
   static bool started = false;
   if (!started) {  // something worth seeing to begin with: a forward, or this PC from outside
@@ -486,7 +495,7 @@ void firewallPage(const R& page) {
   const float sw = a.w > 1900 ? 420.f : 352.f;
   R left = a;
   if (a.w < 900) {
-    const std::vector<std::string> tabs = {"Rules", "Try and forwards"};
+    const std::vector<std::string> tabs = {"Policies", "Test and Forwards"};
     const float w = segmentedW(tabs);
     const int hit = segmented(a.r() - w, a.y, tabs, g_side);
     if (hit >= 0) g_side = hit != 0;

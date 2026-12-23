@@ -18,17 +18,18 @@ struct Call {
   std::string cert;
   bool shut = false;       // closed before anything was sent
   bool wrong = false;      // because it showed another certificate
+  bool through = false;    // let through: from here on it may have been sent
 };
 
 std::string inWords(DWORD e) {
   switch (e) {
-    case ERROR_WINHTTP_TIMEOUT: return "It did not answer in time";
-    case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "There is no device with that name on this network";
-    case ERROR_WINHTTP_CANNOT_CONNECT: return "Nothing answered at that address";
-    case ERROR_WINHTTP_CONNECTION_ERROR: return "The connection was cut off";
-    case ERROR_WINHTTP_SECURE_FAILURE: return "No secure connection could be made";
-    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: return "The answer made no sense";
-    case ERROR_WINHTTP_OPERATION_CANCELLED: return "Given up";
+    case ERROR_WINHTTP_TIMEOUT: return "The connection timed out";
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "The hostname wasn't found";
+    case ERROR_WINHTTP_CANNOT_CONNECT: return "No response from this address";
+    case ERROR_WINHTTP_CONNECTION_ERROR: return "The connection was closed";
+    case ERROR_WINHTTP_SECURE_FAILURE: return "A secure connection couldn't be established";
+    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: return "Invalid response";
+    case ERROR_WINHTTP_OPERATION_CANCELLED: return "Cancelled";
     default: return fmt("Windows error %lu", e);
   }
 }
@@ -49,6 +50,8 @@ void CALLBACK HttpsReader::onStatus(HINTERNET h, DWORD_PTR ctx, DWORD status, vo
     c.shut = true;
     c.wrong = !c.cert.empty();  // without one there is no telling who it is, only that it gets nothing
     c.reader->close(h);
+  } else {
+    c.through = true;
   }
 }
 /** Closes a request once, whoever gets to it first. */
@@ -91,21 +94,63 @@ void HttpsReader::secret(const std::string& header, const std::string& value) {
   wipe(value_);
   value_ = value;
 }
-HttpReply HttpsReader::get(const std::string& path, int timeoutMs) { return read(path, timeoutMs, Keyed); }
-HttpReply HttpsReader::look(const std::string& path, int timeoutMs) { return read(path, timeoutMs, Look); }
+HttpReply HttpsReader::get(const std::string& path, int timeoutMs) { return send(L"GET", path, {}, timeoutMs, Keyed); }
+HttpReply HttpsReader::look(const std::string& path, int timeoutMs) { return send(L"GET", path, {}, timeoutMs, Look); }
+void HttpsReader::questions(std::vector<std::string> paths) { questions_ = std::move(paths); }
+HttpReply HttpsReader::ask(const std::string& path, const std::string& body, int timeoutMs) {
+  if (std::find(questions_.begin(), questions_.end(), path) != questions_.end()) return send(L"POST", path, body, timeoutMs, Keyed);
+  HttpReply no;
+  no.error = "Not a read-only query";
+  return no;
+}
 std::string HttpsReader::trusted(const std::string& path, int timeoutMs) {
   // With a connection of its own: one that is open already was let through without being judged.
   HttpsReader fresh(host_, port_);
-  const HttpReply r = fresh.read(path, timeoutMs, Strict);
+  const HttpReply r = fresh.send(L"GET", path, {}, timeoutMs, Strict);
   return r.status ? r.cert : std::string();
 }
 
-HttpReply HttpsReader::read(const std::string& path, int timeoutMs, Mode mode) {
+HttpsWriter::~HttpsWriter() { wipe(value_); }
+void HttpsWriter::pin(const std::string& certSha256) {
+  std::lock_guard<std::mutex> lk(mu_);
+  pin_ = certSha256;
+}
+void HttpsWriter::secret(const std::string& header, const std::string& value) {
+  std::lock_guard<std::mutex> lk(mu_);
+  header_ = header;
+  wipe(value_);
+  value_ = value;
+}
+HttpReply HttpsWriter::send(Method m, const std::string& path, const std::string& body, int timeoutMs) {
+  static const wchar_t* const names[] = {L"POST", L"PUT", L"PATCH", L"DELETE"};
+  // A connection left open from before may have been closed by the server, and then WinHTTP sends again on its own.
+  // A new one leaves no doubt that a change goes out once.
+  HttpsReader fresh(host_, port_);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (off_) fresh.off_ = true;
+    fresh.pin(pin_);
+    fresh.secret(header_, value_);
+    open_ = &fresh;
+  }
+  const HttpReply r = fresh.send(names[m], path, body, timeoutMs, HttpsReader::Keyed, true);
+  std::lock_guard<std::mutex> lk(mu_);
+  open_ = nullptr;
+  return r;
+}
+void HttpsWriter::cancel() {
+  std::lock_guard<std::mutex> lk(mu_);
+  off_ = true;
+  if (open_) open_->cancel();
+}
+
+HttpReply HttpsReader::send(const wchar_t* method, const std::string& path, std::string_view body, int timeoutMs, Mode mode, bool once) {
   HttpReply out;
   const double t0 = nowSec();
   Call call;
   call.reader = this;
   std::wstring headers = L"Accept: application/json\r\n";
+  if (!body.empty()) headers += L"Content-Type: application/json\r\n";
   if (mode == Keyed) {
     std::lock_guard<std::mutex> lk(mu_);
     call.pin = pin_;
@@ -117,15 +162,16 @@ HttpReply HttpsReader::read(const std::string& path, int timeoutMs, Mode mode) {
     out.body.clear();
     out.code = e;
     out.wrongCert = call.wrong;
-    out.error = call.wrong ? "It shows a different certificate from before" : inWords(e);
+    out.sent = call.through;
+    out.error = call.wrong ? "The certificate has changed" : inWords(e);
     out.cert = call.cert;
     out.ms = (nowSec() - t0) * 1000;
     SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
     return out;
   };
   if (!connect_) return fail(GetLastError());
-  // The one place a request is opened, and it says GET.
-  HINTERNET r = WinHttpOpenRequest(connect_, L"GET", wide(path).c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+  // The one place a request is opened. What may be sent with which method is decided by the functions above.
+  HINTERNET r = WinHttpOpenRequest(connect_, method, wide(path).c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
   if (!r) return fail(GetLastError());
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -138,7 +184,7 @@ HttpReply HttpsReader::read(const std::string& path, int timeoutMs, Mode mode) {
                    SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
     WinHttpSetOption(r, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof ignore);
   }
-  DWORD off = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+  DWORD off = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | (once ? WINHTTP_DISABLE_KEEP_ALIVE : 0);
   WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off);
   WinHttpSetTimeouts(r, std::min(timeoutMs, 4000), std::min(timeoutMs, 4000), std::min(timeoutMs, 5000), timeoutMs);
   if (WinHttpSetStatusCallback(r, onStatus, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
@@ -146,7 +192,8 @@ HttpReply HttpsReader::read(const std::string& path, int timeoutMs, Mode mode) {
     close(r);
     return fail(e);
   }
-  BOOL sent = WinHttpSendRequest(r, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, reinterpret_cast<DWORD_PTR>(&call));
+  BOOL sent = WinHttpSendRequest(r, headers.c_str(), static_cast<DWORD>(headers.size()), body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()),
+                                 reinterpret_cast<DWORD_PTR>(&call));
   DWORD e = sent ? 0 : GetLastError();
   if (call.shut) return fail(ERROR_WINHTTP_SECURE_FAILURE);  // the callback has closed the handle
   if (!sent || !WinHttpReceiveResponse(r, nullptr)) {
@@ -178,6 +225,7 @@ HttpReply HttpsReader::read(const std::string& path, int timeoutMs, Mode mode) {
   close(r);
   SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
   out.status = static_cast<int>(status);
+  out.sent = true;
   out.cert = call.cert;
   out.ms = (nowSec() - t0) * 1000;
   return out;

@@ -1,12 +1,15 @@
 #pragma once
 // Keeps the picture of the network up to date. A few threads ask the console for one part at a time, each part as
-// often as it changes, and every answer makes a new Net. Nothing here can change the network: a Source can only
-// be read from.
+// often as it changes, and every answer makes a new Net. Changes go the other way, one at a time and only when the
+// person has confirmed them: see change.h for everything that can be changed.
 #include <condition_variable>
+#include <set>
 #include <thread>
 
+#include "change.h"
 #include "http.h"
 #include "model.h"
+#include "past.h"
 
 namespace net {
 
@@ -26,7 +29,7 @@ struct AirSample {  // percent of a radio's air time
 
 /** Something the app noticed by comparing two moments. */
 struct Happening {
-  enum Kind : uint8_t { Join, Leave, Move, Speed, Gear, Line, Software, Fresh };
+  enum Kind : uint8_t { Join, Leave, Move, Speed, Gear, Line, Software, Fresh, Changed };
   double t = 0;
   Kind kind = Join;
   int weight = 0;   // 1 worth a look, 2 something broke, 3 it works again
@@ -59,7 +62,13 @@ class Source {
  public:
   virtual ~Source() = default;
   virtual fc::HttpReply get(const std::string& path, int timeoutMs) = 0;
+  /** A search, which is asked with POST because its filter goes in the body. */
+  virtual fc::HttpReply ask(const std::string& path, const std::string& body, int timeoutMs) = 0;
+  /** Changes something. Only change.cpp calls this. */
+  virtual fc::HttpReply send(fc::HttpsWriter::Method m, const std::string& path, const std::string& body) = 0;
   virtual bool demo() const { return false; }
+  /** The address it is reached at. */
+  virtual std::string address() const { return ""; }
   /** Lets go of every question still open. Nothing is asked after this. */
   virtual void cancel() {}
   /** What happened before the app was opened, if the source can tell. */
@@ -69,6 +78,16 @@ std::unique_ptr<Source> demoSource();
 std::unique_ptr<Source> consoleSource(const std::string& host, int port, const std::string& cert, const std::string& key);
 /** The same answers, with stand-ins for every name and address. */
 std::unique_ptr<Source> maskedSource(std::unique_ptr<Source> inner);
+
+/** A change that is under way, or the last one. */
+struct Changing {
+  Change what;
+  enum Phase : uint8_t { Sending, Waiting, Done, Failed, Unsure } phase = Sending;  // Waiting: accepted, but not in the console's data yet
+  std::string text;
+  double at = 0;
+  bool works = true;  // false: it was applied, and doesn't do what it was for
+  std::string noted;  // what was done, as the log has it. A client's name in it is the one it had before
+};
 
 struct Link {  // how it is going with the console
   enum Phase : uint8_t { Connecting, Live, Trouble, Refused, WrongCert } phase = Connecting;
@@ -95,6 +114,11 @@ class Live {
   void want(const char* part, double every);
   /** Ask for everything again now. */
   void refresh();
+  /** Changes something on the console. One at a time: false, and nothing done, while another is under way. */
+  bool change(const Change& c);
+  std::shared_ptr<const Changing> changing() const;
+  /** What the console remembers: usage and flows. */
+  std::unique_ptr<Past> past;
 
   // The last hours, oldest first, starting with the sample just before `from`.
   std::vector<LineSample> internet(double from) const;
@@ -109,6 +133,8 @@ class Live {
 
   /** How long a computer's cable has to stay slower before that counts, in seconds. */
   static inline double patience = 600;
+  /** How long the console gets to show a change it accepted, in seconds. */
+  static inline double settling = 15;
 
  private:
   struct Job {
@@ -119,10 +145,12 @@ class Live {
     bool core = false;      // without it there is no picture
     bool onDemand = false;  // only while a page wants it
     double due = 0, wantedUntil = 0, wantedEvery = 0;
+    double asked = 0;  // when it was, for what is known now
     bool busy = false;
     int fails = 0;
   };
   void work();
+  void hand();
   void took(Job& j, const fc::HttpReply& r, const fc::JsonDoc& doc, double asked);
   void failed(Job& j, const fc::HttpReply& r, bool nonsense);
   void phase(Link::Phase p, const std::string& text);
@@ -145,6 +173,7 @@ class Live {
   std::vector<Job> jobs_;
   std::shared_ptr<const Net> net_;
   std::shared_ptr<const std::vector<Happening>> log_;
+  std::shared_ptr<const Changing> changing_;
   Link link_;
   History past_;
   bool caughtUp_ = false;

@@ -8,11 +8,12 @@ std::string g_dev;       // the device the picks below belong to
 std::set<int> g_picked;  // its picked ports
 int g_show = 0;          // what the sockets say: speed, network, PoE, traffic
 int g_span = 0;
-bool g_all = false;      // list the ports with nothing in them as well
+int g_list = 0;          // the ports with something in them, all of them, or the SFP modules
 bool g_side = false;     // in a narrow window: the details instead of the ports
 Scroll g_sideScroll;
-Table g_ports{0, false, {}, {{"Port", 8.5f}, {"Plugged in", 24}, {"Network", 16}, {"Speed", 14}, {"PoE", 9, 2, true}, {"Down", 12, 2, true}, {"Up", 12, 2, true}, {"Errors", 9, 2, true}}, {}};
-Table g_onAp{2, false, {}, {{"Name", 27}, {"Band", 12}, {"Signal", 17}, {"Radio speed", 17}, {"Sent twice", 11, 2, true}, {"Down", 12, 2, true}, {"Up", 12, 2, true}}, {}};
+Table g_ports{0, false, {}, {{"Port", 8.5f}, {"Connected Device", 24}, {"Network", 16}, {"Speed", 14}, {"PoE", 9, 2, true}, {"Down", 12, 2, true}, {"Up", 12, 2, true}, {"Errors", 9, 2, true}}, {}};
+Table g_modules;
+Table g_onAp{2, false, {}, {{"Name", 27}, {"Band", 12}, {"Signal", 17}, {"Link Rate", 17}, {"Retries", 11, 2, true}, {"Down", 12, 2, true}, {"Up", 12, 2, true}}, {}};
 const double kSpans[] = {600, 3600, 6 * 3600};
 const std::vector<std::string> kSpanNames = {"10 min", "1 h", "6 h"};
 
@@ -22,7 +23,7 @@ std::string portsName(const std::set<int>& s) {
     const int a = *it;
     int b = a;
     for (++it; it != s.end() && *it == b + 1; ++it) b++;
-    runs.push_back(std::to_string(a) + (b > a + 1 ? " to " + std::to_string(b) : ""));
+    runs.push_back(std::to_string(a) + (b > a + 1 ? "\xE2\x80\x93" + std::to_string(b) : ""));
     if (b == a + 1) runs.push_back(std::to_string(b));
   }
   return (s.size() > 1 ? "PORTS " : "PORT ") + fc::upper(fc::listOf(runs));
@@ -81,7 +82,7 @@ void socket(const net::Device& d, const net::Port& p, const R& r) {
     default:
       if (lit && load > 6000) c = pal::down, s = load >= 124875000 ? fc::fmt("%.1f G", load / 125e6) : fc::fmt(load >= 1243750 ? "%.0f M" : "%.1f M", load / 125000), a = 0.08f + 0.6f * heat(load);
   }
-  if (!p.on) s = "off";
+  if (!p.on) s = "Off";
   const float rad = fiber ? 4.f : 7.f;
   if (on) halo(r, rad, 9, acc(pal::cyan, 0.35f + 0.2f * glow()));
   rfill(r, rad, col(pal::field));
@@ -104,7 +105,7 @@ float frontPanel(const R& at, const net::Device& d) {
   const float room = at.w - 32 - 34 - 27;
   const Faceplate f = front(d, room);
   const float h = 34 + 6 + f.h + 28 + 14;
-  const R in_ = panel({at.x, at.y, at.w, h}, "PORTS", pal::cyan, at.w > 700 ? "Click one, or hold Ctrl to pick several." : "");
+  const R in_ = panel({at.x, at.y, at.w, h}, "PORTS", pal::cyan, at.w > 700 ? "Click to select. Hold Ctrl to select several." : "");
   std::vector<std::string> names = {"Speed", "Network", "PoE", "Traffic"};
   const bool poe = d.poeBudget > 0 || std::any_of(d.ports.begin(), d.ports.end(), [](const net::Port& p) { return p.poe; });
   if (!poe) names.erase(names.begin() + 2);
@@ -149,12 +150,12 @@ void traffic(const R& r, const net::Device& d) {
   double down = 0, up = 0;
   for (int i : g_picked)
     if (const net::Port* p = d.port(i); p && p->up) down += downOf(*p), up += upOf(*p);
-  std::string sub = d.kind == net::Kind::Gateway ? "to and from the internet" : "to and from the rest of the network";
+  std::string sub = d.kind == net::Kind::Gateway ? "Internet" : "Uplink";
   if (g_picked.empty()) down = d.rx, up = d.tx;
   else if (g_picked.size() == 1) sub = plugged(d, *g_picked.begin()).name;
-  else sub = std::to_string(g_picked.size()) + " ports together";
+  else sub = std::to_string(g_picked.size()) + " ports combined";
   const bool steps = g_picked.empty() ? !d.quick : d.kind != net::Kind::Gateway;
-  if (const double at = g_picked.empty() ? d.rated : d.seen; steps && at > 0 && d.online()) sub += (sub.empty() ? "as of " : ", as of ") + fc::agoOf(at);
+  if (const double at = g_picked.empty() ? d.rated : d.seen; steps && at > 0 && d.online()) sub += (sub.empty() ? "Updated " : ", updated ") + fc::agoOf(at);
   const R in_ = panel(r, "TRAFFIC", pal::down, "");
   const float tw = textW(F_CAPS, "TRAFFIC");
   text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, sub, r.w - tw - 270));
@@ -175,30 +176,119 @@ void traffic(const R& r, const net::Device& d) {
   if (peak > 0) text(g.x + 4, g.y, F_NOTE, col(pal::dim), topName(topAt));
   if (s.size() < 2) {
     const bool idle = !g_picked.empty() && std::none_of(g_picked.begin(), g_picked.end(), [&](int i) { return d.port(i)->up; });
-    textC(g.cx(), g.cy(), F_SMALL, col(pal::dim), idle ? "Nothing is plugged in." : steps ? "Nothing to draw yet. The device reports about every half minute." : "Nothing to draw yet.", 1);
+    textC(g.cx(), g.cy(), F_SMALL, col(pal::dim), idle ? "No device connected" : steps ? "No data yet. This device reports about every 30 seconds." : "No data yet", 1);
   } else if (s.front().t > t0 + span * 0.3) {
     const float x = static_cast<float>(g.x + (s.front().t - t0) / span * g.w);
-    textC(x - 12, g.cy(), F_SMALL, col(pal::dim), "the app was opened here  \xE2\x86\x92", 2);
+    textC(x - 12, g.cy(), F_SMALL, col(pal::dim), "App opened  \xE2\x86\x92", 2);
   }
   if (const int i = readAt(g, t0, t1, s.size(), [&](size_t k) { return s[k].t; }); i >= 0)
     tip({{whenText(s[i].t, span), col(pal::text2), F_SMALLB}, {"\xE2\x86\x93 " + rate0(s[i].down), acc(pal::down)}, {"\xE2\x86\x91 " + rate0(s[i].up), acc(pal::up)}});
 }
 
 // ---- the list of ports ------------------------------------------------------------------------------------
+std::string lightText(double dbm) { return fc::fmt(dbm < 0 ? "\xE2\x88\x92%.1f dBm" : "%.1f dBm", std::fabs(dbm)); }
+std::string heatText(double c) { return fc::fmt("%.0f \xC2\xB0""C", c); }
+/** Little light for a link of that speed: it may still work, but without much to spare. */
+bool faint(const net::Port& p) { return p.up && p.module->rx < (p.speed >= 10000 ? -12 : -16); }
+constexpr double kHotModule = 75;
+/** Whether a module measures anything. Copper ones and DAC cables mostly don't. */
+bool measures(const net::Port& p) { return p.module && (p.module->tx || p.module->rx || p.module->temp || p.module->bias || p.module->volts); }
+/** What is in the SFP ports, and what it reports. Where nothing does, the links they make have to tell how they are doing. */
+void moduleList(const R& r, const net::Device& d) {
+  enum { Idx, Who, Name, Type, Tx, Rx, Heat, Bias, Volts, Serial, Speed, Errors, Drops };
+  static const Column all[] = {{"Port", 8}, {"Connected Device", 20}, {"Module", 25}, {"Type", 14}, {"TX Power", 12, 2, true}, {"RX Power", 12, 2, true}, {"Temperature", 13, 2, true}, {"Bias Current", 13, 2, true}, {"Voltage", 10, 2, true},
+                               {"Serial Number", 18}, {"Speed", 13}, {"Errors", 10, 2, true}, {"Link Drops", 11, 2, true}};
+  static int by = Idx;
+  const bool readings = std::any_of(d.ports.begin(), d.ports.end(), measures);
+  std::vector<int> cols = readings ? std::vector<int>{Idx, Name, Type, Tx, Rx, Heat} : std::vector<int>{Idx, Name, Type, Speed, Errors, Drops};
+  if (r.w > 860 && readings) cols.push_back(Bias), cols.push_back(Volts);
+  if (r.w > 860 && !readings) cols.insert(cols.begin() + 3, Serial);
+  if (r.w > 700) cols.insert(cols.begin() + 1, Who);
+  Table& t = g_modules;
+  t.cols.clear(), t.sort = -1;
+  for (int c : cols) {
+    if (c == by) t.sort = static_cast<int>(t.cols.size());
+    t.cols.push_back(all[c]);
+  }
+  if (t.head({r.x, r.y, r.w - 12, 24})) by = cols[t.sort], dirty(2);
+
+  std::vector<const net::Port*> v;
+  for (const net::Port& p : d.ports)
+    if (p.module) v.push_back(&p);
+  std::stable_sort(v.begin(), v.end(), [&](const net::Port* a, const net::Port* b) {
+    const net::Module &x = *a->module, &y = *b->module;
+    const double k = by == Who ? compareText(plugged(d, a->idx).name, plugged(d, b->idx).name) : by == Name ? compareText(x.name, y.name) : by == Type ? compareText(x.type, y.type)
+                   : by == Tx ? x.tx - y.tx : by == Rx ? x.rx - y.rx : by == Heat ? x.temp - y.temp : by == Bias ? x.bias - y.bias : by == Volts ? x.volts - y.volts
+                   : by == Serial ? compareText(x.serial, y.serial) : by == Speed ? (a->up ? a->speed : 0) - (b->up ? b->speed : 0) : by == Errors ? static_cast<double>(a->risen - b->risen) : by == Drops ? a->linkDowns - b->linkDowns : a->idx - b->idx;
+    return t.desc ? k > 0 : k < 0;
+  });
+  bool more = false;
+  for (const Click& c : in.clicks) more |= c.more;
+  const int row = t.rows({r.x, r.y + 25, r.w, r.h - 25}, static_cast<int>(v.size()), 23, -1, [&](int i, const R& row0, bool hov) {
+    const net::Port& p = *v[i];
+    const net::Module& m = *p.module;
+    const R w{row0.x, row0.y, row0.w - 12, row0.h};
+    const bool on = g_picked.count(p.idx) != 0, lit = p.up && d.online();
+    if (on) rfill(row0, 5, acc(pal::cyan, 0.09f));
+    const Color ink = on ? acc(pal::cyan) : col(lit ? pal::text : pal::dim), soft = col(lit ? pal::text3 : pal::dim);
+    for (size_t k = 0; k < cols.size(); k++) {
+      const int n = static_cast<int>(k);
+      switch (cols[k]) {
+        case Idx: t.put(w, n, std::to_string(p.idx), ink); break;
+        case Who: t.put(w, n, lit ? plugged(d, p.idx).name : "", soft); break;
+        case Name: t.put(w, n, m.name.empty() ? "Unknown" : m.name, m.name.empty() ? col(pal::dim) : ink); break;
+        case Type: t.put(w, n, m.type, soft); break;
+        case Tx:
+          if (m.fault) t.put(w, n, "Fault", col(pal::badText));
+          else if (m.tx) t.put(w, n, lightText(m.tx), soft);
+          break;
+        case Rx:
+          if (m.lost) t.put(w, n, "No signal", col(lit ? pal::warn : pal::dim));
+          else if (m.rx) t.put(w, n, lightText(m.rx), faint(p) ? col(pal::warn) : soft);
+          break;
+        case Heat:
+          if (m.temp) t.put(w, n, heatText(m.temp), m.temp > kHotModule ? col(pal::warn) : soft);
+          break;
+        case Bias:
+          if (m.bias > 0) t.put(w, n, fc::fmt("%.1f mA", m.bias), soft);
+          break;
+        case Volts:
+          if (m.volts > 0) t.put(w, n, fc::fmt("%.2f V", m.volts), soft);
+          break;
+        case Serial: t.put(w, n, m.serial, soft); break;
+        case Speed:
+          if (m.fault) t.put(w, n, "Fault", col(pal::badText));
+          else if (lit) t.put(w, n, net::speedName(p.speed), col(speedBefore(d, p.idx) ? pal::warn : pal::text3));
+          else if (m.lost) t.put(w, n, "No signal", col(pal::dim));
+          break;
+        case Errors:
+          if (lit) t.put(w, n, std::to_string(p.risen), col(p.risen > 20 ? pal::warn : p.risen ? pal::text3 : pal::soft));
+          break;
+        case Drops: t.put(w, n, std::to_string(p.linkDowns), col(!lit ? pal::dim : p.linkDowns ? pal::text3 : pal::soft)); break;
+      }
+    }
+    if (hov) tip(portTip(d, p));
+  });
+  if (row >= 0) pickPort(v[row]->idx, more);
+}
 void portList(const R& r, const net::Device& d) {
   size_t used = 0;
   for (const net::Port& p : d.ports) used += p.up;
   card(r, 12, col(pal::panel), col(pal::border));
-  const float w0 = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::teal), g_all ? "ALL PORTS" : "IN USE");
-  text(r.x + 25 + w0, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "Live speeds, and errors in the last hour.", r.w - w0 - 180));
-  const std::vector<std::string> names = {"In use", "All"};
-  const float sw = segmentedW(names);
-  const int hit = segmented(r.r() - 12 - sw, r.y + 5, names, g_all);
-  if (hit >= 0) g_all = hit != 0, dirty(2);
+  std::vector<std::string> names = {"Active", "All"};
+  const auto modules = std::count_if(d.ports.begin(), d.ports.end(), [](const net::Port& p) { return p.module.has_value(); }), sensors = std::count_if(d.ports.begin(), d.ports.end(), measures);
+  if (modules) names.push_back("SFP");
+  const int which = g_list < static_cast<int>(names.size()) ? g_list : 0;
+  const float w0 = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::teal), which == 2 ? "SFP MODULES" : which ? "ALL PORTS" : "ACTIVE PORTS"), sw = segmentedW(names);
+  const char* const note = which < 2 ? "Live traffic. Errors are for the last hour." : !sensors ? "These modules have no optical readings. Errors are for the last hour." : sensors < modules ? "Copper modules and DAC cables have no optical readings." : "Readings from the modules' own sensors.";
+  text(r.x + 25 + w0, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, note, r.w - w0 - sw - 50));
+  const int hit = segmented(r.r() - 12 - sw, r.y + 5, names, which);
+  if (hit >= 0) g_list = hit, dirty(2);
+  if (which == 2) return moduleList({r.x + 8, r.y + 34, r.w - 12, r.h - 41}, d);
 
   std::vector<const net::Port*> v;
   for (const net::Port& p : d.ports)
-    if (g_all || p.up) v.push_back(&p);
+    if (which || p.up) v.push_back(&p);
   Table& t = g_ports;
   const bool poe = std::any_of(d.ports.begin(), d.ports.end(), [](const net::Port& p) { return p.poe; });
   t.cols[4] = poe ? Column{"PoE", 9, 2, true} : Column{"", 0};
@@ -223,7 +313,7 @@ void portList(const R& r, const net::Device& d) {
     return t.desc ? k > 0 : k < 0;
   });
   const R list{r.x + 8, r.y + 59, r.w - 12, r.h - 66};
-  if (v.empty()) return empty(list, "Nothing is plugged in", "");
+  if (v.empty()) return empty(list, "No active ports", "");
   bool more = false;
   for (const Click& c : in.clicks) more |= c.more;
   const int row = t.rows(list, static_cast<int>(v.size()), 23, -1, [&](int i, const R& row0, bool hov) {
@@ -234,7 +324,7 @@ void portList(const R& r, const net::Device& d) {
     const Plugged what = plugged(d, p.idx);
     const Color ink = on ? acc(pal::cyan) : col(lit ? pal::text : pal::dim);
     t.put(w, 0, std::to_string(p.idx), ink);
-    t.put(w, 1, !p.on ? "turned off" : lit ? what.name : p.name, what.quiet && !on ? col(pal::dim) : ink);
+    t.put(w, 1, !p.on ? "Disabled" : lit ? what.name : p.name, what.quiet && !on ? col(pal::dim) : ink);
     const net::Network* net = N->network(p.networkId);
     const R nc = t.cell(w, 2);
     if (what.gear && p.tagged != net::Port::NoneOf) textC(nc.x + 8, nc.cy(), F_BODY, col(pal::text3), "All networks");
@@ -268,10 +358,10 @@ std::vector<Fact> portFacts(const net::Device& d) {
       if (!p) continue;
       up += p->up, watts += p->feeding ? p->watts : 0, errors += static_cast<int>(p->risen), bytes += p->rxBytes + p->txBytes;
     }
-    f.push_back({"In use", std::to_string(up) + " of " + std::to_string(g_picked.size())});
-    if (watts > 0) f.push_back({"PoE", fc::fmt("%.1f W", watts)});
-    f.push_back({"Moved since it started", amount(bytes)});
-    f.push_back({"Errors in the last hour", std::to_string(errors), errors > 20 ? pal::warn : pal::text});
+    f.push_back({"Active Ports", std::to_string(up) + " of " + std::to_string(g_picked.size())});
+    if (watts > 0) f.push_back({"PoE Usage", fc::fmt("%.1f W", watts)});
+    f.push_back({"Total Traffic", amount(bytes)});
+    f.push_back({"Errors (Last Hour)", std::to_string(errors), errors > 20 ? pal::warn : pal::text});
     for (int i : g_picked)
       if (const Plugged w = plugged(d, i); !w.name.empty() && f.size() < 14) f.push_back({"Port " + std::to_string(i), w.name, pal::text, w.open});
     return f;
@@ -280,39 +370,51 @@ std::vector<Fact> portFacts(const net::Device& d) {
   if (!p) return f;
   const bool lit = p->up && d.online();
   const Plugged w = plugged(d, p->idx);
-  if (!p->name.empty()) f.push_back({"Called", p->name});
+  if (!p->name.empty()) f.push_back({"Port Name", p->name});
   if (lit) {
-    f.push_back({"Plugged in", w.name, w.quiet ? pal::dim : pal::text, w.open.id.empty() ? std::nullopt : std::optional(w.open)});
+    f.push_back({"Connected Device", w.name, w.quiet ? pal::dim : pal::text, w.open.id.empty() ? std::nullopt : std::optional(w.open)});
     const int was = speedBefore(d, p->idx);
-    if (p->speed > 0) f.push_back({"Speed", net::speedName(p->speed) + (p->full ? "" : ", one way at a time") + (was ? ", was " + net::speedName(was) : ""), was || !p->full ? pal::warn : pal::text});
+    if (p->speed > 0) f.push_back({"Link Speed", net::speedName(p->speed) + (p->full ? "" : ", half duplex") + (was ? ", was " + net::speedName(was) : ""), was || !p->full ? pal::warn : pal::text});
   } else {
-    f.push_back({"Plugged in", p->on ? "nothing" : "turned off", pal::dim});
+    f.push_back({"Connected Device", p->on ? "None" : "Port disabled", pal::dim});
     if (p->seenAt > 0 && !p->seenMac.empty()) {
       const net::Client* c = N->client(p->seenMac);
       const auto known = N->facts.find(p->seenMac);
       std::string who = c ? nameOf(*c) : known != N->facts.end() && !known->second.name.empty() ? known->second.name : net::nameless("", p->seenMac);
-      f.push_back({"Last here", who + ", " + fc::agoOf(p->seenAt), pal::text, c ? std::optional(View{Page::Clients, c->mac}) : std::nullopt});
+      f.push_back({"Last Connected", who + ", " + fc::agoOf(p->seenAt), pal::text, c ? std::optional(View{Page::Clients, c->mac}) : std::nullopt});
     }
   }
-  if (p->top > 0 && (!lit || p->top != p->speed)) f.push_back({"Can do", net::speedName(p->top)});
+  if (p->top > 0 && (!lit || p->top != p->speed)) f.push_back({"Max Speed", net::speedName(p->top)});
   const net::Network* net = N->network(p->networkId);
-  f.push_back({"Network", net ? net->name : "none", net ? pal::text : pal::dim, std::nullopt, false, -1, net});
-  if (p->tagged == net::Port::All) f.push_back({"Carries as well", "all other networks"});
-  else if (p->tagged == net::Port::Some) f.push_back({"Carries as well", fc::plural(static_cast<long long>(N->networks.size()) - 1 - static_cast<long long>(p->excluded.size()), "other network", "other networks")});
-  else f.push_back({"Carries as well", "nothing else"});
-  if (p->isolated) f.push_back({"Kept apart", "from other such ports"});
-  if (p->poe) f.push_back({"PoE", p->feeding ? fc::fmt("%.1f W", p->watts) + (p->poeClass.empty() ? "" : ", " + fc::lower(p->poeClass)) : "nothing drawn", p->feeding ? pal::text : pal::dim});
-  if (p->bundle) f.push_back({"Bundle", p->bundle == p->idx ? "leads one" : "with port " + std::to_string(p->bundle)});
-  if (lit && (p->stp == "blocking" || p->stp == "discarding")) f.push_back({"Held back", "to keep a loop from forming", pal::warn});
-  if (p->rxBytes + p->txBytes > 0) f.push_back({"Moved since it started", "\xE2\x86\x93 " + amount(p->uplink ? p->rxBytes : p->txBytes) + "  \xE2\x86\x91 " + amount(p->uplink ? p->txBytes : p->rxBytes)});
-  if (lit) f.push_back({"Errors in the last hour", std::to_string(p->risen), p->risen > 20 ? pal::warn : pal::text});
-  if (p->errors) f.push_back({"Errors since it started", std::to_string(p->errors)});
-  if (p->drops) f.push_back({"Dropped packets", std::to_string(p->drops)});
-  if (p->linkDowns) f.push_back({"Link lost", fc::plural(p->linkDowns, "time", "times")});
+  f.push_back({"Native Network", net ? net->name : "None", net ? pal::text : pal::dim, std::nullopt, false, -1, net});
+  if (p->tagged == net::Port::All) f.push_back({"Tagged VLANs", "All"});
+  else if (p->tagged == net::Port::Some) f.push_back({"Tagged VLANs", fc::plural(static_cast<long long>(N->networks.size()) - 1 - static_cast<long long>(p->excluded.size()), "network", "networks")});
+  else f.push_back({"Tagged VLANs", "None"});
+  if (p->isolated) f.push_back({"Port Isolation", "On"});
+  if (p->poe) {
+    f.push_back({"PoE", p->feeding ? fc::fmt("%.1f W", p->watts) + (p->poeClass.empty() ? "" : ", " + p->poeClass) : "Not in use", p->feeding ? pal::text : pal::dim});
+    if (p->feeding) f.back().change = net::Change{net::Change::PowerCycle, d.mac, p->idx}, f.back().act = "Power Cycle";
+  }
+  if (p->bundle) f.push_back({"Link Aggregation", p->bundle == p->idx ? "Primary port" : "With port " + std::to_string(p->bundle)});
+  if (lit && (p->stp == "blocking" || p->stp == "discarding")) f.push_back({"Spanning Tree", "Blocking (loop prevention)", pal::warn});
+  if (p->rxBytes + p->txBytes > 0) f.push_back({"Total Traffic", "\xE2\x86\x93 " + amount(p->uplink ? p->rxBytes : p->txBytes) + "  \xE2\x86\x91 " + amount(p->uplink ? p->txBytes : p->rxBytes)});
+  if (lit) f.push_back({"Errors (Last Hour)", std::to_string(p->risen), p->risen > 20 ? pal::warn : pal::text});
+  if (p->errors) f.push_back({"Total Errors", std::to_string(p->errors)});
+  if (p->drops) f.push_back({"Dropped Packets", std::to_string(p->drops)});
+  if (p->linkDowns) f.push_back({"Link Drops", std::to_string(p->linkDowns)});
   if (p->module) {
-    f.push_back({"Module", p->moduleName.empty() ? "yes" : p->moduleName});
-    if (p->moduleTemp > 0) f.push_back({"Module temperature", fc::fmt("%.0f \xC2\xB0""C", p->moduleTemp), p->moduleTemp > 75 ? pal::warn : pal::text});
-    if (p->moduleRx < 0 && p->moduleRx > -60) f.push_back({"Light received", fc::fmt("\xE2\x88\x92%.1f dBm", -p->moduleRx), p->moduleRx < -16 ? pal::warn : pal::text});
+    const net::Module& m = *p->module;
+    f.push_back({"SFP Module", m.name.empty() ? "Installed" : m.name});
+    if (!m.type.empty()) f.push_back({"Module Type", m.type});
+    if (!m.serial.empty()) f.push_back({"Module Serial Number", m.serial, pal::text, std::nullopt, true});
+    // What follows comes from the module's own sensors. Only those with a laser measure light.
+    if (m.tx) f.push_back({"TX Optical Power", lightText(m.tx)});
+    if (m.rx) f.push_back({"RX Optical Power", lightText(m.rx), faint(*p) ? pal::warn : pal::text});
+    if (m.bias > 0) f.push_back({"Laser Bias Current", fc::fmt("%.1f mA", m.bias)});
+    if (m.volts > 0) f.push_back({"Module Voltage", fc::fmt("%.2f V", m.volts)});
+    if (m.temp) f.push_back({"Module Temperature", heatText(m.temp), m.temp > kHotModule ? pal::warn : pal::text});
+    if (m.lost) f.push_back({"RX Signal", "No signal", lit ? pal::warn : pal::dim});
+    if (m.fault) f.push_back({"Transmitter", "Fault", pal::badText});
   }
   return f;
 }
@@ -321,35 +423,35 @@ std::vector<Fact> portFacts(const net::Device& d) {
 std::vector<Fact> deviceFacts(const net::Device& d) {
   std::vector<Fact> f;
   f.push_back({"Model", d.model.empty() ? d.code : d.model});
-  if (!d.online()) f.push_back({"State", net::stateName(d) + (d.seen > 0 ? ", last seen " + fc::agoOf(d.seen) : ""), pal::badText});
-  if (const net::Device* up = N->device(d.upMac)) f.push_back({"Connected to", up->name + (d.upWired ? d.upPort ? ", port " + std::to_string(d.upPort) : "" : ", over the air"), pal::text, View{Page::Device, up->mac}});
-  if (d.upSpeed && d.kind != net::Kind::Gateway && d.upWired) f.push_back({"At", net::speedName(d.upSpeed), d.upSpeed < 1000 ? pal::warn : pal::text});
-  if (d.cpu >= 0) f.push_back({"Processor", fc::fmt("%.0f%%", d.cpu), pal::text, std::nullopt, false, static_cast<float>(d.cpu / 100)});
+  if (!d.online()) f.push_back({"Status", net::stateName(d) + (d.seen > 0 ? ", last seen " + fc::agoOf(d.seen) : ""), pal::badText});
+  if (const net::Device* up = N->device(d.upMac)) f.push_back({"Uplink", up->name + (d.upWired ? d.upPort ? ", port " + std::to_string(d.upPort) : "" : " (wireless)"), pal::text, View{Page::Device, up->mac}});
+  if (d.upSpeed && d.kind != net::Kind::Gateway && d.upWired) f.push_back({"Uplink Speed", net::speedName(d.upSpeed), d.upSpeed < 1000 ? pal::warn : pal::text});
+  if (d.cpu >= 0) f.push_back({"CPU", fc::fmt("%.0f%%", d.cpu), pal::text, std::nullopt, false, static_cast<float>(d.cpu / 100)});
   if (d.mem >= 0) f.push_back({"Memory", fc::fmt("%.0f%%", d.mem), pal::text, std::nullopt, false, static_cast<float>(d.mem / 100)});
-  if (d.poeBudget > 0) f.push_back({"PoE", fc::fmt("%.0f of %.0f W", d.poeUsed, d.poeBudget), pal::text, std::nullopt, false, static_cast<float>(d.poeUsed / d.poeBudget)});
+  if (d.poeBudget > 0) f.push_back({"PoE Usage", fc::fmt("%.0f of %.0f W", d.poeUsed, d.poeBudget), pal::text, std::nullopt, false, static_cast<float>(d.poeUsed / d.poeBudget)});
   if (d.temps.size() > 1)
-    for (auto& [name, t] : d.temps) f.push_back({name + " temperature", fc::fmt("%.0f \xC2\xB0""C", t), d.hot ? pal::badText : pal::text});
+    for (auto& [name, t] : d.temps) f.push_back({name + " Temperature", fc::fmt("%.0f \xC2\xB0""C", t), d.hot ? pal::badText : pal::text});
   else if (d.temp > -200) f.push_back({"Temperature", fc::fmt("%.0f \xC2\xB0""C", d.temp), d.hot ? pal::badText : pal::text});
   for (const net::Device::Disk& k : d.disks)
     if (k.size > 0) f.push_back({k.name, amount(k.used) + " of " + amount(k.size), pal::text, std::nullopt, false, static_cast<float>(k.used / k.size)});
-  if (!d.version.empty()) f.push_back({"Firmware", d.version + (d.upgradable ? d.nextVersion.empty() ? ", update ready" : ", " + d.nextVersion + " is ready" : "")});
-  if (d.kind != net::Kind::Gateway && !d.ip.empty()) f.push_back({"Address", d.ip, pal::text, std::nullopt, true});
-  f.push_back({"MAC", d.mac, pal::text, std::nullopt, true});
-  if (d.uptime > 0 && d.online()) f.push_back({"Running for", fc::spanOf(d.uptime)});
+  if (!d.version.empty()) f.push_back({"Firmware", d.version + (d.upgradable ? d.nextVersion.empty() ? " (update available)" : " (" + d.nextVersion + " available)" : "")});
+  if (d.kind != net::Kind::Gateway && !d.ip.empty()) f.push_back({"IP Address", d.ip, pal::text, std::nullopt, true});
+  f.push_back({"MAC Address", d.mac, pal::text, std::nullopt, true});
+  if (d.uptime > 0 && d.online()) f.push_back({"Uptime", fc::spanOf(d.uptime)});
   return f;
 }
 std::vector<Fact> lineFacts() {
   std::vector<Fact> f;
   for (const net::Wan& w : N->wans) {
     if (w.ifname.empty() && !w.up) continue;
-    if (N->wans.size() > 1) f.push_back({w.name, !w.up ? "down" : w.active ? "in use" : "ready to take over", !w.up ? pal::badText : pal::text, std::nullopt, false, -1, nullptr, true});
-    if (!w.isp.empty()) f.push_back({"Provider", w.isp});
-    if (!w.ip.empty()) f.push_back({"Public address", w.ip, pal::text, std::nullopt, true});
-    if (w.capDown > 0) f.push_back({"Plan", "\xE2\x86\x93 " + net::speedName(static_cast<int>(w.capDown)) + "  \xE2\x86\x91 " + net::speedName(static_cast<int>(w.capUp))});
-    if (w.uptime >= 0) f.push_back({"Up", fc::fmt(w.uptime >= 99.95 ? "%.0f%% of the time" : "%.2f%% of the time", w.uptime), w.uptime < 99 ? pal::warn : pal::text});
+    if (N->wans.size() > 1) f.push_back({w.name, !w.up ? "Down" : w.active ? "Active" : "Standby", !w.up ? pal::badText : pal::text, std::nullopt, false, -1, nullptr, true});
+    if (!w.isp.empty()) f.push_back({"ISP", w.isp});
+    if (!w.ip.empty()) f.push_back({"Public IP", w.ip, pal::text, std::nullopt, true});
+    if (w.capDown > 0) f.push_back({"ISP Plan", "\xE2\x86\x93 " + net::speedName(static_cast<int>(w.capDown)) + "  \xE2\x86\x91 " + net::speedName(static_cast<int>(w.capUp))});
+    if (w.uptime >= 0) f.push_back({"Uptime", fc::fmt(w.uptime >= 99.95 ? "%.0f%%" : "%.2f%%", w.uptime), w.uptime < 99 ? pal::warn : pal::text});
     int tests = 0;
     for (const net::Wan::Monitor& m : w.monitors)
-      if (++tests <= 4) f.push_back({m.target + (m.type == "dns" ? " (DNS)" : ""), m.latency > 0 ? fc::fmt("%.0f ms", m.latency) : "no answer", m.latency > 0 ? pal::text : pal::warn});
+      if (++tests <= 4) f.push_back({m.target + (m.type == "dns" ? " (DNS)" : ""), m.latency > 0 ? fc::fmt("%.0f ms", m.latency) : "No response", m.latency > 0 ? pal::text : pal::warn});
   }
   return f;
 }
@@ -363,10 +465,10 @@ void answers(const R& r) {
   float peak = 0;
   for (const net::LinePoint& p : s)
     if (p.latency > 0) sum += p.latency, n++, peak = std::max(peak, static_cast<float>(std::max(p.latency, p.latencyMax)));
-  panel(r, "ANSWERS IN", pal::cyan, "the last day, average and slowest");
+  panel(r, "LATENCY", pal::cyan, "Last 24 hours, average and peak");
   if (n) text(r.r() - 16, r.y + 8, F_MED, col(pal::text), fc::fmt("%.0f ms", sum / n), 2);
   const R g{r.x + 12, r.y + 38, r.w - 24, r.h - 50};
-  if (!n) return empty(g, "", "The console has nothing recorded.");
+  if (!n) return empty(g, "", "No data recorded");
   static const float tops[] = {10, 20, 30, 50, 100, 200, 300, 500, 1000, 2000, 5000};
   float top = 5000;
   for (float v : tops)
@@ -382,8 +484,8 @@ void answers(const R& r) {
   Dyn d;
   if (const int i = readAt(g, t0, t1, s.size(), [&](size_t k) { return s[k].t; }); i >= 0) {
     std::vector<TipLine> t = {{fc::dayOf(s[i].t) + ", " + fc::clockOf(s[i].t), col(pal::text2), F_SMALLB}};
-    if (s[i].out) t.push_back({"no connection", col(pal::badText)});
-    if (s[i].latency > 0) t.push_back({fc::fmt("%.0f ms", s[i].latency), acc(pal::cyan)}), t.push_back({fc::fmt("%.0f ms at the slowest", s[i].latencyMax), acc(pal::violet)});
+    if (s[i].out) t.push_back({"Outage", col(pal::badText)});
+    if (s[i].latency > 0) t.push_back({fc::fmt("%.0f ms", s[i].latency), acc(pal::cyan)}), t.push_back({fc::fmt("Peak %.0f ms", s[i].latencyMax), acc(pal::violet)});
     tip(t);
   }
 }
@@ -399,7 +501,7 @@ void speedTests(const R& r) {
   std::vector<net::SpeedTest> s;
   for (const net::SpeedTest& v : N->speeds)
     if (key.empty() || v.wan == key) s.push_back(v);
-  panel(r, "SPEED TESTS", pal::down, s.empty() ? "" : "the last " + std::to_string(std::min<size_t>(s.size(), 60)));
+  panel(r, "SPEED TESTS", pal::down, s.empty() ? "" : "Last " + std::to_string(std::min<size_t>(s.size(), 60)));
   float down = 0;
   if (keys.size() > 1) {
     const int cur = static_cast<int>(std::find(keys.begin(), keys.end(), key) - keys.begin()), hit = segmented(r.r() - 12 - segmentedW(names), r.y + 36, names, cur);
@@ -407,7 +509,7 @@ void speedTests(const R& r) {
     down = 12;
   }
   const R g{r.x + 12, r.y + 38 + down, r.w - 24, r.h - 50 - down};
-  if (s.empty()) return empty(g, "", "The console hasn't run any.");
+  if (s.empty()) return empty(g, "", "No speed tests yet");
   downUp(r.r() - 16, r.y + 8, s.back().down * 125000, s.back().up * 125000);
   const size_t first = s.size() > 60 ? s.size() - 60 : 0, n = s.size() - first;
   float peak = 1;
@@ -429,7 +531,7 @@ void speedTests(const R& r) {
     const size_t i = static_cast<size_t>(std::clamp(std::round(step > 0 ? (in.mx - g.x - 6) / step : 0.f), 0.f, static_cast<float>(n - 1)));
     const net::SpeedTest& v = s[first + i];
     fill({d[i].x - 0.5f, g.y, 1, g.h}, col(0xFFFFFF, 0.25f));
-    tip({{fc::dayOf(v.t) + ", " + fc::clockOf(v.t), col(pal::text2), F_SMALLB}, {"\xE2\x86\x93 " + rate0(v.down * 125000), acc(pal::down)}, {"\xE2\x86\x91 " + rate0(v.up * 125000), acc(pal::up)}, {fc::fmt("answers in %.0f ms", v.latency), col(pal::dim)}});
+    tip({{fc::dayOf(v.t) + ", " + fc::clockOf(v.t), col(pal::text2), F_SMALLB}, {"\xE2\x86\x93 " + rate0(v.down * 125000), acc(pal::down)}, {"\xE2\x86\x91 " + rate0(v.up * 125000), acc(pal::up)}, {fc::fmt("Latency %.0f ms", v.latency), col(pal::dim)}});
   }
 }
 
@@ -439,8 +541,8 @@ void eachPort(const R& r, const net::Device& d) {
   std::vector<const net::Port*> v;
   for (const net::Port& p : d.ports)
     if (p.up) v.push_back(&p);
-  const R in_ = panel(r, "PORT BY PORT", pal::down, "the same time, each on its own scale");
-  if (v.empty()) return empty(in_, "Nothing is plugged in", "");
+  const R in_ = panel(r, "TRAFFIC BY PORT", pal::down, "Same time range, separate scales");
+  if (v.empty()) return empty(in_, "No active ports", "");
   static Scroll s;
   constexpr float kHigh = 62;
   const R room{r.x + 14, r.y + 36, r.w - 22, r.h - 44};
@@ -490,19 +592,19 @@ void eachPort(const R& r, const net::Device& d) {
 
 void radioCard(const R& r, const net::Device& d, const net::Radio& a, double span, bool named) {
   card(r, 9, col(0x0A0D13), col(pal::border));
-  const std::string resent = fc::fmt("%.0f%% sent twice", a.retries);
+  const std::string resent = fc::fmt("%.0f%% retries", a.retries);
   const Color busy = col(a.busy > 70 ? pal::warn : pal::text), twice = col(a.retries >= 15 ? pal::warn : pal::dim);
   text(r.r() - 12, r.y + 5, F_MED, busy, std::to_string(a.busy) + "%", 2);
   if (named) {
     const float bw = textW(F_BOLD, net::bandName(a.band)), w = text(r.x + 12, r.y + 8, F_BOLD, col(pal::text), fit(F_BOLD, d.name, r.w - bw - 80));
     text(r.x + 19 + w, r.y + 8, F_BOLD, acc(bandColor(a.band)), net::bandName(a.band));
     const float rw = text(r.r() - 12, r.y + 27, F_SMALL, twice, resent, 2);
-    text(r.x + 12, r.y + 27, F_SMALL, col(pal::dim), fit(F_SMALL, "channel " + std::to_string(a.channel) + ", " + fc::plural(a.clients, "client", "clients"), r.w - rw - 32));
+    text(r.x + 12, r.y + 27, F_SMALL, col(pal::dim), fit(F_SMALL, "Channel " + std::to_string(a.channel) + ", " + fc::plural(a.clients, "client", "clients"), r.w - rw - 32));
   } else {
     const float w = text(r.x + 12, r.y + 8, F_BOLD, acc(bandColor(a.band)), net::bandName(a.band));
-    text(r.x + 20 + w, r.y + 8, F_BODY, col(pal::text), fit(F_BODY, fc::fmt("channel %d", a.channel), r.w - w - 90));
+    text(r.x + 20 + w, r.y + 8, F_BODY, col(pal::text), fit(F_BODY, fc::fmt("Channel %d", a.channel), r.w - w - 90));
     std::vector<std::string> about;
-    if (a.width) about.push_back(std::to_string(a.width) + " MHz wide");
+    if (a.width) about.push_back(std::to_string(a.width) + " MHz");
     if (a.power > 0) about.push_back(fc::fmt("%.0f dBm", a.power));
     if (!a.standard.empty()) about.push_back(a.standard);
     text(r.x + 12, r.y + 27, F_SMALL, col(pal::dim), fit(F_SMALL, fc::join(about, ", "), r.w - 24));
@@ -533,9 +635,9 @@ void radioCard(const R& r, const net::Device& d, const net::Radio& a, double spa
   layer([](const net::AirSample& v) { return v.sending + v.receiving; }, col(0x4D4222), acc(pal::up));
   layer([](const net::AirSample& v) { return v.sending; }, col(0x57203F), acc(pal::down));
   popClip();
-  if (s.size() < 2) textC(g.cx(), g.y + g.h * 0.2f, F_SMALL, col(pal::dim), "Nothing to draw yet", 1);
+  if (s.size() < 2) textC(g.cx(), g.y + g.h * 0.2f, F_SMALL, col(pal::dim), "No data yet", 1);
   if (const int i = readAt(g, t0, t1, s.size(), [&](size_t k) { return s[k].t; }); i >= 0)
-    tip({{whenText(s[i].t, span), col(pal::text2), F_SMALLB}, {fc::fmt("%.0f%% sending", s[i].sending), acc(pal::down)}, {fc::fmt("%.0f%% receiving", s[i].receiving), acc(pal::up)}, {fc::fmt("%.0f%% everyone else", s[i].others), col(pal::text3)}});
+    tip({{whenText(s[i].t, span), col(pal::text2), F_SMALLB}, {fc::fmt("Transmit %.0f%%", s[i].sending), acc(pal::down)}, {fc::fmt("Receive %.0f%%", s[i].receiving), acc(pal::up)}, {fc::fmt("Interference %.0f%%", s[i].others), col(pal::text3)}});
 }
 float airKeys(float right, float y) {
   float x = right;
@@ -545,16 +647,16 @@ float airKeys(float right, float y) {
     rfill({x - tw - 13, y + 4, 8, 8}, 2, c);
     x -= tw + 26;
   };
-  key("everyone else", col(pal::soft)), key("receiving", acc(pal::up)), key("sending", acc(pal::down));
+  key("Interference", col(pal::soft)), key("Receive", acc(pal::up)), key("Transmit", acc(pal::down));
   return x;
 }
 
 namespace {
 void radios(const R& r, const net::Device& d) {
   card(r, 12, col(pal::panel), col(pal::border));
-  const float w = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::up), "AIRTIME");
+  const float w = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::up), "CHANNEL UTILISATION");
   const float x = airKeys(r.r() - 16, r.y + 10);
-  text(r.x + 25 + w, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "How busy each radio is. Over 60% feels slow.", x - r.x - w - 34));
+  text(r.x + 25 + w, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "Performance drops above 60%.", x - r.x - w - 34));
   if (d.radios.empty()) return empty({r.x, r.y + 30, r.w, r.h - 30}, "No radios reported", "");
   const float n = static_cast<float>(d.radios.size()), cw = (r.w - 28 - (n - 1) * 10) / n;
   for (size_t i = 0; i < d.radios.size(); i++) radioCard({r.x + 14 + i * (cw + 10), r.y + 38, cw, r.h - 52}, d, d.radios[i], kSpans[g_span], false);
@@ -563,7 +665,7 @@ void onAir(const R& r, const net::Device& d) {
   std::vector<const net::Client*> v;
   if (auto it = N->onDevice.find(d.mac); it != N->onDevice.end())
     for (int i : it->second) v.push_back(&N->clients[i]);
-  panel(r, "ON IT NOW", pal::teal, v.empty() ? "" : fc::plural(static_cast<long long>(v.size()), "client", "clients"));
+  panel(r, "CONNECTED CLIENTS", pal::teal, v.empty() ? "" : fc::plural(static_cast<long long>(v.size()), "client", "clients"));
   Table& t = g_onAp;
   t.head({r.x + 8, r.y + 34, r.w - 24, 24});
   std::sort(v.begin(), v.end(), [&](const net::Client* a, const net::Client* b) {
@@ -580,12 +682,12 @@ void onAir(const R& r, const net::Device& d) {
     return t.desc ? k > 0 : k < 0;
   });
   const R list{r.x + 8, r.y + 59, r.w - 12, r.h - 66};
-  if (v.empty()) return empty(list, "Nobody is on this access point", "");
+  if (v.empty()) return empty(list, "No clients connected", "");
   const int hit = t.rows(list, static_cast<int>(v.size()), 23, -1, [&](int i, const R& row0, bool) {
     const net::Client& c = *v[i];
     const R w{row0.x, row0.y, row0.w - 12, row0.h};
     t.put(w, 0, nameOf(c), col(pal::text));
-    if (c.wired) return t.put(w, 1, "cable", col(pal::dim));
+    if (c.wired) return t.put(w, 1, "Wired", col(pal::dim));
     const R b = t.cell(w, 1), s = t.cell(w, 2);
     circle(b.x + 12, b.cy(), 3.5f, acc(bandColor(c.band)));
     textC(b.x + 22, b.cy(), F_BODY, col(pal::text3), net::bandName(c.band));
@@ -621,7 +723,7 @@ float wifiNames(const R& at, const net::Device& d, bool draw) {
     for (net::Band b : x.bands) bands += (bands.empty() ? "" : " + ") + std::string(net::bandShort(b));
     f.push_back({x.ssid, fc::plural(x.clients, "client", "clients") + ", " + bands + " GHz"});
   }
-  return factPanel(at, "WI-FI NAMES", pal::cyan, "", f, draw);
+  return factPanel(at, "WI-FI NETWORKS", pal::cyan, "", f, draw);
 }
 
 // ---- the column beside it --------------------------------------------------------------------------------------------
@@ -636,7 +738,7 @@ void side(const R& r, const net::Device& d) {
     }
     if (gate)
       if (const std::vector<Fact> f = lineFacts(); !f.empty()) y = factPanel({r.x, y, r.w, 0}, "INTERNET", pal::down, "", f, draw) + kGap;
-    y = factPanel({r.x, y, r.w, 0}, gate ? "THIS GATEWAY" : ap ? "THIS ACCESS POINT" : d.kind == net::Kind::Switch ? "THIS SWITCH" : "THIS DEVICE", pal::cyan, "", own, draw) + kGap;
+    y = factPanel({r.x, y, r.w, 0}, "DETAILS", pal::cyan, "", own, draw) + kGap;
     if (ap) y = wifiNames({r.x, y, r.w, 0}, d, draw) + kGap;
     return y;
   };
@@ -645,12 +747,12 @@ void side(const R& r, const net::Device& d) {
   pushClip(room);
   const float off = scroll(g_sideScroll, room, need + rest), y = parts(r.y - off, true);
   const R last{r.x, y, r.w, rest};
-  panel(last, "RECENT", pal::blue);
+  panel(last, "RECENT EVENTS", pal::blue);
   happenings({last.x + 8, last.y + 32, last.w - 12, last.h - 38}, nullptr, "device " + d.mac, [&](const net::Happening& h) {
     if (h.mac == d.mac || (gate && h.kind == net::Happening::Line)) return true;
     const net::Client* c = h.mac.empty() ? nullptr : N->client(h.mac);
     return c && c->at == d.mac && h.kind != net::Happening::Line;
-  }, "Nothing lately", "What happens to it is noted here while the app is open.");
+  }, "No recent events", "Events are recorded while the app is open.");
   popClip();
 }
 }  // namespace
@@ -664,9 +766,9 @@ void devicePage(const R& page) {
   const net::Device* d = N->device(view().id);
   if (!d) {
     const R a = header(page, "Device", {});
-    return empty(a, "This device is gone", "The console no longer lists it.");
+    return empty(a, "Device not found", "The console no longer lists this device.");
   }
-  if (g_dev != d->mac) g_dev = d->mac, g_picked.clear(), g_sideScroll = {}, g_ports.scroll = {}, g_onAp.scroll = {};
+  if (g_dev != d->mac) g_dev = d->mac, g_picked.clear(), g_sideScroll = {}, g_ports.scroll = {}, g_modules.scroll = {}, g_onAp.scroll = {};
   std::erase_if(g_picked, [&](int i) { return !d->port(i); });
   const bool ap = d->kind == net::Kind::Ap && d->ports.size() < 6, gate = d->kind == net::Kind::Gateway;
 
@@ -680,14 +782,15 @@ void devicePage(const R& page) {
     else about.push_back(std::to_string(used) + " of " + std::to_string(d->ports.size()) + " ports in use");
     if (d->poeBudget > 0) about.push_back(fc::fmt("%.0f of %.0f W PoE", d->poeUsed, d->poeBudget));
     if (d->temp > -200) about.push_back(fc::fmt("%.0f \xC2\xB0""C", d->temp));
-    if (d->uptime > 0) about.push_back("up " + fc::spanOf(d->uptime));
-    if (const net::Device* up = N->device(d->upMac); up && !gate) about.push_back("connected to " + up->name + (d->upPort ? ", port " + std::to_string(d->upPort) + "," : "") + (d->upWired && d->upSpeed ? " at " + net::speedName(d->upSpeed) : ""));
+    if (d->uptime > 0) about.push_back("uptime " + fc::spanOf(d->uptime));
+    if (const net::Device* up = N->device(d->upMac); up && !gate) about.push_back("uplink: " + up->name + (d->upPort ? ", port " + std::to_string(d->upPort) + "," : "") + (d->upWired && d->upSpeed ? " at " + net::speedName(d->upSpeed) : ""));
   }
-  const R a = header(page, d->name, about, [](float right, float cy) {
-    const float w = segmentedW(kSpanNames);
+  const R a = header(page, d->name, about, [&](float right, float cy) {
+    const float w = segmentedW(kSpanNames), bw = buttonW("Restart", B_TOOL);
     const int hit = segmented(right - w, cy - 13, kSpanNames, g_span);
     if (hit >= 0) g_span = hit, dirty(2);
-    return right - w - 10;
+    changeButton({right - w - 10 - bw, cy - 13, bw, 26}, {net::Change::Restart, d->mac}, "Restart", B_TOOL);
+    return right - w - bw - 20;
   });
 
   R left = a;

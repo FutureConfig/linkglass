@@ -194,9 +194,14 @@ bool createFonts() {
     BOOL ok = FALSE;
     return sys && SUCCEEDED(sys->FindFamilyName(f, &i, &ok)) && ok;
   };
-  const wchar_t* text = have(L"Segoe UI Variable Text") ? L"Segoe UI Variable Text" : L"Segoe UI";
-  const wchar_t* show = have(L"Segoe UI Variable Display") ? L"Segoe UI Variable Display" : L"Segoe UI";
+  const wchar_t* text = L"Segoe UI";
   const wchar_t* mono = have(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
+  // Windows 11 has one Segoe UI with different drawings for small and large letters: DirectWrite picks the one that suits each size.
+  ComPtr<IDWriteFactory6> dw6;
+  ComPtr<IDWriteFontCollection2> families;
+  UINT32 at = 0;
+  BOOL variable = FALSE;
+  if (SUCCEEDED(G.dw.As(&dw6)) && SUCCEEDED(dw6->GetSystemFontCollection(FALSE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &families))) families->FindFamilyName(L"Segoe UI Variable", &at, &variable);
   struct Spec {
     const wchar_t* family;
     float size;
@@ -205,9 +210,14 @@ bool createFonts() {
   const Spec specs[F_COUNT] = {{text, 10.5f, DWRITE_FONT_WEIGHT_NORMAL}, {text, 11.f, DWRITE_FONT_WEIGHT_NORMAL}, {text, 11.5f, DWRITE_FONT_WEIGHT_NORMAL},
                                {text, 12.f, DWRITE_FONT_WEIGHT_NORMAL}, {text, 12.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, {text, 13.f, DWRITE_FONT_WEIGHT_NORMAL},
                                {text, 13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, {text, 11.5f, DWRITE_FONT_WEIGHT_BOLD}, {text, 11.5f, DWRITE_FONT_WEIGHT_BOLD},
-                               {show, 17.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, {show, 22.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, {mono, 12.f, DWRITE_FONT_WEIGHT_NORMAL}};
+                               {text, 17.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, {text, 22.f, DWRITE_FONT_WEIGHT_SEMI_BOLD}, {mono, 12.f, DWRITE_FONT_WEIGHT_NORMAL}};
   for (int i = 0; i < F_COUNT; i++) {
-    if (FAILED(G.dw->CreateTextFormat(specs[i].family, nullptr, specs[i].weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, specs[i].size, L"en-us", &g_fonts[i])))
+    const DWRITE_FONT_AXIS_VALUE weight{DWRITE_FONT_AXIS_TAG_WEIGHT, static_cast<float>(specs[i].weight)};
+    ComPtr<IDWriteTextFormat3> sized;
+    if (variable && specs[i].family == text && SUCCEEDED(dw6->CreateTextFormat(L"Segoe UI Variable", families.Get(), &weight, 1, specs[i].size, L"en-us", &sized)) &&
+        SUCCEEDED(sized->SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE)))
+      sized.As(&g_fonts[i]);
+    if (!g_fonts[i] && FAILED(G.dw->CreateTextFormat(specs[i].family, nullptr, specs[i].weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, specs[i].size, L"en-us", &g_fonts[i])))
       return false;
     g_fonts[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     ComPtr<IDWriteTextLayout> l;
@@ -284,6 +294,10 @@ bool createDevice() {
   if (!G.dw) {
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(G.dw.GetAddressOf()))) || !createFonts()) return false;
   }
+  // Smoothed without colour, which suits every panel, OLED ones too. Gamma 2.2 and no contrast is what leaves the letters'
+  // coverage alone on a floating-point picture (measured: at 1 or the usual 1.8, light text comes out thin); letters() does the rest.
+  ComPtr<IDWriteRenderingParams> plain;
+  if (SUCCEEDED(G.dw->CreateCustomRenderingParams(2.2f, 0, 0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &plain))) G.dc->SetTextRenderingParams(plain.Get());
   G.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   return createTargets();
@@ -767,6 +781,22 @@ TextEntry& layoutOf(int font, std::string_view s) {
   it->second.used = G.frame;
   return it->second;
 }
+
+/**
+ * Light letters on a dark page. A pixel that a letter half covers should give half its light, which in the picture's
+ * gamma-encoded colours is well over half way. Direct2D sees to that for 8-bit pictures but takes a floating-point one
+ * for linear light, and then thin strokes look ragged, the more so the brighter they are. Drawing the letters again,
+ * fainter, turns a coverage of a into a + kAgain * a * (1 - a), which is within a few hundredths of the right one.
+ */
+void letters(float x, float y, IDWriteTextLayout* l, const Color& c) {
+  constexpr float kAgain = 0.75f;
+  const float light = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b, k = kAgain * std::clamp((light - 0.12f) / 0.1f, 0.f, 1.f);  // dark ones, on a bright button, are fine as they are
+  // How strong each of the two is, for `c.a` where the letter covers a pixel whole. See-through text can't have quite as much of it.
+  const float s = c.a * (1 + k), d = s * s - 4 * c.a * k;
+  const float first = d > 0 ? (s + sqrtf(d)) / 2 : 1 - sqrtf(std::max(0.f, 1 - c.a)), again = d > 0 ? s - first : first;
+  G.dc->DrawTextLayout({x, y}, l, brush({c.r, c.g, c.b, first}), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+  if (again > 0.004f) G.dc->DrawTextLayout({x, y}, l, brush({c.r, c.g, c.b, again}), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+}
 }  // namespace
 
 float text(float x, float y, int font, const Color& c, std::string_view s, int align) {
@@ -775,7 +805,7 @@ float text(float x, float y, int font, const Color& c, std::string_view s, int a
   if (emit() && e.layout) {
     if (align == 1) x -= e.w * 0.5f;
     else if (align == 2) x -= e.w;
-    G.dc->DrawTextLayout({x, y}, e.layout.Get(), brush(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    letters(x, y, e.layout.Get(), c);
   }
   return e.w;
 }
@@ -823,7 +853,7 @@ float para(const R& r, int font, const Color& c, std::string_view s, float leadi
     it = g_paras.emplace(std::move(key), std::move(e)).first;
   }
   it->second.used = G.frame;
-  if (draw && emit() && it->second.layout) G.dc->DrawTextLayout({r.x, r.y}, it->second.layout.Get(), brush(c));
+  if (draw && emit() && it->second.layout) letters(r.x, r.y, it->second.layout.Get(), c);
   return it->second.h;
 }
 

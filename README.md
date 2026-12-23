@@ -6,20 +6,20 @@
 
 <p align="center">
   <b>Your UniFi network in a Windows app.</b><br>
-  Every device, port, client, Wi-Fi channel, address and firewall rule,<br>
+  Every device, port, client, Wi-Fi channel, address and firewall policy,<br>
   read live from your own console and drawn by your graphics card, in HDR.<br>
-  One small exe, nothing to install, and no way for it to change anything.
+  One small exe, nothing to install, and read-only until you allow changes.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows11&logoColor=white" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/C%2B%2B20-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++20, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-about%202%20MB-00D5FF" alt="Single exe of about 2 MB">
+  <img src="https://img.shields.io/badge/single%20exe-about%202.5%20MB-00D5FF" alt="Single exe of about 2.5 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="The Overview: the internet line's traffic on top, below it a drawing of the gateway, three switches and three access points with every socket and cable, the clients of each access point placed by signal strength, and a list of clients with their speeds on the right.">
+  <img src="docs/screenshot.png" alt="The Overview: the internet line's traffic on top, below it a drawing of the gateway, three switches and three access points with every port and cable, the clients of each access point placed by signal strength, and a list of clients with their speeds on the right.">
 </p>
 
 <p align="center"><sub>Rendered by the app itself in <code>--demo</code> mode: an invented house, invented traffic.</sub></p>
@@ -37,18 +37,23 @@ open next to your work all day.
 - **Live.** The internet line, the gateway's ports and each network are measured
   every second, clients every two. Switches and access points report to the
   console about twice a minute, and the app says how old their figures are.
-- **Drawn the way it is wired.** The Overview has every device with its sockets in
+- **Drawn the way it is wired.** The Overview has every device with its ports in
   the order they have on the real thing, and the cables between them. Point at a
   client and its whole way to the internet lights up, with the slowest cable on
   that way named.
 - **It notices what got worse.** A cable that ran at 1 Gbps last week and runs at
   100 Mbps today, errors that keep coming in on a port, two access points
   sharing a channel, a client at the edge of the Wi-Fi.
-- **It remembers.** Who came, left and moved, which device restarted, when the
-  line was down. What it can still find out about the time it was closed is filled
-  in when it opens.
-- **It only reads.** There is one place in the code that opens a request, and it
-  says `GET`. See [How it talks to your console](#how-it-talks-to-your-console).
+- **It remembers.** Which client connected, left or roamed, which device
+  restarted, when the internet was down. What it can still find out about the time
+  it was closed is filled in when it opens.
+- **It shows where the traffic went.** Usage by client and app for as long as the
+  console keeps it, up to 90 days, and the console's log of connections: who opened
+  them, where they went, and which policy allowed or blocked them.
+- **It can change things when you want it to.** Restart a device, power-cycle a
+  port, turn off a Wi-Fi network, rename or block a client, give it a fixed IP. This
+  is off until you allow it, and you confirm every change. See
+  [How it talks to your console](#how-it-talks-to-your-console).
 
 ## See it in ten seconds
 
@@ -62,20 +67,28 @@ the way it was.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshot-switch.png" alt="A 24-port switch: its front panel with every socket coloured by speed, traffic over its uplink, and a list of what is plugged in where"></td>
-    <td width="50%"><img src="docs/screenshot-wifi.png" alt="The Wi-Fi page: the channels of three access points and those of the neighbours drawn as humps, airtime for each radio, and the clients with the weakest signal"></td>
+    <td width="50%"><img src="docs/screenshot-switch.png" alt="A 24-port switch: its front panel with every port coloured by speed, traffic over its uplink, and a list of the connected devices"></td>
+    <td width="50%"><img src="docs/screenshot-wifi.png" alt="The Wi-Fi page: the channels of three access points and those of neighbouring networks, channel utilisation for each radio, and the clients with the weakest signal"></td>
   </tr>
   <tr>
-    <td align="center"><sub>A switch, socket by socket</sub></td>
-    <td align="center"><sub>Your channels among the neighbours'</sub></td>
+    <td align="center"><sub>Ports, link speeds and traffic of a switch</sub></td>
+    <td align="center"><sub>Wi-Fi channels and channel utilisation</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshot-firewall.png" alt="The Firewall page: a grid of which zone can reach which, the policies of one pair in order, and a trial connection with the policy that decides it"></td>
+    <td width="50%"><img src="docs/screenshot-flows.png" alt="The Flows page: top clients, destinations, policies and countries above a list of connections, with the details of one of them on the right"></td>
+    <td width="50%"><img src="docs/screenshot-traffic.png" alt="The Traffic page: usage per hour as bars, a table of clients with their top app, download and upload, and a list of apps on the right"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Flows: every connection the console has logged</sub></td>
+    <td align="center"><sub>Traffic history by client and app</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshot-firewall.png" alt="The Firewall page: a matrix of zones, the policies between two of them in order, and a simulated connection with the policy that decides it"></td>
     <td width="50%"><img src="docs/screenshot-networks.png" alt="The Networks page: four networks with their address ranges, and a map of every address in one of them"></td>
   </tr>
   <tr>
-    <td align="center"><sub>Try a connection: which policy decides it, and why</sub></td>
-    <td align="center"><sub>Every address of a network at a glance</sub></td>
+    <td align="center"><sub>Zone matrix, policies and connection test</sub></td>
+    <td align="center"><sub>Networks and their IP addresses</sub></td>
   </tr>
 </table>
 
@@ -107,39 +120,79 @@ address.
 
 It needs a console that runs UniFi OS and is reachable from this PC: a gateway
 such as a Dream Machine or a Cloud Gateway, or a Cloud Key. So far it has been
-tested on Windows 11 with UniFi Network 11.2. Windows 10 should do as well, but
-hasn't been tried. Older versions of UniFi Network that can make an API key should
-work, with some panels left empty.
+tested on Windows 11 with UniFi Network 11.2; making changes has only been tested
+against a simulated console. Windows 10 should do as well, but hasn't been tried.
+Older versions of UniFi Network that can make an API key should work, with some
+panels left empty.
 
-## What is where
+## The pages
 
-- **Overview**: the internet line, the wiring, who is on and how fast, what
-  happened, and a health list that names what is worth a look.
+- **Overview**: the internet connection, the devices and the links between them,
+  the busiest clients, recent events, and a health list that names what is worth a
+  look.
 - **A device**: a gateway or switch with its front panel, coloured by speed,
   network, PoE or traffic. Pick one port or hold Ctrl for several, and the graph
-  and the details follow. An access point shows its radios, how busy the air is
-  and who is on it.
-- **Clients**: everything that is here, and what left in the last day. Filter by
-  any part of a name, address, maker or place. Each one has its traffic, its way to
-  the internet, its signal and its history.
-- **Wi-Fi**: your channels and the neighbours' in one picture, with advice on where
-  there is more room; airtime for every radio; the weakest signals; and who had
-  trouble joining.
-- **Networks**: VLANs, address ranges and a map of every address: in use, away,
-  free, or kept for somebody.
-- **Firewall**: which zone can reach which, every policy in the order it is read,
-  policies that can never match, and a trial that says which one would decide a
-  connection. Nothing is sent for that; it reads the rules.
-- **Events**: everything that happened, by day, with filters.
+  and the details follow. SFP modules have a list of their own, with the type and, for
+  optical ones, transmit and receive power, temperature, bias current and voltage. An
+  access point shows its radios, their channel utilisation and its clients. You can
+  restart the device or power-cycle a PoE port from here.
+- **Clients**: everything that is connected, what left in the last day, and what is
+  blocked. Filter by any part of a name, address, manufacturer or location. Each
+  client has its traffic, live or for up to 30 days, its top apps, its network path,
+  its signal and its events. You can rename it, give it a fixed IP, reconnect it if it
+  is on Wi-Fi, and block it from the network or only from the internet.
+- **Wi-Fi**: your channels and the neighbouring ones in one picture, with advice on
+  where there is more room; channel utilisation for every radio; the weakest
+  signals; failed connection attempts; and a switch for each Wi-Fi network.
+- **Networks**: VLANs, address ranges and a map of every IP address: in use,
+  offline, free or reserved.
+- **Firewall**: which zone can reach which, every policy in the order it is
+  evaluated, policies that can never match, and a connection test that says which
+  policy would decide. No traffic is sent for that; it goes by the policies. Custom
+  policies can be enabled and disabled here, and logging and flow reporting switched
+  for any policy.
+- **Events**: everything that happened, by day, including the changes you made from
+  here, with filters.
+- **Flows**: the connections the console has logged, new ones as they come in. Each
+  has its source and destination, the app, the policy that allowed or blocked it,
+  its risk and the amount of data. Filter by name, address, domain, client, country,
+  service or port. The figures above the list cover the last hour, day, week or
+  month.
+- **Traffic**: usage over 24 hours, 7, 30 or 90 days, for everybody or one client,
+  with the share of each app.
 
 **Ctrl+K** finds any device, client, port, network or address from anywhere.
-**Ctrl+F** goes to the filter on a page that has one. **Esc** goes back.
+**Ctrl+F** goes to the filter on a page that has one, **Ctrl+1** to **Ctrl+8** open
+the pages, and **Esc** goes back.
 
 ## How it talks to your console
 
-- **It can only read.** Every request goes through
-  [`shared/http.cpp`](shared/http.cpp), which has no way to choose a method or
-  attach a body: it opens a `GET`, and nothing else in the app opens a request.
+- **Reading and changing are kept apart.** Everything you see comes through
+  `HttpsReader` in [`shared/http.cpp`](shared/http.cpp). It sends `GET`, and a `POST`
+  to one address: the search in the log of flows, whose filter has to go in the
+  body. Changes go through `HttpsWriter`, and only
+  [`src/change.cpp`](src/change.cpp) sends any.
+- **You confirm every change.** The app is read-only until you allow changes, which
+  you can do in Settings or when you make the first one. Another console starts out
+  read-only again. Before a change is sent you see what it does, such as how many
+  clients lose their connection, and whether this PC is one of them. It is sent once,
+  and only if the console still has what you were shown. Then the app checks the
+  console's own data and tells you whether the change was applied. A restart, a power
+  cycle or a reconnect doesn't show there, so for those it only says that the console
+  accepted the request.
+- **Devices and the firewall go through UniFi's published API.** That covers restarting
+  a device, power-cycling a PoE port, enabling and disabling custom firewall policies,
+  and switching logging and flow reporting for any policy. Blocking a client from the
+  internet creates a policy named after it, for the firewall zone the client is in, and
+  allowing it again deletes that policy. If you have edited the policy in UniFi, the app
+  leaves it alone.
+- **It won't cut itself off.** Linkglass refuses to block the PC it runs on, or the
+  client the console runs on if that isn't the gateway.
+- **Clients and Wi-Fi go through the API behind UniFi's own web interface.** The
+  published one can't rename, reconnect or block a client or give it a fixed IP, and
+  turning a Wi-Fi network on or off through it can reset some of the network's advanced
+  settings. The other API is undocumented, so a UniFi update can break these changes. If
+  the console refuses one, you see its error.
 - **Straight to the console, on your own network.** No cloud, no account, no usage
   statistics, no update check. The app connects to nothing else.
 - **It knows your console again.** Most consoles sign their own certificate, so
@@ -153,16 +206,16 @@ work, with some panels left empty.
 - **Secrets are left alone.** Some of the console's answers have Wi-Fi passwords and
   device keys in them. The app skips those fields and never stores an answer, so it
   can't show, keep or log them.
-- **It reads the same data as the web interface**, which goes further than UniFi's
-  published API. That part is undocumented and can change with a UniFi update. If
-  something is missing after one, the panel concerned says so and the rest carries
-  on.
+- **What it reads is the same data the web interface uses**, which goes further than
+  UniFi's published API. That part is undocumented and can change with a UniFi
+  update. If something is missing after one, the panel concerned says so and the
+  rest carries on.
 
 What it keeps, in `%LOCALAPPDATA%\Linkglass`: `settings.json` with the console's
-name and address, its certificate's fingerprint, the encrypted key and how you left
-the window; one `events-….jsonl` for each console with what happened in the last 30
-days and how fast each cable ran, as text; and a small log of the app's own errors.
-Delete any of them to start that one afresh.
+name and address, its certificate's fingerprint, the encrypted key, whether changes
+are allowed and how you left the window; one `events-….jsonl` for each console with
+what happened in the last 30 days and how fast each cable ran, as text; and a small
+log of the app's own errors. Delete any of them to start that one afresh.
 
 ## Pictures you can share
 
@@ -171,15 +224,17 @@ Delete any of them to start that one afresh.
 ```
 
 shows your own network with stand-ins for what tells whose it is: the names of
-devices, clients, networks and providers, hardware addresses and public addresses.
-They are replaced before anything is drawn, the same thing gets the same stand-in
-everywhere, and a new set is made each time the app opens. Makers, models, port
-numbers and the last part of private addresses stay as they are.
+devices, clients, networks and providers, hardware addresses, serial numbers,
+public addresses, and the domains and countries among the flows. They are replaced
+before anything is drawn, the same thing gets the same stand-in everywhere, and a
+new set is made each time the app opens. Makers, models, app names, port numbers
+and the last part of private addresses stay as they are. Changes aren't available
+in this mode.
 
 ## What it doesn't do yet
 
-- Change anything. That would be a separate step, with a confirmation for each
-  change.
+- Change everything the web interface can. There is nothing yet for turning a port off
+  or moving it to another VLAN, or for port forwards and firmware updates.
 - More than one site on a console, or more than one console at a time.
 - Work away from home without a VPN to it.
 - Protect, Talk, Access and the other UniFi applications.
@@ -197,10 +252,12 @@ No third-party code: only what comes with Windows and its SDK.
 
 | File | Role |
 |---|---|
-| `shared/` | The part that isn't about networks, grown out of [Farsight](https://github.com/FutureConfig/farsight) and [Heirloom](https://github.com/FutureConfig/heirloom) and meant for all three: text, files, JSON and encryption (`util`), the `GET`-only reader with certificate check (`http`), and the Direct2D interface on an HDR swap chain (`ui`, `draw`) |
+| `shared/` | The part that isn't about networks, grown out of [Farsight](https://github.com/FutureConfig/farsight) and [Heirloom](https://github.com/FutureConfig/heirloom) and meant for all three: text, files, JSON and encryption (`util`), the reader and the writer with their certificate check (`http`), and the Direct2D interface on an HDR swap chain (`ui`, `draw`) |
 | `src/read.cpp`, `src/model.h` | From the console's answers to a picture of the network |
 | `src/live.*` | Asks the console, each part as often as it changes; keeps the last hours; notices what happened |
-| `src/rules.*` | Reads the firewall the way the gateway does, for the trial connection |
+| `src/past.*` | Usage by client and app, and the log of flows, fetched as far back as a page needs them |
+| `src/change.*` | Everything that changes something: what it is called, what it affects, what is sent, and whether it worked |
+| `src/rules.*` | Reads the firewall the way the gateway does, for the connection test |
 | `src/health.*` | What is worth a look |
 | `src/mask.cpp` | The stand-ins behind `--mask` |
 | `src/demo.cpp` | The invented house behind `--demo`: it answers like a console, so all the rest runs as usual |

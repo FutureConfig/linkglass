@@ -1,11 +1,12 @@
 // What surrounds every page: the sidebar, the tools at the top right, news about the connection, and the boxes
-// that open over a page (Find, Settings).
+// that open over a page (Find, Settings, the one that asks before a change).
 #include "../app.h"
 
 namespace app {
 
 namespace {
-enum class Over : uint8_t { None, Find, Settings, Choose } g_over = Over::None;
+enum class Over : uint8_t { None, Find, Settings, Choose, Confirm } g_over = Over::None;
+bool g_fresh = false;  // it was opened in this frame
 struct {
   R anchor;
   std::string hint, last;
@@ -16,6 +17,14 @@ struct {
   int at = 0;
   Scroll scroll;
 } g_choose;
+struct {
+  net::Change what;
+  bool sent = false;     // and this box shows how it goes
+  double ready = 0;      // the button that sends it works from here on, not under a double click
+  std::string title;     // as it was when it was asked: a new name would change it
+  TextField field;       // for a name or an address
+} g_confirm;
+double g_told = 0;  // the change whose result that box has shown
 TextField g_find;
 int g_findAt = 0;
 Scroll g_findScroll, g_navScroll;
@@ -89,7 +98,7 @@ void sidebar(const R& r) {
   for (const net::Policy& p : N->policies) mine += !p.builtin;
   const float x = r.x + 10, w = r.w - 21, foot = 46;
   const R room{r.x, r.y + brandH, r.w - 1, r.h - brandH - foot};
-  const float need = 30 + 34 + 30.f * N->devices.size() + 34 + 120 + 34 + 30;
+  const float need = 30 + 34 + 30.f * N->devices.size() + 34 + 120 + 34 + 90;
   pushClip(room);
   float y = room.y - scroll(g_navScroll, room, need);
   auto row = [&](bool on) -> std::pair<R, bool> {
@@ -150,17 +159,19 @@ void sidebar(const R& r) {
   page(Page::Firewall, I_FIREWALL, "Firewall", count(mine));
   head("HISTORY");
   page(Page::Events, I_EVENTS, "Events", "");
+  page(Page::Flows, I_FLOWS, "Flows", "");
+  page(Page::Traffic, I_TRAFFIC, "Traffic", "");
   popClip();
 
   const R f{x, r.b() - foot, w, 34};
   if (N->demo) {
-    if (button(f, "Connect to your console")) disconnect();
+    if (button(f, "Connect to a Console")) disconnect();
     return;
   }
   fill({r.x, r.b() - foot - 1, r.w - 1, 1}, col(pal::border));
   const bool fine = link_.phase == net::Link::Live;
   mark(f.x + 20, f.cy() - 4, link_.phase == net::Link::Connecting || link_.phase == net::Link::Trouble ? 1 : fine ? 0 : 2);
-  textC(f.x + 38, f.cy() - 4, F_SMALL, col(pal::dim), fine ? fc::fmt("Live, answers in %.0f ms", link_.ms) : link_.phase == net::Link::Connecting ? "Connecting" : link_.phase == net::Link::Trouble ? "Not answering" : "Not connected");
+  textC(f.x + 38, f.cy() - 4, F_SMALL, col(pal::dim), fine ? fc::fmt("Live, %.0f ms response", link_.ms) : link_.phase == net::Link::Connecting ? "Connecting" : link_.phase == net::Link::Trouble ? "Not responding" : "Not connected");
 }
 
 // ---- top right --------------------------------------------------------------------------------------
@@ -168,7 +179,7 @@ void findBox(const R& r) {
   const bool hov = hover(r);
   card(r, 8, col(pal::field), col(hov ? pal::borderHover : pal::border));
   icon("M7 11.500a4.500 4.500 0 1 0 0-9 4.500 4.500 0 0 0 0 9zM10.500 10.500L14 14", r.x + 11, r.cy() - 7, 14, col(pal::dim), 1.5f);
-  textC(r.x + 32, r.cy(), F_BODY, col(hov ? pal::text2 : pal::dim), r.w < 200 ? "Find" : "Find anything");
+  textC(r.x + 32, r.cy(), F_BODY, col(hov ? pal::text2 : pal::dim), "Search");
   const float w = textW(F_KEY, "Ctrl K") + 10;
   const R k{r.r() - w - 6, r.cy() - 9, w, 18};
   if (r.w >= 200) rstroke(k, 4, col(0x252B39)), textC(k.cx(), k.cy(), F_KEY, col(pal::dim), "Ctrl K", 1);
@@ -176,7 +187,7 @@ void findBox(const R& r) {
   if (clicked(r)) openFind();
 }
 float headerTools(float right, float cy) {
-  static const char* levels[] = {"off", "subtle", "vivid", "max"};
+  static const char* levels[] = {"Off", "Subtle", "Vivid", "Max"};
   const bool tight = G.W < 1160;
   float x = right - buttonW("Settings", B_TOOL);
   if (button({x, cy - 13, right - x, 26}, "Settings", B_TOOL)) openSettings();
@@ -188,7 +199,7 @@ float headerTools(float right, float cy) {
     const bool hov = hover(b);
     card(b, 7, col(hov ? pal::btnHover : pal::panel), acc(pal::hdr, hov ? 0.9f : 0.55f));
     textC(b.cx(), b.cy(), F_SMALL, acc(pal::hdr, 1, hdrLevel() ? 0.6f : 0), s, 1);
-    if (hov) cursor(IDC_HAND), tip("How brightly the colours shine on this HDR monitor");
+    if (hov) cursor(IDC_HAND), tip("HDR brightness");
     if (clicked(b)) cfg.hdr = (hdrLevel() + 1) % 4, setHdrLevel(cfg.hdr), saveSettings();
   }
   const float w = tight ? 104.f : 232.f;
@@ -204,9 +215,9 @@ void banner(R& a) {
   const bool trouble = l.phase == net::Link::Trouble;
   if (trouble && !silent()) return;  // a hiccup
   const uint32_t c = trouble ? pal::warn : pal::bad;
-  const char* act = trouble ? "Try now" : "Connect again";
+  const char* act = trouble ? "Retry" : "Reconnect";
   const float w = buttonW(act), tw = a.w - 38 - 14 - w - 8;
-  const std::string s = l.text + (fc::unixNow() - l.good < 3 ? "" : " What you see is from " + fc::agoOf(l.good) + ".");
+  const std::string s = l.text + (fc::unixNow() - l.good < 3 ? "" : " Showing data from " + fc::agoOf(l.good) + ".");
   const float th = para({0, 0, tw, 0}, F_BODY, col(pal::text), s, 19, false);
   const R r{a.x, a.y + 12, a.w, std::max(44.f, th + 22)};
   card(r, 10, col(c, 0.10f), col(c, 0.45f));
@@ -227,16 +238,16 @@ bool waiting(const R& a) {
   if (!bad && !slow) {
     spinner(a.cx(), cy - 40, 13, acc(pal::cyan));
     moving();
-    text(a.cx(), cy, F_BOLD, col(pal::text2), "Asking the console", 1);
+    text(a.cx(), cy, F_BOLD, col(pal::text2), "Loading", 1);
     return true;
   }
   mark(a.cx(), cy - 34, bad ? 2 : 1);
-  text(a.cx(), cy - 14, F_BOLD, col(pal::text), wrong ? "The certificate isn't the one from before" : bad ? "The console won't let the app in" : "The console can't be reached", 1);
+  text(a.cx(), cy - 14, F_BOLD, col(pal::text), wrong ? "The certificate has changed" : bad ? "Access denied by the console" : "Console unreachable", 1);
   const R box{a.cx() - 220, cy + 12, 440, 80};
-  const std::string say = link_.text + (bad ? "" : " The app keeps trying.");
+  const std::string say = link_.text + (bad ? "" : " Retrying automatically.");
   const float h = para(box, F_BODY, col(pal::dim), say, 19, false);
   para(box, F_BODY, col(pal::dim), say, 19, true, true);
-  const char *first = bad ? "Connect again" : "Try again", *second = bad ? "Try again" : "Connect to another";
+  const char *first = bad ? "Reconnect" : "Retry", *second = bad ? "Retry" : "Use Another Console";
   const float w1 = buttonW(first, B_GO), w2 = buttonW(second);
   const float x = a.cx() - (w1 + w2 + 10) / 2;
   const bool one = button({x, box.y + h + 18, w1, 32}, first, B_GO), two = button({x + w1 + 10, box.y + h + 18, w2, 32}, second);
@@ -254,6 +265,7 @@ struct Hit {
   Color tint;
   View to;
   int port = 0;
+  std::string flows;  // what to look for in the log of flows
 };
 /** 0 if some word is nowhere in it; more for a better place. */
 int match(const std::vector<std::string>& words, const std::string& name, const std::vector<std::string>& also) {
@@ -285,25 +297,29 @@ std::vector<Hit> search(const std::string& q) {
     std::erase(flat, ':');
     const net::Network* w = N->network(c.networkId);
     const int s = match(words, nameOf(c), {c.host, c.ip, c.mac, flat, c.maker, c.model, c.ssid, w ? w->name : "", placeOf(*N, c)});
-    add(s ? s + (c.online ? 5 : 0) : 0, {0, nameOf(c), (c.online ? placeOf(*N, c) : "last seen " + fc::agoOf(c.seen)) + (c.ip.empty() ? "" : "  \xC2\xB7  " + c.ip), c.online ? "client" : "offline", c.wired ? I_CABLE : I_WIFI, c.online ? c.wired ? acc(pal::green) : acc(bandColor(c.band)) : col(pal::faint), {Page::Clients, c.mac}});
+    const std::string at = c.online ? placeOf(*N, c) : c.seen > 0 ? "last seen " + fc::agoOf(c.seen) : "";
+    add(s ? s + (c.online ? 5 : 0) : 0, {0, nameOf(c), at + (at.empty() || c.ip.empty() ? "" : "  \xC2\xB7  ") + c.ip, c.online ? "Client" : "Offline", c.wired ? I_CABLE : I_WIFI, c.online ? c.wired ? acc(pal::green) : acc(bandColor(c.band)) : col(pal::faint), {Page::Clients, c.mac}});
   }
   for (const net::Device& d : N->devices) {
-    add(match(words, d.name, {d.model, d.ip, d.mac, "device", d.kind == net::Kind::Ap ? "access point" : d.kind == net::Kind::Switch ? "switch" : "gateway router"}) + (words.empty() ? 3 : 1),
-        {0, d.name, d.model + (d.ip.empty() ? "" : "  \xC2\xB7  " + d.ip), "device", d.kind == net::Kind::Ap ? I_AP : d.kind == net::Kind::Gateway ? I_GATEWAY : I_SWITCH, acc(pal::cyan), {Page::Device, d.mac}});
+    const int s = match(words, d.name, {d.model, d.ip, d.mac, "device", d.kind == net::Kind::Ap ? "access point" : d.kind == net::Kind::Switch ? "switch" : "gateway router"});
+    add(s ? s + (words.empty() ? 3 : 1) : 0,
+        {0, d.name, d.model + (d.ip.empty() ? "" : "  \xC2\xB7  " + d.ip), "Device", d.kind == net::Kind::Ap ? I_AP : d.kind == net::Kind::Gateway ? I_GATEWAY : I_SWITCH, acc(pal::cyan), {Page::Device, d.mac}});
     if (words.empty()) continue;
     for (const net::Port& p : d.ports)
-      if (!p.name.empty()) add(match(words, p.name, {d.name}) - 1, {0, p.name, d.name + ", port " + std::to_string(p.idx), "port", I_CABLE, col(pal::soft), {Page::Device, d.mac}, p.idx});
+      if (!p.name.empty()) add(match(words, p.name, {d.name}) - 1, {0, p.name, d.name + ", port " + std::to_string(p.idx), "Port", I_CABLE, col(pal::soft), {Page::Device, d.mac}, p.idx});
   }
-  for (const net::Network& w : N->networks) add(match(words, w.name, {w.subnet, "network vlan " + std::to_string(w.vlan)}), {0, w.name, w.subnet, "network", I_NETWORKS, acc(hueOf(&w)), {Page::Networks, w.id}});
+  for (const net::Network& w : N->networks) add(match(words, w.name, {w.subnet, "network vlan " + std::to_string(w.vlan)}), {0, w.name, w.subnet, "Network", I_NETWORKS, acc(hueOf(&w)), {Page::Networks, w.id}});
   for (const net::Wlan& w : N->wlans) add(match(words, w.name, {"wi-fi wifi wireless ssid"}), {0, w.name, w.security, "Wi-Fi", I_WIFI, acc(pal::cyan), {Page::Wifi}});
   if (!words.empty())
     for (const net::Policy& p : N->policies)
-      if (!p.builtin && !p.name.empty()) add(match(words, p.name, {"firewall policy"}) - 2, {0, p.name, zoneName(*N, p.from.zoneId) + " to " + zoneName(*N, p.to.zoneId), "policy", I_FIREWALL, col(pal::soft), {Page::Firewall, p.id}});
-  static const std::tuple<const char*, const char*, Page> pages[] = {{"Overview", I_OVERVIEW, Page::Overview}, {"Clients", I_CLIENTS, Page::Clients}, {"Wi-Fi", I_WIFI, Page::Wifi}, {"Networks", I_NETWORKS, Page::Networks}, {"Firewall", I_FIREWALL, Page::Firewall}, {"Events", I_EVENTS, Page::Events}};
+      if (!p.builtin && !p.name.empty()) add(match(words, p.name, {"firewall policy"}) - 2, {0, p.name, zoneName(*N, p.from.zoneId) + " to " + zoneName(*N, p.to.zoneId), "Policy", I_FIREWALL, col(pal::soft), {Page::Firewall, p.id}});
+  static const std::tuple<const char*, const char*, Page> pages[] = {{"Overview", I_OVERVIEW, Page::Overview}, {"Clients", I_CLIENTS, Page::Clients}, {"Wi-Fi", I_WIFI, Page::Wifi}, {"Networks", I_NETWORKS, Page::Networks}, {"Firewall", I_FIREWALL, Page::Firewall}, {"Events", I_EVENTS, Page::Events}, {"Flows", I_FLOWS, Page::Flows}, {"Traffic", I_TRAFFIC, Page::Traffic}};
   for (auto& [name, ico, p] : pages)
-    if (!words.empty()) add(match(words, name, {}), {0, name, "", "page", ico, col(pal::text2), {p}});
+    if (!words.empty()) add(match(words, name, {}), {0, name, "", "Page", ico, col(pal::text2), {p}});
   std::stable_sort(v.begin(), v.end(), [](const Hit& a, const Hit& b) { return a.score > b.score; });
   if (v.size() > 60) v.resize(60);
+  // An address or a domain out there is in no list here, but it may be in the log.
+  if (const std::string s = fc::trim(q); s.size() > 2) v.push_back({0, "Flows matching \xE2\x80\x9C" + s + "\xE2\x80\x9D", "", "Flows", I_FLOWS, col(pal::text2), {Page::Flows}, 0, s});
   return v;
 }
 
@@ -323,9 +339,9 @@ void findOver() {
   const R box{(G.W - w) / 2, 84, w, 58 + (n ? shownH + 10 : 44)};
   shadow(box, 12, 26, 0.9f);
   card(box, 12, col(pal::panel), col(0x2A3348));
-  textField(g_find, {box.x + 10, box.y + 10, box.w - 20, 38}, "A client, device, network, address or port", true);
+  textField(g_find, {box.x + 10, box.y + 10, box.w - 20, 38}, "Search clients, devices, networks, IPs, ports and flows", true);
   if (!n) {
-    text(box.cx(), box.y + 64, F_BODY, col(pal::dim), "Nothing by that name", 1);
+    text(box.cx(), box.y + 64, F_BODY, col(pal::dim), "No results", 1);
   }
   const int before = g_findAt;
   if (key(VK_DOWN)) g_findAt++;
@@ -357,11 +373,12 @@ void findOver() {
   if (open) {
     const Hit h = hits[g_findAt];
     g_over = Over::None;
+    if (!h.flows.empty()) return showFlows({.text = h.flows});
     if (h.port) selectPort(h.to.id, h.port);
     go(h.to.page, h.to.id);
     return;
   }
-  if (key(VK_ESCAPE) || (in.pressed && !box.has(in.mx, in.my))) g_over = Over::None;
+  if (key(VK_ESCAPE) || dismissed(box)) g_over = Over::None;
 }
 
 // ---- a list to pick from --------------------------------------------------------------------------------------
@@ -378,7 +395,7 @@ void chooseOver() {
   shadow(box, 10, 18, 0.85f);
   card(box, 10, col(0x131722), col(0x2A3348));
   textField(c.field, {box.x + 7, box.y + 7, box.w - 14, 30}, c.hint, true);
-  if (!n) textC(box.cx(), box.y + 46 + kRow / 2, F_BODY, col(pal::dim), "Nothing by that name", 1);
+  if (!n) textC(box.cx(), box.y + 46 + kRow / 2, F_BODY, col(pal::dim), "No results", 1);
   const int before = c.at;
   if (key(VK_DOWN)) c.at++;
   if (key(VK_UP)) c.at--;
@@ -412,12 +429,133 @@ void chooseOver() {
     dirty(2);
     return c.took(key_);
   }
-  if (key(VK_ESCAPE) || (in.pressed && !box.has(in.mx, in.my))) g_over = Over::None, dirty(2);
+  if (key(VK_ESCAPE) || dismissed(box)) g_over = Over::None, dirty(2);
+}
+
+// ---- before a change ---------------------------------------------------------------------------------------------
+bool under(const net::Changing& c) { return c.phase == net::Changing::Sending || c.phase == net::Changing::Waiting; }
+/** Puts what a client has now into the field: to be typed over or, for an address it happens to have, to be kept. */
+void fillIn() {
+  net::Change& c = g_confirm.what;
+  if (!net::typed(c) || c.was || !N->record(c.id)) return;  // its record can still be on the way
+  const net::Client* k = N->client(c.id);
+  c.was = net::present(*N, c);
+  g_confirm.field.set(!c.was->empty() || !k ? *c.was : c.kind == net::Change::Name ? nameOf(*k) : k->ip);
+  g_confirm.field.anchor = 0, g_confirm.field.focused = true;
+}
+void confirmOver() {
+  net::Change& c = g_confirm.what;
+  fillIn();
+  const bool allowed = cfg.changes || N->demo;
+  const auto state = live ? live->changing() : nullptr;
+  if (live && c.kind >= net::Change::Reconnect) live->want("records", 5);  // what is shown here should be how it is now
+  const std::string no = masked() ? "Changes aren't available while names are hidden." : g_confirm.sent ? "" : net::barred(*N, c);
+  std::string title = g_confirm.title;
+  std::vector<std::pair<std::string, Color>> say;
+  int mark_ = -1;
+  bool busy = false;
+  if (g_confirm.sent && state) {
+    busy = under(*state);
+    const Color ink = col(pal::text2);
+    if (busy) say = {{state->phase == net::Changing::Sending ? "Applying the change\xE2\x80\xA6" : "Waiting for the console to report the new setting\xE2\x80\xA6", ink}};
+    else if (state->phase == net::Changing::Done && state->text.empty()) return void(g_over = Over::None);  // the notice at the bottom says so
+    else g_told = state->at, say = {{state->text, ink}}, mark_ = state->phase == net::Changing::Failed ? 2 : 1, title = state->phase == net::Changing::Failed ? "Change Failed" : state->phase == net::Changing::Unsure ? "Change Not Confirmed" : "Change Applied";
+  } else if (!no.empty()) {
+    say = {{no, col(pal::text2)}};
+  } else if (!allowed) {
+    title = "Allow changes to this console?";
+    say = {{"Linkglass is read-only until you allow changes. You confirm each change before it is sent, and can turn this off again in Settings.", col(pal::text2)}};
+  } else {
+    for (const std::string& s : net::effects(*N, c)) say.push_back({s, col(pal::text2)});
+    if (std::any_of(N->clients.begin(), N->clients.end(), [&](const net::Client& k) { return isThisPc(k) && net::cutsOff(*N, c, k.mac); }))
+      say.push_back({c.kind == net::Change::Internet ? "This is the PC Linkglass runs on." : c.kind == net::Change::Reconnect ? "This is the PC Linkglass runs on, which is offline until then." : c.kind == net::Change::Wifi ? "This PC is connected to it. To enable it again you will need another connection to the console." : "This PC is connected through it and goes offline as well.", col(pal::warn)});
+  }
+
+  const bool asking = !g_confirm.sent && no.empty(), typing = asking && allowed && net::typed(c);
+  const float w = 460, inner = w - 48, lead = busy || mark_ >= 0 ? 26.f : 0.f;
+  float need = typing ? 66.f : 0;
+  for (auto& [s, ink] : say) need += para({0, 0, inner - lead, 0}, F_BODY, ink, s, 19, false) + 8;
+  const R box{(G.W - w) / 2, std::max(20.f, (G.H - need - 132) / 2 - 20), w, need + 132};
+  shadow(box, 14, 30, 0.9f);
+  card(box, 14, col(pal::panel), col(0x2A3348));
+  text(box.x + 24, box.y + 20, F_MED, col(pal::text), fit(F_MED, title, inner));
+  float y = box.y + 58;
+  if (busy) moving(), spinner(box.x + 32, y + 9, 7, acc(pal::cyan));
+  if (mark_ >= 0) mark(box.x + 31, y + 9, mark_);
+  std::string wrong;
+  if (typing) {
+    textField(g_confirm.field, {box.x + 24, y, inner, 34}, c.kind == net::Change::Name ? "Name" : "IP address");
+    c.text = fc::trim(g_confirm.field.value());
+    wrong = net::invalid(*N, c);
+    textC(box.x + 24, y + 48, F_SMALL, col(pal::warn), fit(F_SMALL, wrong, inner));
+    y += 66;
+  }
+  for (auto& [s, ink] : say) y += para({box.x + 24 + lead, y, inner - lead, 400}, F_BODY, ink, s, 19) + 8;
+
+  const std::string go = allowed ? net::verb(*N, c) : "Allow Changes", other = asking ? "Cancel" : "Close";
+  const bool grave = allowed && (c.kind == net::Change::Restart || c.kind == net::Change::PowerCycle || ((c.kind == net::Change::Wifi || c.kind == net::Change::Policy || c.kind == net::Change::Internet || c.kind == net::Change::Access) && !c.on));
+  float right = box.r() - 24;
+  const float by = box.b() - 24 - 34;
+  if (asking) {
+    const float gw = std::max(96.f, buttonW(go));
+    const bool can = now() >= g_confirm.ready && !(state && under(*state)) && wrong.empty() && !(typing && c.text == net::present(*N, c));  // one change at a time
+    if (button({right - gw, by, gw, 34}, go, grave ? B_DANGER : B_GO, can) || (typing && can && key(VK_RETURN))) {
+      if (!allowed) cfg.changes = true, saveSettings(), g_confirm.ready = now() + 0.5;
+      else if (live->change(c)) g_confirm.sent = true;
+      dirty(2);
+    }
+    if (now() < g_confirm.ready) moving();
+    right -= gw + 10;
+  }
+  const float ow = std::max(86.f, buttonW(other));
+  if (button({right - ow, by, ow, 34}, other) || key(VK_ESCAPE) || dismissed(box)) g_over = Over::None, dirty(2);
+}
+/** How the last changes went, for a moment each. What a box says about its own change isn't said twice. */
+void notice() {
+  struct Note {
+    double at;  // when it came to this, which also tells them apart
+    bool under;
+    int mark;
+    std::string text;
+    double stay, since = 0;
+  };
+  static std::vector<Note> notes;
+  static double last = 0;
+  const auto c = live ? live->changing() : nullptr;
+  if (!c) return notes.clear();
+  if (c->at != last) {
+    last = c->at;
+    std::erase_if(notes, [](const Note& x) { return x.under; });  // that one has come further
+    // What was done, and what the console said about it: a warning can come with a change that was made.
+    const bool done = c->phase == net::Changing::Done, clean = done && c->text.empty();
+    if (under(*c)) notes.push_back({last, true, 0, net::named(*N, c->what, "Applying the change\xE2\x80\xA6"), 1e9});
+    else notes.push_back({last, false, c->phase == net::Changing::Failed ? 2 : clean ? 0 : 1, done && c->works ? c->noted + (clean ? "" : ". " + c->text) : net::named(*N, c->what, c->text), clean ? 5. : 20.});
+  }
+  std::erase_if(notes, [](const Note& x) { return x.at == g_told || (x.since && now() - x.since > x.stay); });
+  float bottom = G.H - 22;
+  for (size_t i = notes.size(); i-- > 0;) {  // the latest at the bottom, and those from before above it
+    Note& x = notes[i];
+    if (x.at == last && g_over == Over::Confirm && g_confirm.sent) continue;
+    if (!x.since) x.since = now();
+    moving();
+    const double age = now() - x.since;
+    const float a = static_cast<float>(std::clamp(std::min(age / 0.15, (x.stay - age) / 0.4), 0., 1.));
+    const float w = std::min({G.W - kSide - 60, 640.f, textW(F_BODY, x.text) + 62}), h = std::max(40.f, para({0, 0, w - 58, 0}, F_BODY, {}, x.text, 19, false) + 21);
+    const R box{kSide + (G.W - kSide - w) / 2, bottom - h, w, h};
+    shadow(box, 10, 18, 0.7f * a);
+    card(box, 10, col(0x131722, a), col(0x2A3348, a));
+    const float cy = box.y + 20;
+    if (x.under) spinner(box.x + 22, cy, 7, acc(pal::cyan, a));
+    else mark(box.x + 22, cy, x.mark);
+    if (h > 41) para({box.x + 40, box.y + 11, w - 58, h}, F_BODY, col(pal::text, a), x.text, 19);
+    else textC(box.x + 40, cy, F_BODY, col(pal::text, a), fit(F_BODY, x.text, w - 56));
+    bottom -= h + 8;
+  }
 }
 
 // ---- Settings --------------------------------------------------------------------------------------------------
 void settingsOver() {
-  const float w = 560, h = N->demo ? 432.f : 454.f;
+  const float w = 560, h = N->demo ? 412.f : 504.f;
   const R box{(G.W - w) / 2, std::max(20.f, (G.H - h) / 2 - 20), w, h};
   shadow(box, 14, 30, 0.9f);
   card(box, 14, col(pal::panel), col(0x2A3348));
@@ -431,35 +569,40 @@ void settingsOver() {
 
   line("Console");
   if (N->demo) {
-    text(vx, y, F_BODY, col(pal::text), "None. This is an invented network to look around in.");
+    text(vx, y, F_BODY, col(pal::text), "Demo network (no console connected)");
     y += 26;
-    if (link(vx, y, F_BODY, "Connect to your console", acc(pal::cyan))) g_over = Over::None, disconnect();
+    if (link(vx, y, F_BODY, "Connect to a Console", acc(pal::cyan))) g_over = Over::None, disconnect();
   } else {
-    text(vx, y, F_BODY, col(pal::text), fit(F_BODY, N->console + (N->consoleModel.empty() ? "" : "  \xC2\xB7  " + N->consoleModel) + (N->app.empty() ? "" : "  \xC2\xB7  Network " + N->app), rw));
+    text(vx, y, F_BODY, col(pal::text), fit(F_BODY, N->console + (N->models.count(N->consoleCode) ? "  \xC2\xB7  " + N->models.at(N->consoleCode) : "") + (N->app.empty() ? "" : "  \xC2\xB7  Network " + N->app), rw));
     y += 22;
     if (!cfg.host.empty() && !masked()) text(vx, y, F_BODY, col(pal::dim), cfg.host + (cfg.port == 443 ? "" : ":" + std::to_string(cfg.port)));
     y += 24;
-    if (link(vx, y, F_BODY, "Disconnect and forget the key", acc(pal::cyan))) {
+    if (link(vx, y, F_BODY, "Disconnect and Delete API Key", acc(pal::cyan))) {
       fc::wipe(cfg.key);
-      cfg.host.clear(), cfg.cert.clear(), cfg.console.clear();
+      cfg.host.clear(), cfg.cert.clear(), cfg.console.clear(), cfg.changes = false;
       saveSettings();
       g_over = Over::None;
       disconnect();
     }
   }
   y += 38;
-  line("Brightness");
+  line("HDR Brightness");
   if (G.hdr) {
-    text(vx, y, F_BODY, col(pal::text), G.maxNits > 0 ? fc::fmt("This monitor reaches %.0f nits. Ordinary white is %.0f.", G.maxNits, G.sdrNits) : fc::fmt("Ordinary white is %.0f nits. This monitor doesn't say how bright it can go.", G.sdrNits));
+    text(vx, y, F_BODY, col(pal::text), G.maxNits > 0 ? fc::fmt("Peak brightness %.0f nits, SDR white %.0f nits", G.maxNits, G.sdrNits) : fc::fmt("SDR white %.0f nits. This monitor doesn't report its peak brightness.", G.sdrNits));
     const int hit = segmented(vx, y + 26, {"Off", "Subtle", "Vivid", "Max"}, hdrLevel());
     if (hit >= 0) cfg.hdr = hit, setHdrLevel(hit), saveSettings();
     y += 68;
   } else {
-    para({vx, y, rw, 40}, F_BODY, col(pal::text), "This monitor isn't in HDR mode. On one that is, the colours can shine brighter than white.", 19);
+    para({vx, y, rw, 40}, F_BODY, col(pal::text), "This monitor isn't in HDR mode. In HDR mode, accent colours can be brighter than white.", 19);
     y += 54;
   }
-  line("Keys");
-  static const std::pair<const char*, const char*> keys[] = {{"Ctrl K", "find anything"}, {"Esc", "go back"}, {"F5", "ask for everything again"}, {"Ctrl 1 to 6", "open a page"}};
+  if (!N->demo) {
+    line("Changes");
+    if (checkbox(vx, y + 1, "Allow Changes", cfg.changes)) cfg.changes = !cfg.changes, saveSettings(), dirty(2);
+    y += 39 + para({vx + 25, y + 22, rw - 25, 40}, F_SMALL, col(pal::dim), "Restart devices, block or rename clients, set fixed IPs, and enable or disable Wi-Fi networks and firewall policies.", 17);
+  }
+  line("Shortcuts");
+  static const std::pair<const char*, const char*> keys[] = {{"Ctrl K", "Search"}, {"Esc", "Back"}, {"F5", "Refresh"}, {"Ctrl 1 to 8", "Open a page"}};
   for (auto& [k, what] : keys) {
     text(vx, y, F_BODY, col(pal::text2), k);
     text(vx + 90, y, F_BODY, col(pal::dim), what);
@@ -469,39 +612,44 @@ void settingsOver() {
   line("About");
   text(vx, y, F_BODY, col(pal::text), APP_NAME " " APP_VERSION ", open source under the MIT licence");
   y += 24;
-  para({vx, y, rw, 90}, F_BODY, col(pal::dim), "This version can only look. It asks the console questions and has no way to change anything on it.", 19);
-  y += 44;
+  para({vx, y, rw, 90}, F_BODY, col(pal::dim), "Nothing on the console is changed without your confirmation.", 19);
+  y += 26;
   para({vx, y, rw, 60}, F_SMALL, col(pal::soft), "Not made, endorsed or supported by Ubiquiti. UniFi is a trademark of Ubiquiti Inc.", 17);
-  if (key(VK_ESCAPE) || (in.pressed && !box.has(in.mx, in.my))) g_over = Over::None;
+  if (key(VK_ESCAPE) || dismissed(box)) g_over = Over::None;
 }
 }  // namespace
 
+static void open(Over o) { g_over = o, g_fresh = true, dirty(2); }
 void openFind() {
-  g_over = Over::Find;
   g_find.clear();
   g_find.focused = true;
   g_findAt = 0;
   g_findScroll = {};
-  dirty(2);
+  open(Over::Find);
 }
 void choose(const R& anchor, std::string_view hint, std::function<std::vector<Choice>(const std::string&)> make, std::function<void(const std::string&)> took) {
   if (!painting()) return;
   g_choose = {anchor, std::string(hint), "\x01", std::move(make), std::move(took), {}, {}, 0, {}};
   g_choose.field.focused = true;
-  g_over = Over::Choose;
-  dirty(2);
+  open(Over::Choose);
 }
-void openSettings() {
-  g_over = Over::Settings;
-  dirty(2);
+void ask(const net::Change& c) {
+  if (!painting()) return;
+  g_confirm = {c, false, now() + 0.35, net::question(*N, c)};
+  open(Over::Confirm);
 }
+void openSettings() { open(Over::Settings); }
 bool overlayOpen() { return g_over != Over::None; }
 void overlays() {
+  if (g_fresh) in.pressed = false, in.clicks.clear();  // a tap goes down and up at once, and isn't meant for the box it opened as well
   const float a = anim(hid("over"), overlayOpen() && g_over != Over::Choose ? 1.f : 0.f, 26.f);
   if (a > 0.01f) fill({0, 0, G.W, G.H}, col(0x020306, 0.55f * a));
   if (g_over == Over::Find) findOver();
   else if (g_over == Over::Settings) settingsOver();
   else if (g_over == Over::Choose) chooseOver();
+  else if (g_over == Over::Confirm) confirmOver();
+  g_fresh = false;
+  notice();
 }
 
 }  // namespace app

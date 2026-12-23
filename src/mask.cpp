@@ -58,14 +58,33 @@ class Masked : public Source {
   void cancel() override { inner_->cancel(); }
 
   fc::HttpReply get(const std::string& path, int ms) override {
-    std::string real = path;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      for (size_t p = 0; p < real.size(); p++)
-        if (macAt(real, p))
-          if (auto it = realMac_.find(real.substr(p, 17)); it != realMac_.end()) real.replace(p, 17, it->second);
-    }
-    fc::HttpReply r = inner_->get(real, ms);
+    return rewritten(inner_->get(unmasked(path), ms), path.find("/models") != std::string::npos || path.find("/dpi/") != std::string::npos ? Same : Change);
+  }
+  fc::HttpReply ask(const std::string& path, const std::string& body, int ms) override { return rewritten(inner_->ask(path, unmasked(body), ms), Change); }
+  /** The names in it would be the stand-ins, so nothing goes through. */
+  fc::HttpReply send(fc::HttpsWriter::Method, const std::string&, const std::string&) override {
+    fc::HttpReply no;
+    no.error = "Changes aren't available while names are hidden";
+    return no;
+  }
+
+ private:
+  enum Mode { Change, Same, Rule };  // Rule: a policy, whose name may end in one of the owner's words
+  /** With the real hardware and private addresses and countries in place of the stand-ins. */
+  std::string unmasked(std::string real) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t p = 0; p < real.size(); p++)
+      if (macAt(real, p))
+        if (auto it = realMac_.find(real.substr(p, 17)); it != realMac_.end()) real.replace(p, 17, it->second);
+    if (const size_t p = real.find("_region\":[\""); p != std::string::npos)
+      for (auto& [is, stand] : region_)
+        if (real.compare(p + 11, stand.size(), stand) == 0) {
+          real.replace(p + 11, stand.size(), is);
+          break;
+        }
+    return real;
+  }
+  fc::HttpReply rewritten(fc::HttpReply r, Mode mode) {
     if (!r.ok()) {
       r.body.clear();
       return r;
@@ -77,24 +96,25 @@ class Masked : public Source {
     }
     fc::JsonOut out;
     std::lock_guard<std::mutex> lk(mu_);
-    write(out, {}, d.root(), path.find("/models") != std::string::npos ? Same : Change);
+    write(out, {}, d.root(), mode);
     r.body = out.text();
     return r;
   }
-
- private:
-  enum Mode { Change, Same, Rule };  // Rule: a built-in policy, whose name may end in one of the owner's words
   void write(fc::JsonOut& o, std::string_view key, fc::Json v, Mode mode) {
     if (v.isObj()) {
       // What came with the gateway is called the same everywhere.
       const Mode inside = mode != Change ? mode : v["predefined"].flag() ? Rule : !v["zone_key"].view().empty() || key == "temperatures" ? Same : Change;
+      const bool end = key == "source" || key == "destination";  // of a flow: its id can be the domain
       o.obj(key);
       for (fc::Json c : v)
-        if (!fc::startsWith(c.key(), "x_")) write(o, addresses(c.key()), c, !c.isObj() && !c.isArr() ? inside : mode == Same ? Same : Change);
+        if (!fc::startsWith(c.key(), "x_") && !(end && c.key() == "id")) write(o, key.find("_by_region") != std::string_view::npos ? region(c.key()) : addresses(c.key()), c, !c.isObj() && !c.isArr() ? inside : mode == Same ? Same : Change);
       o.end();
     } else if (v.isArr()) {
       o.arr(key);
-      for (fc::Json c : v) write(o, {}, c, mode == Same || key == "temperatures" ? Same : Change);
+      for (fc::Json c : v) {
+        if (c.isStr() && mode != Same) o.s({}, word(key, c.view()));
+        else write(o, {}, c, mode == Same || key == "temperatures" ? Same : key == "policies" ? Rule : Change);
+      }
       o.end();
     } else if (v.isStr()) {
       o.s(key, mode == Same ? std::string(v.view()) : mode == Rule && key == "name" ? rule(v.view()) : word(key, v.view()));
@@ -108,6 +128,7 @@ class Masked : public Source {
   /** "Allow Port Forward Holiday photos": the first words are the console's, the rest is the owner's. */
   std::string rule(std::string_view v) {
     static const std::unordered_set<std::string> known = {"allow", "block", "reject", "all", "any", "traffic", "return", "invalid", "unauthorized", "authorized", "post-authorization", "restrictions", "port", "forward", "forwards", "neighbor", "neighbour", "router", "solicitations", "advertisements", "link-local", "public", "private", "dhcp", "dhcpv6", "dns", "mdns", "icmp", "icmpv6", "igmp", "ntp", "hotspot", "portal", "guest", "gateway", "internal", "external", "internet", "vpn", "dmz", "server", "client", "access", "to", "from", "the", "and", "for", "isolated", "networks", "network"};
+    if (const std::string own = ours(v); !own.empty()) return own;
     size_t at = 0;
     while (at < v.size()) {
       const size_t end = std::min(v.find(' ', at), v.size());
@@ -118,10 +139,31 @@ class Masked : public Source {
   }
 
   std::string word(std::string_view key, std::string_view v) {
-    static const std::unordered_set<std::string_view> names = {"name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "wan_username"};
+    static const std::unordered_set<std::string_view> names = {"name", "client_name", "device_name", "host_name", "domains", "destination", "zone_name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "connection_network_name", "last_uplink_name", "uplink_device_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "note", "last_1x_identity", "wan_username"};
     if (key == "message") return "";
-    std::string s = addresses(v);
-    return names.count(key) && s == v && !generic(v) ? standIn(s) : s;
+    if (key == "region" || key == "mostFrequentRegion") return region(v);
+    if (key == "policy_name") return rule(v);
+    const std::string s = addresses(v);
+    if (!names.count(key) || generic(v)) return s;
+    if (const std::string own = ours(v); !own.empty()) return own;
+    return s == v || wordy(v) ? standIn(std::string(v)) : s;
+  }
+  /** "Block internet: Dana's phone (9c:...)": a policy Linkglass made, which it finds again by the address in its name. */
+  std::string ours(std::string_view v) {
+    const size_t at = v.rfind(" (");
+    if (!fc::startsWith(v, kBlock) || at == std::string_view::npos || at < kBlock.size() || !macAt(v, at + 2)) return "";
+    return std::string(kBlock) + standIn(std::string(v.substr(kBlock.size(), at - kBlock.size()))) + " (" + mac(fc::lower(v.substr(at + 2, 17))) + ")";
+  }
+  /** Whether a name has more in it than addresses. */
+  static bool wordy(std::string_view v) {
+    if (looksLikeIp6(v)) return false;
+    int o[4];
+    for (size_t p = 0; p < v.size();) {
+      if (const size_t n = std::max(macAt(v, p), digit(v[p]) ? ip4At(v, p, o) : 0)) p += n;
+      else if (v[p] & 0x80 || (v[p] | 32) >= 'a' && (v[p] | 32) <= 'z') return true;
+      else p++;
+    }
+    return false;
   }
 
   std::string addresses(std::string_view v) {
@@ -147,6 +189,27 @@ class Masked : public Source {
       }
     }
     return out;
+  }
+  /** Another country, always the same one for each. */
+  std::string region(std::string_view v) {
+    if (v.empty()) return "";
+    static constexpr std::string_view codes =
+        "ADAEAFAGAIALAMAOARASATAUAWAXAZBABBBDBEBFBGBHBIBJBMBNBOBRBSBTBWBYBZCACDCFCGCHCICKCLCMCNCOCRCUCVCWCYCZDEDJDKDMDO"
+        "DZECEEEGERESETFIFJFMFOFRGAGBGDGEGFGGGHGIGLGMGNGPGQGRGTGUGWGYHKHNHRHTHUIDIEILIMINIQIRISITJEJMJOJPKEKGKHKIKMKNKR"
+        "KWKYKZLALBLCLILKLRLSLTLULVLYMAMCMDMEMGMHMKMLMMMNMOMPMQMRMSMTMUMVMWMXMYMZNANCNENGNINLNONPNRNUNZOMPAPEPFPGPHPKPL"
+        "PMPRPSPTPWPYQARERORSRURWSASBSCSDSESGSISKSLSMSNSOSRSSSTSVSXSYSZTCTDTGTHTJTKTLTMTNTOTRTTTVTWTZUAUGUSUYUZVAVCVEVG"
+        "VIVNVUWFWSYEYTZAZMZW";
+    const std::string real(v);
+    if (auto it = region_.find(real); it != region_.end()) return it->second;
+    const size_t all = codes.size() / 2;
+    std::string other = "ZZ";
+    for (size_t i = 0; i < all; i++) {
+      const std::string c(codes.substr((seed_ % all + (region_.size() + i) * 97) % all * 2, 2));
+      if (c == real || std::any_of(region_.begin(), region_.end(), [&](const auto& r) { return r.second == c; })) continue;
+      other = c;
+      break;
+    }
+    return region_[real] = other;
   }
   std::string mac(const std::string& real) {
     auto it = mac_.find(real);
@@ -180,7 +243,7 @@ class Masked : public Source {
   std::mutex mu_;
   uint64_t seed_ = 0;
   int third_ = 0;
-  std::unordered_map<std::string, std::string> mac_, realMac_, word_;
+  std::unordered_map<std::string, std::string> mac_, realMac_, word_, region_;
   std::unordered_map<std::string, int> ip6_;
   std::unordered_set<std::string> used_;
 };

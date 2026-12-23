@@ -1,6 +1,7 @@
 // From the console's answers to the model. Field names are UniFi Network's own; anything missing keeps the
 // model's default, so an older or newer console gives a thinner picture rather than a wrong one. Passwords and
 // keys that come along in the same answers (x_passphrase, x_authkey and the like) are never read.
+#include "change.h"
 #include "model.h"
 
 namespace net {
@@ -24,15 +25,15 @@ std::string stateName(const Device& d) {
   switch (d.state) {
     case 0: return "Offline";
     case 1: return "Online";
-    case 2: return "Waiting to be adopted";
+    case 2: return "Pending Adoption";
     case 4: return "Updating";
-    case 5: return "Applying settings";
-    case 6: return "Not answering";
-    case 7: return "Being adopted";
+    case 5: return "Provisioning";
+    case 6: return "Not Responding";
+    case 7: return "Adopting";
     case 9:
-    case 10: return "Adoption failed";
-    case 11: return "Cut off";
-    default: return fc::fmt("State %d", d.state);
+    case 10: return "Adoption Failed";
+    case 11: return "Isolated";
+    default: return fc::fmt("Status %d", d.state);
   }
 }
 std::string brandOf(const std::string& maker) {
@@ -199,11 +200,20 @@ Port port(Json p) {
   o.seenIp = last["ip"].str();
   o.seenNow = last["connected"].flag();
   o.seenAt = when(last["last_seen"]);
-  o.module = p["sfp_found"].flag();
-  o.moduleName = fc::trim(p["sfp_vendor"].str() + " " + p["sfp_part"].str());
-  o.moduleTemp = p["sfp_temperature"].num();
-  o.moduleRx = p["sfp_rxpower"].num();
-  o.moduleTx = p["sfp_txpower"].num();
+  if (p["sfp_found"].flag()) {
+    Module& m = o.module.emplace();
+    std::string maker = brandOf(fc::trim(p["sfp_vendor"].str()));
+    if (maker == "UBNT" || maker == "UbiquitiNetworks") maker = "Ubiquiti";  // its own modules say it in several ways
+    m.name = fc::trim(maker + " " + p["sfp_part"].str());
+    m.type = fc::trim(p["sfp_compliance"].str());
+    if (const size_t at = m.type.find("Base-"); at != std::string::npos) m.type.replace(at, 4, "BASE");  // the standard's own spelling; some send that already
+    m.serial = fc::trim(p["sfp_serial"].str());
+    m.lost = p["sfp_rxfault"].flag() || p["sfp_rx_los"].flag();  // as a switch calls it, and as a gateway does
+    m.fault = p["sfp_txfault"].flag() || p["sfp_tx_fault"].flag();
+    m.temp = p["sfp_temperature"].num(), m.volts = p["sfp_voltage"].num(), m.bias = p["sfp_current"].num();
+    m.rx = p["sfp_rxpower"].num(), m.tx = p["sfp_txpower"].num();
+    if (m.type.empty()) m.type = m.rx || m.tx ? "Optical" : m.name.find("DAC") != std::string::npos ? "DAC" : "";  // a gateway doesn't say
+  }
   o.bundle = p["aggregated_by"].isNum() ? p["aggregated_by"].i() : 0;
   return o;
 }
@@ -254,6 +264,7 @@ void radios(Json d, Device& o) {
 Device device(Json d, const Net& n) {
   Device o;
   o.id = d["_id"].str();
+  o.ext = d["external_id"].str();
   o.mac = fc::lower(d["mac"].view());
   o.name = d["name"].str();
   o.code = d["model"].str();
@@ -430,41 +441,78 @@ void gateway(Json data, Net& n) {
   }
 }
 
+namespace {
+/** What every list of clients says about one: who it is, its settings, and where it was last. */
+Client person(Json s) {
+  Client c;
+  c.mac = fc::lower(s["mac"].view());
+  if (s["unifi_device"].flag()) c.mac.clear();
+  c.id = s["_id"].str();
+  c.name = s["name"].str();
+  c.host = s["hostname"].str();
+  c.maker = s["oui"].str();
+  c.ip = s["last_ip"].str();
+  if (s["use_fixedip"].flag()) c.fixedIp = s["fixed_ip"].str();
+  if (s["local_dns_record_enabled"].flag()) c.dns = s["local_dns_record"].str();
+  c.networkId = s["last_connection_network_id"].str();
+  if (s["virtual_network_override_enabled"].flag() && s["virtual_network_override_id"].isStr()) c.networkId = s["virtual_network_override_id"].str();
+  c.network = s["last_connection_network_name"].str();
+  c.wired = s["is_wired"].flag();
+  c.guest = s["is_guest"].flag();
+  c.blocked = s["blocked"].flag();
+  c.at = fc::lower(s["last_uplink_mac"].view());
+  c.port = c.wired ? s["last_uplink_remote_port"].i() : 0;
+  c.first = when(s["first_seen"]);
+  c.seen = when(s["last_seen"]);
+  return c;
+}
+/** Those who aren't here can't say themselves what has been set for them. And who is blocked is listed however long ago that was. */
+void settle(Net& n) {
+  if (!n.known) return;
+  std::erase_if(n.clients, [&](const Client& c) { return c.kept && !n.record(c.mac); });  // removed on the console
+  std::unordered_map<std::string, bool> listed;
+  for (Client& c : n.clients) {
+    listed[c.mac] = true;
+    const Client* k = n.record(c.mac);
+    if (!k) continue;
+    c.id = k->id, c.blocked = k->blocked, c.fixedIp = k->fixedIp, c.dns = k->dns;
+    if (!k->name.empty() || c.kept) c.name = k->name;  // the other lists have another name for those without one
+  }
+  for (const auto& [mac, k] : *n.known) {
+    if (!k.blocked || listed.count(mac)) continue;
+    Client& c = n.clients.emplace_back(k);
+    c.online = false, c.kept = true;
+    if (const auto f = n.facts.find(mac); f != n.facts.end()) {
+      if (!f->second.maker.empty()) c.maker = f->second.maker;
+      c.model = f->second.model;
+    }
+  }
+}
+}  // namespace
+
 void clients(Json data, Net& n) {
   std::vector<Client> all;
+  std::unordered_map<std::string, bool> here;
   const double now = fc::unixNow();
   for (Json s : data) {
-    Client c;
-    c.mac = fc::lower(s["mac"].view());
-    if (c.mac.empty() || s["unifi_device"].flag()) continue;
-    c.id = s["_id"].str();
-    c.name = s["name"].str();
-    c.host = s["hostname"].str();
-    c.maker = s["oui"].str();
-    c.ip = s["ip"].str(s["last_ip"].view());
-    if (s["use_fixedip"].flag()) c.fixedIp = s["fixed_ip"].str();
-    if (s["local_dns_record_enabled"].flag()) c.dns = s["local_dns_record"].str();
-    c.networkId = s["network_id"].str(s["last_connection_network_id"].view());
-    if (s["virtual_network_override_enabled"].flag() && s["virtual_network_override_id"].isStr()) c.networkId = s["virtual_network_override_id"].str();
-    c.network = s["network"].str(s["last_connection_network_name"].view());
+    Client c = person(s);
+    if (c.mac.empty() || !here.emplace(c.mac, true).second) continue;
+    c.ip = s["ip"].str(c.ip);
+    if (!s["virtual_network_override_enabled"].flag() || !s["virtual_network_override_id"].isStr()) c.networkId = s["network_id"].str(c.networkId);
+    c.network = s["network"].str(c.network);
     c.vlan = s["gw_vlan"].i(s["vlan"].i());
-    c.wired = s["is_wired"].flag();
-    c.guest = s["is_guest"].flag();
-    c.blocked = s["blocked"].flag();
-    c.first = when(s["first_seen"]);
-    c.seen = when(s["last_seen"]);
     const double up = s["uptime"].num();
     c.since = up > 0 ? now - up : when(s["assoc_time"]);
     if (c.wired) {
-      c.at = fc::lower(s["sw_mac"].str(s["last_uplink_mac"].str(s["gw_mac"].view())));
-      c.port = s["sw_port"].i(s["last_uplink_remote_port"].i());
+      c.at = fc::lower(s["sw_mac"].str(c.at.empty() ? s["gw_mac"].view() : c.at));
+      c.port = s["sw_port"].i(c.port);
       c.linkMbps = s["wired_rate_mbps"].i();
       c.down = s["wired-tx_bytes-r"].num(s["tx_bytes-r"].num());  // the network sends what a client downloads
       c.up = s["wired-rx_bytes-r"].num(s["rx_bytes-r"].num());
       c.downBytes = s["wired-tx_bytes"].num(s["tx_bytes"].num());
       c.upBytes = s["wired-rx_bytes"].num(s["rx_bytes"].num());
     } else {
-      c.at = fc::lower(s["ap_mac"].str(s["last_uplink_mac"].view()));
+      c.at = fc::lower(s["ap_mac"].str(c.at));
       c.ssid = s["essid"].str();
       c.band = bandOf(s["radio"].view());
       c.channel = s["channel"].i();
@@ -493,11 +541,20 @@ void clients(Json data, Net& n) {
     }
     all.push_back(std::move(c));
   }
-  std::unordered_map<std::string, bool> here;
-  for (const Client& c : all) here[c.mac] = true;
   for (Client& c : n.clients)
-    if (!c.online && !here.count(c.mac)) all.push_back(std::move(c));
+    if (!here.count(c.mac)) {
+      if (c.online) {  // it left just now, and stays in the list until the console says who was here in the last day
+        c.online = false, c.band = Band::None, c.experience = -1, c.ssid.clear(), c.standard.clear();
+        c.linkMbps = c.channel = c.width = c.streams = c.signal = c.noise = c.roams = 0;
+        c.retries = c.toMbps = c.fromMbps = c.down = c.up = c.downBytes = c.upBytes = c.since = c.moved = 0;
+        if (c.seen <= 0) c.seen = now;
+      } else if (!c.kept && now - c.seen > 25 * 3600) {
+        continue;  // not every console says who was here
+      }
+      all.push_back(std::move(c));
+    }
   n.clients = std::move(all);
+  settle(n);
 }
 
 void clientFacts(Json data, Net& n) {
@@ -522,30 +579,33 @@ void clientFacts(Json data, Net& n) {
 }
 
 void past(Json data, Net& n) {
-  std::erase_if(n.clients, [](const Client& c) { return !c.online; });
+  std::vector<Client> all, kept;
   std::unordered_map<std::string, bool> here;
-  for (const Client& c : n.clients) here[c.mac] = true;
+  const double now = fc::unixNow();
+  for (Client& c : n.clients) {
+    if (c.online) here[c.mac] = true, all.push_back(std::move(c));
+    else if (c.kept || now - c.seen < 120) kept.push_back(std::move(c));  // it may take a moment to be counted among them
+  }
   for (Json s : data) {
-    Client c;
-    c.mac = fc::lower(s["mac"].view());
-    if (c.mac.empty() || here.count(c.mac) || s["unifi_device"].flag()) continue;
+    Client c = person(s);
+    if (c.mac.empty() || here.count(c.mac)) continue;
+    here[c.mac] = true;
     c.online = false;
     c.name = s["display_name"].str();
-    c.host = s["hostname"].str();
     c.model = s["model_name"].str();
-    c.maker = s["oui"].str();
-    c.ip = s["last_ip"].str();
-    c.networkId = s["last_connection_network_id"].str();
-    c.network = s["last_connection_network_name"].str();
-    c.wired = s["is_wired"].flag();
-    c.guest = s["is_guest"].flag();
-    c.blocked = s["blocked"].flag();
-    c.at = fc::lower(s["last_uplink_mac"].view());
-    c.port = c.wired ? s["last_uplink_remote_port"].i() : 0;
-    c.first = when(s["first_seen"]);
-    c.seen = when(s["last_seen"]);
-    n.clients.push_back(std::move(c));
+    all.push_back(std::move(c));
   }
+  for (Client& c : kept)
+    if (!here.count(c.mac)) all.push_back(std::move(c));
+  n.clients = std::move(all);
+  settle(n);
+}
+void records(Json data, Net& n) {
+  auto all = std::make_shared<std::unordered_map<std::string, Client>>();
+  for (Json s : data)
+    if (Client c = person(s); !c.mac.empty()) all->insert_or_assign(c.mac, std::move(c));
+  n.known = std::move(all);
+  settle(n);
 }
 
 void networks(Json data, Net& n) {
@@ -619,7 +679,7 @@ void wlans(Json data, Net& n) {
 void zones(Json data, Net& n) {
   n.zones.clear();
   for (Json z : data) {
-    Zone o{z["_id"].str(), z["name"].str(), z["zone_key"].str(), z["network_ids"].strings()};
+    Zone o{z["_id"].str(), z["name"].str(), z["zone_key"].str(), z["external_id"].str(), z["network_ids"].strings()};
     if ((o.key == "vpn" || o.key == "dmz") && fc::lower(o.name) == o.key) o.name = fc::upper(o.name);  // it writes "Vpn"
     n.zones.push_back(std::move(o));
   }
@@ -641,16 +701,24 @@ void policies(Json data, Net& n) {
       const char* name;
       Match::What what;
       const char* list;
-    } kinds[] = {{"IP", Match::Ips, "ips"}, {"NETWORK", Match::Networks, "network_ids"}, {"CLIENT", Match::Clients, "client_macs"}, {"MAC", Match::Macs, "mac_addresses"},
+    } kinds[] = {{"IP", Match::Ips, "ips"}, {"NETWORK", Match::Networks, "network_ids"}, {"CLIENT", Match::Clients, "client_macs"}, {"MAC", Match::Macs, "macs"},
                  {"WEB", Match::Domains, "web_domains"}, {"DOMAIN", Match::Domains, "domains"}, {"APP", Match::Apps, "app_ids"}, {"APP_CATEGORY", Match::Apps, "app_category_ids"},
                  {"REGION", Match::Regions, "regions"}};
+    auto macs = [&] {  // in a list of clients, in a list of addresses, or a single one
+      std::vector<std::string> v;
+      for (const char* list : {"client_macs", "macs"})
+        if (v.empty()) v = s[list].strings();
+      if (v.empty() && !s["mac"].view().empty()) v.push_back(s["mac"].str());
+      return v;
+    };
     if (what != "ANY") {
       m.what = Match::Other;
       for (auto& k : kinds)
         if (what == k.name) m.what = k.what, m.values = s[k.list].strings();
-      if (m.what == Match::Macs && m.values.empty() && s["mac"].isStr()) m.values = {s["mac"].str()};
-      if (s["matching_target_type"].view() == "OBJECT") m.what = Match::Other;  // a named list kept elsewhere
+      if ((m.what == Match::Macs || m.what == Match::Clients) && (m.values = macs()).empty()) m.what = Match::Other;
+      if (s["matching_target_type"].view() == "OBJECT") m.what = Match::Other, m.values.clear();  // a named list kept elsewhere
     }
+    if (s["match_mac"].flag() && m.what != Match::Macs && m.what != Match::Clients && (m.macs = macs()).empty()) m.what = Match::Other;
     m.not_ = s["match_opposite_ips"].flag() || s["match_opposite_networks"].flag();
     if (s["port_matching_type"].view() == "SPECIFIC") m.ports = s["port"].str();
     else if (s["port_matching_type"].view() == "OBJECT") m.ports = "a port list";
@@ -660,6 +728,7 @@ void policies(Json data, Net& n) {
   for (Json p : data) {
     Policy o;
     o.id = p["_id"].str();
+    o.origin = p["origin_id"].str();
     o.name = p["name"].str();
     o.action = p["action"].str();
     o.protocol = p["protocol"].str("all");
@@ -669,6 +738,8 @@ void policies(Json data, Net& n) {
     o.on = p["enabled"].flag(true);
     o.builtin = p["predefined"].flag();
     o.log = p["logging"].flag();
+    o.reports = p["report_flow"].flag();
+    o.canReport = p["report_flow_supported"].flag(true);
     o.ipsec = p["match_ip_sec"].flag();
     const std::string st = p["connection_state_type"].str("ALL");
     if (st == "RESPOND_ONLY") o.states = "RELATED,ESTABLISHED";
@@ -679,6 +750,8 @@ void policies(Json data, Net& n) {
     if (o.schedule == "ALWAYS") o.schedule.clear();
     o.from = side(p["source"]);
     o.to = side(p["destination"]);
+    // One of Linkglass's own, should the console write its address in a way that isn't known here: the name has it too.
+    if (const std::string mac = blockedIn(o.name); !mac.empty() && o.from.what == Match::Other && p["source"]["matching_target_type"].view() != "OBJECT") o.from.what = Match::Macs, o.from.values = {mac};
     o.hits = p["hits"].i64(-1);
     o.lastHit = when(p["last_hit"]);
     n.policies.push_back(std::move(o));
@@ -842,9 +915,17 @@ void models(Json data, Net& n) {
     if (auto it = n.models.find(d.code); it != n.models.end()) d.model = it->second;
 }
 
+bool refused(const fc::JsonDoc& answer) {
+  const std::string_view rc = answer.root()["meta"]["rc"].view();
+  return !rc.empty() && rc != "ok";
+}
+
 void system(Json data, Net& n) {
   for (Json s : data) {
+    for (std::string& ip : s["ip_addrs"].strings())
+      if (std::find(n.consoleAt.begin(), n.consoleAt.end(), ip) == n.consoleAt.end()) n.consoleAt.push_back(std::move(ip));
     n.console = s["name"].str(s["hostname"].view());
+    n.consoleCode = s["ubnt_device_type"].str();
     n.app = s["version"].str();
     n.os = s["console_display_version"].str();
   }

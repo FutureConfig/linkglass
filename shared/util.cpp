@@ -97,6 +97,13 @@ JsonDoc::JsonDoc(std::string text) : text_(std::move(text)) {
   }
   if (!ok_) nodes_.resize(1);
 }
+void JsonDoc::wipe() {
+  ok_ = false;
+  nodes_.clear();
+  for (std::string& u : unescaped_) fc::wipe(u);
+  unescaped_.clear();
+  fc::wipe(text_);
+}
 Json JsonDoc::root() const { return ok_ ? Json(this, 1) : Json(); }
 void JsonDoc::space(size_t& p) const {
   while (p < text_.size() && (text_[p] == ' ' || text_[p] == '\n' || text_[p] == '\r' || text_[p] == '\t')) p++;
@@ -425,6 +432,10 @@ std::string dayOf(double t) {
   if (d > 1 && d < 7) return days[w.weekday];
   std::string s = fmt("%d %s", w.day, months[std::clamp(w.month, 1, 12) - 1]);
   return w.year == n.year ? s : s + fmt(" %d", w.year);
+}
+std::string dayIn(double t) {
+  const std::string s = dayOf(t);
+  return s == "Today" || s == "Yesterday" ? lower(s) : s;
 }
 std::string agoOf(double t) {
   double d = unixNow() - t;

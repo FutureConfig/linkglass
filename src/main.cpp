@@ -26,6 +26,7 @@ std::atomic<LPCWSTR> g_cursor{IDC_ARROW};
 bool g_moving = false, g_demo = false, g_keep = true, g_mask = false;
 View g_view;
 std::vector<View> g_back;
+uint64_t g_opened = 0;
 std::mutex g_askMu;
 std::string g_ask;  // a page the script wants opened
 constexpr UINT WM_APP_CURSOR = WM_APP + 1;
@@ -36,11 +37,10 @@ std::wstring settingsFile() { return fc::appDir() + L"\\settings.json"; }
 // ---- which page -------------------------------------------------------------------------------
 const View& view() { return g_view; }
 void go(Page p, const std::string& id) {
-  View v{p, id};
-  if (v == g_view) return;
+  if (g_view.page == p && g_view.id == id) return;
   g_back.push_back(g_view);
   if (g_back.size() > 50) g_back.erase(g_back.begin());
-  g_view = v;
+  g_view = {p, id, ++g_opened};
   dirty(2);
 }
 void pick(const std::string& id) {
@@ -50,7 +50,7 @@ void pick(const std::string& id) {
 }
 void jump(Page p, const std::string& id) {
   g_back.clear();
-  g_view = {p, id};
+  g_view = {p, id, ++g_opened};
   dirty(2);
 }
 bool canGoBack() { return !g_back.empty(); }
@@ -97,15 +97,13 @@ void disconnect() {
 
 bool masked() { return g_mask; }
 
-const net::Client* thisPc() {
-  if (N->demo) {
-    for (const net::Client& c : N->clients)
-      if (c.name == "ATLAS") return &c;
-    return nullptr;
-  }
+/** The hardware addresses of this PC's network adapters. */
+static const std::vector<std::string>& ownMacs() {
+  static const std::vector<std::string> demo = {"02:00:5e:20:00:03"};
+  if (N->demo) return demo;
   static std::vector<std::string> macs;
   static double at = -1e9;
-  if (now() - at > 60) {
+  if (now() - at > 15) {
     at = now();
     macs.clear();
     ULONG n = 64 * 1024;
@@ -117,9 +115,16 @@ const net::Client* thisPc() {
           macs.push_back(fc::fmt("%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]));
         }
   }
-  for (const std::string& m : macs)
+  return macs;
+}
+const net::Client* thisPc() {
+  for (const std::string& m : ownMacs())
     if (const net::Client* c = N->client(m); c && c->online) return c;
   return nullptr;
+}
+bool isThisPc(const net::Client& c) {
+  const std::vector<std::string>& v = ownMacs();
+  return c.online && std::find(v.begin(), v.end(), c.mac) != v.end();
 }
 
 // ---- settings ----------------------------------------------------------------------------------
@@ -132,6 +137,7 @@ void loadSettings() {
   cfg.cert = j["certificate"].str(), cfg.key = j["key"].str(), cfg.console = j["console"].str();
   cfg.hdr = std::clamp(j["hdr"].i(2), 0, 3);
   cfg.span = std::clamp(j["span"].i(60), 60, 86400);
+  cfg.changes = j["changes"].flag();
   if (const fc::Json w = j["window"]; w.size() == 5) {
     cfg.place.length = sizeof cfg.place;
     cfg.place.rcNormalPosition = {w[0].i(), w[1].i(), w[2].i(), w[3].i()};
@@ -143,7 +149,7 @@ void loadSettings() {
 void saveSettings() {
   if (!g_keep) return;
   fc::JsonOut j;
-  j.obj().s("host", cfg.host).n("port", cfg.port).s("certificate", cfg.cert).s("key", cfg.key).s("console", cfg.console).n("hdr", cfg.hdr).n("span", cfg.span);
+  j.obj().s("host", cfg.host).n("port", cfg.port).s("certificate", cfg.cert).s("key", cfg.key).s("console", cfg.console).n("hdr", cfg.hdr).n("span", cfg.span).b("changes", cfg.changes);
   if (cfg.placed) {
     const RECT& r = cfg.place.rcNormalPosition;
     j.arr("window").n("", r.left).n("", r.top).n("", r.right).n("", r.bottom).n("", cfg.place.showCmd == SW_SHOWMAXIMIZED).end();
@@ -171,7 +177,7 @@ bool inView() {
 void openByName(const std::string& s) {
   const size_t colon = s.find(':');
   const std::string page = s.substr(0, colon), name = colon == std::string::npos ? "" : s.substr(colon + 1);
-  static const std::pair<const char*, Page> pages[] = {{"overview", Page::Overview}, {"device", Page::Device}, {"clients", Page::Clients}, {"wifi", Page::Wifi}, {"networks", Page::Networks}, {"firewall", Page::Firewall}, {"events", Page::Events}};
+  static const std::pair<const char*, Page> pages[] = {{"overview", Page::Overview}, {"device", Page::Device}, {"clients", Page::Clients}, {"wifi", Page::Wifi}, {"networks", Page::Networks}, {"firewall", Page::Firewall}, {"events", Page::Events}, {"flows", Page::Flows}, {"traffic", Page::Traffic}};
   std::string id;
   for (const net::Device& d : N->devices)
     if (d.name == name) id = d.mac;
@@ -196,12 +202,14 @@ void content() {
     case Page::Networks: networksPage(area); break;
     case Page::Firewall: firewallPage(area); break;
     case Page::Events: eventsPage(area); break;
+    case Page::Flows: flowsPage(area); break;
+    case Page::Traffic: trafficPage(area); break;
   }
   if (keyWith('K', true)) openFind();
   if (key(VK_F5) && live) live->refresh();
   if (key(VK_ESCAPE) || key(VK_BROWSER_BACK) || keyWith(VK_LEFT, false, true)) goBack();
-  static const Page numbered[] = {Page::Overview, Page::Clients, Page::Wifi, Page::Networks, Page::Firewall, Page::Events};
-  for (int i = 0; i < 6; i++)
+  static const Page numbered[] = {Page::Overview, Page::Clients, Page::Wifi, Page::Networks, Page::Firewall, Page::Events, Page::Flows, Page::Traffic};
+  for (int i = 0; i < 8; i++)
     if (keyWith('1' + i, true)) jump(numbered[i]);
 }
 void over() {
@@ -215,7 +223,7 @@ void render() {
   fc::nameThread(L"render");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   if (!init(g_hwnd)) {
-    MessageBoxW(background ? nullptr : g_hwnd, L"Windows would not start Direct3D, which this app draws with.", APP_WIDE(APP_NAME), MB_ICONERROR);
+    MessageBoxW(background ? nullptr : g_hwnd, L"Direct3D could not be started.", APP_WIDE(APP_NAME), MB_ICONERROR);
     PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     return;
   }
@@ -390,12 +398,14 @@ void drive(std::string script) {
     const float s = G.scale, x = number(w, 1) * s, y = number(w, 2) * s;
     if (w[0] == "wait") Sleep(static_cast<DWORD>(number(w, 1) * 1000));
     else if (w[0] == "move") onMouseMove(x, y);
-    else if (w[0] == "click" || w[0] == "cclick" || w[0] == "rclick" || w[0] == "double") {
+    else if (w[0] == "click" || w[0] == "tap" || w[0] == "cclick" || w[0] == "rclick" || w[0] == "double") {
       onMouseMove(x, y);
       Sleep(60);
       const int b = w[0] == "rclick";
       const bool more = w[0] == "cclick";  // with Ctrl held
-      onButton(b, true, false, x, y, more), Sleep(30), onButton(b, false, false, x, y, more);
+      onButton(b, true, false, x, y, more);
+      if (w[0] != "tap") Sleep(30);  // a finger's press and release come together
+      onButton(b, false, false, x, y, more);
       if (w[0] == "double") onButton(0, true, true, x, y), Sleep(30), onButton(0, false, false, x, y);
     } else if (w[0] == "drag") {
       const float x2 = number(w, 3) * s, y2 = number(w, 4) * s;
@@ -462,6 +472,7 @@ bool openFromFile(const std::string& path) {
   int port = 443;
   if (const size_t c = host.find(':'); c != std::string::npos) port = atoi(host.c_str() + c + 1), host = host.substr(0, c);
   const fc::HttpReply r = fc::HttpsReader(host, port).look("/api/system");
+  if (r.cert != cfg.cert) cfg.changes = false;  // that was allowed for the console in the settings
   if (r.ok()) openConsole(host, port, r.cert, key);
   fc::wipe(key);
   return r.ok();

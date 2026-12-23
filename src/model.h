@@ -1,6 +1,8 @@
 #pragma once
 // What the app knows about a network. Plain data: read.cpp fills it from the console's answers, live.cpp keeps
 // it up to date, the pages draw it. Rates are bytes per second, link speeds Mbps, times seconds since 1970.
+#include <optional>
+
 #include "util.h"
 
 namespace net {
@@ -8,6 +10,12 @@ namespace net {
 enum class Media : uint8_t { Copper, Sfp, SfpPlus, Sfp28, Qsfp };
 enum class Band : uint8_t { None, G2, G5, G6 };
 enum class Kind : uint8_t { Gateway, Switch, Ap, Other };
+
+struct Module {  // what sits in an SFP socket, as far as it says
+  std::string name, type, serial;  // maker and part; "10GBASE-SR", "DAC"
+  bool lost = false, fault = false;  // no signal arrives; its transmitter reports a fault
+  double temp = 0, volts = 0, bias = 0, rx = 0, tx = 0;  // °C, V, mA, dBm, dBm. 0: not measured, as copper and DACs have no laser
+};
 
 struct Port {
   int idx = 0;
@@ -35,9 +43,7 @@ struct Port {
   std::string seenMac, seenIp;
   bool seenNow = false;
   double seenAt = 0;
-  bool module = false;  // an SFP module is plugged in
-  std::string moduleName;
-  double moduleTemp = 0, moduleRx = 0, moduleTx = 0;
+  std::optional<Module> module;
   int bundle = 0;  // the first port of the bundle it belongs to
 };
 
@@ -62,6 +68,7 @@ struct Vap {
 
 struct Device {
   std::string id, mac, name, code, model, ip, version, nextVersion;
+  std::string ext;  // its id in the official API; a zone has one too
   Kind kind = Kind::Other;
   int state = 1;  // the console's own number: 1 is connected
   bool upgradable = false;
@@ -98,6 +105,7 @@ struct Device {
 struct Client {
   std::string mac, id, name, host, ip, fixedIp, dns, maker, model, networkId, network, ssid, at;  // at: the device it hangs off
   bool wired = true, guest = false, online = true, blocked = false;
+  bool kept = false;  // it is listed because it is blocked, or was a moment ago, not because it was here in the last day
   int port = 0, vlan = 0, linkMbps = 0;
   Band band = Band::None;
   int channel = 0, width = 0, streams = 0, signal = 0, noise = 0, experience = -1, roams = 0;
@@ -143,6 +151,7 @@ struct Wlan {
 
 struct Zone {
   std::string id, name, key;
+  std::string ext;
   std::vector<std::string> networks;
 };
 struct Match {
@@ -150,13 +159,17 @@ struct Match {
   enum What : uint8_t { Any, Ips, Networks, Clients, Macs, Domains, Apps, Regions, Other } what = Any;
   std::vector<std::string> values;  // addresses, subnets and ranges; ids; MACs; names
   bool not_ = false;
+  std::vector<std::string> macs;  // on top of that, only traffic from these hardware addresses; none for any
   std::string ports;  // "443", "80,8000-8100"; empty for any
   bool portsNot = false;
+  bool operator==(const Match&) const = default;
 };
 struct Policy {
   std::string id, name, action, protocol, ip, states, schedule, icmp;  // action: ALLOW, BLOCK, REJECT; ip: BOTH, IPV4, IPV6
+  std::string origin;  // the id it goes by in the log of flows
   int index = 0;
   bool on = true, builtin = false, answers = false, protocolNot = false, log = false, ipsec = false;
+  bool reports = false, canReport = false;  // what it matches is listed among the flows
   Match from, to;
   int64_t hits = -1;
   double lastHit = 0;
@@ -221,11 +234,14 @@ struct Fact {  // what the console worked out about a client: how to call it, wh
 struct Net {
   uint64_t version = 0;
   double at = 0;
-  std::string console, consoleModel, app, os;  // app: version of UniFi Network
+  std::string console, consoleCode, app, os;  // consoleCode: the model it runs on; app: version of UniFi Network
+  std::vector<std::string> consoleAt;         // its addresses, the one Linkglass reaches it at among them
   bool demo = false;
 
   std::vector<Device> devices;
-  std::vector<Client> clients;  // online, then those seen in the last day
+  std::vector<Client> clients;  // online, then those seen in the last day and those that are blocked
+  /** The settings of every client the console has met, by MAC, however long ago. Their name is the one somebody gave them, or empty. */
+  std::shared_ptr<const std::unordered_map<std::string, Client>> known;
   std::vector<Wan> wans;
   std::vector<Network> networks;
   std::vector<Wlan> wlans;
@@ -259,9 +275,19 @@ struct Net {
   void index();
   const Device* device(const std::string& mac) const { return find(devices, deviceAt, mac); }
   const Client* client(const std::string& mac) const { return find(clients, clientAt, mac); }
+  const Client* record(const std::string& mac) const {
+    if (!known) return nullptr;
+    const auto it = known->find(mac);
+    return it == known->end() ? nullptr : &it->second;
+  }
   const Network* network(const std::string& id) const { return find(networks, networkAt, id); }
   const Wlan* wlan(const std::string& id) const { return find(wlans, wlanAt, id); }
   const Zone* zone(const std::string& id) const { return find(zones, zoneAt, id); }
+  const Policy* policy(const std::string& id) const {
+    for (const Policy& p : policies)
+      if (!id.empty() && (p.id == id || p.origin == id)) return &p;
+    return nullptr;
+  }
   const Device* gateway() const {
     for (const Device& d : devices)
       if (d.kind == Kind::Gateway) return &d;
@@ -300,11 +326,14 @@ std::string placeOf(const Net& n, const Client& c);
 /** Turning the console's answers into the above. Each takes the answer's data and changes only its own part. */
 namespace read {
 using fc::Json;
+/** The undocumented API can say no with status 200. */
+bool refused(const fc::JsonDoc& answer);
 void devices(Json data, Net& n);
 void gateway(Json data, Net& n);  // the gateway's own record alone, which changes every second
 void clients(Json data, Net& n);
 void clientFacts(Json data, Net& n);
-void past(Json data, Net& n);  // clients that were here in the last day
+void past(Json data, Net& n);     // clients that were here in the last day
+void records(Json data, Net& n);  // what the console keeps about each client it has met
 void networks(Json data, Net& n);
 void wlans(Json data, Net& n);
 void zones(Json data, Net& n);

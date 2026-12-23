@@ -5,23 +5,38 @@ namespace net {
 namespace {
 class Console : public Source {
  public:
-  Console(const std::string& host, int port, const std::string& cert, const std::string& key) : reader_(host, port) {
-    reader_.pin(cert);
-    reader_.secret("X-API-KEY", key);
+  Console(const std::string& host, int port, const std::string& cert, const std::string& key) : host_(host), reader_(host, port), writer_(host, port) {
+    reader_.pin(cert), writer_.pin(cert);
+    reader_.secret("X-API-KEY", key), writer_.secret("X-API-KEY", key);
+    reader_.questions({"/proxy/network/v2/api/site/default/traffic-flows"});
   }
   fc::HttpReply get(const std::string& path, int timeoutMs) override {
-    fc::HttpReply r = reader_.get(path, timeoutMs);
+    return twice([&] { return reader_.get(path, timeoutMs); });
+  }
+  fc::HttpReply ask(const std::string& path, const std::string& body, int timeoutMs) override {
+    return twice([&] { return reader_.ask(path, body, timeoutMs); });
+  }
+  fc::HttpReply send(fc::HttpsWriter::Method m, const std::string& path, const std::string& body) override {
+    return twice([&] { return writer_.send(m, path, body); });
+  }
+  std::string address() const override { return host_; }
+  void cancel() override { reader_.cancel(), writer_.cancel(); }
+
+ private:
+  /** Once more if the console has a new certificate that is in order. Nothing was sent the first time then. */
+  template <typename F>
+  fc::HttpReply twice(const F& f) {
+    fc::HttpReply r = f();
     if (!r.wrongCert) return r;
     // One that Windows trusts for this address gets renewed now and then. One the console signed itself does not.
     const std::string renewed = reader_.trusted("/api/system");
     if (renewed.empty()) return r;
-    reader_.pin(renewed);
-    return reader_.get(path, timeoutMs);
+    reader_.pin(renewed), writer_.pin(renewed);
+    return f();
   }
-  void cancel() override { reader_.cancel(); }
-
- private:
+  const std::string host_;
   fc::HttpsReader reader_;
+  fc::HttpsWriter writer_;
 };
 
 constexpr size_t kInternet = 3 * 3600, kEach = 3600, kLog = 6000;
@@ -45,6 +60,28 @@ std::string lineOf(const Happening& h) {
   if (h.port) j.n("p", h.port).n("q", h.was);
   return j.end().text() + "\n";
 }
+/** Version 0.1.0 put some of these another way, and what it noted stays in the log for a month. */
+std::string reworded(std::string s, int kind) {
+  using H = Happening;
+  static constexpr struct {
+    int kind;
+    std::string_view was, now;
+  } words[] = {{H::Join, " joined ", " connected to "}, {H::Leave, " left", " disconnected"}, {H::Gear, " stopped answering", " stopped responding"}, {H::Gear, " is back", " is back online"},
+               {H::Line, " is back", " is back up"}, {H::Line, "Traffic now goes through ", "Failover: traffic now uses "}, {H::Line, " has a new public address", " has a new public IP"},
+               {H::Fresh, "New device", "New client"}, {H::Speed, " is back at ", ": link speed restored to "}, {H::Speed, " went from ", ": link speed changed from "}};
+  for (auto& w : words)
+    if (const size_t at = s.rfind(w.was); w.kind == kind && at != std::string::npos && s.find(w.now) == std::string::npos) s.replace(at, w.was.size(), w.now);
+  if (const size_t at = s.rfind(" moved "); kind == H::Move && at != std::string::npos && s.find(", port ") == std::string::npos) s.replace(at, 7, " roamed ");
+  if (kind == H::Speed)
+    for (auto [verb, before] : {std::pair<std::string_view, std::string_view>{" dropped to ", ". It was at "}, {" runs at ", " now. It was at "}}) {
+      const size_t a = s.rfind(verb), b = s.rfind(before);
+      if (a == std::string::npos || b == std::string::npos || b < a) continue;
+      std::string from = s.substr(b + before.size());
+      from.resize(std::min(from.size(), from.find("bps") + 3));
+      s = s.substr(0, a) + ": link speed dropped from " + from + " to " + s.substr(a + verb.size(), b - a - verb.size());
+    }
+  return s;
+}
 template <typename S>
 std::vector<S> since(const std::deque<S>& d, double from) {
   auto it = std::lower_bound(d.begin(), d.end(), from, [](const S& s, double t) { return s.t < t; });
@@ -61,6 +98,7 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
     : source_(std::move(source)), logFile_(log), changed_(std::move(changed)) {
   auto first = std::make_shared<Net>();
   first->demo = source_->demo();
+  if (std::string at = source_->address(); !at.empty()) first->consoleAt.push_back(std::move(at));
   net_ = first;
   link_.since = fc::unixNow();
 
@@ -85,7 +123,8 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
       {"system", fixed(A + "stat/sysinfo"), 300, 1800, read::system},
       {"wlans", fixed(A + "rest/wlanconf"), 60, 600, read::wlans},
       {"facts", fixed(V + "clients/active?includeTrafficUsage=true&includeUnifiDevices=true"), 20, 300, read::clientFacts},
-      {"past", fixed(V + "clients/history?onlyNonBlocked=true&includeUnifiDevices=false&withinHours=24"), 60, 600, read::past},
+      {"past", fixed(V + "clients/history?onlyNonBlocked=false&includeUnifiDevices=false&withinHours=24"), 60, 600, read::past},
+      {"records", fixed(A + "rest/user"), 60, 900, read::records},
       {"wans", fixed(V + "wan/enriched-configuration"), 120, 900, read::wans},
       {"status", fixed(V + "network_status"), 60, 600, read::status},
       {"line", line, 120, 600, read::line},
@@ -116,7 +155,7 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
         known = l;
         continue;
       }
-      past_.log.push_back({j["t"].num(), static_cast<Happening::Kind>(std::clamp(j["k"].i(), 0, 7)), j["w"].i(), j["m"].str(), j["s"].str(), j["p"].i(), j["q"].i()});
+      past_.log.push_back({j["t"].num(), static_cast<Happening::Kind>(std::clamp(j["k"].i(), 0, static_cast<int>(Happening::Changed))), j["w"].i(), j["m"].str(), reworded(j["s"].str(), j["k"].i()), j["p"].i(), j["q"].i()});
     }
     if (!known.empty()) knownFrom(fc::JsonDoc(known).root(), past_);
     std::stable_sort(past_.log.begin(), past_.log.end(), [](const Happening& a, const Happening& b) { return a.t < b.t; });
@@ -130,7 +169,9 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
   }
   log_ = std::make_shared<const std::vector<Happening>>(past_.log);
   keptAt_ = fc::unixNow();
+  past = std::make_unique<Past>(*source_, changed_);
   for (int i = 0; i < 4; i++) threads_.emplace_back([this] { work(); });
+  threads_.emplace_back([this] { hand(); });
 }
 
 Live::~Live() {
@@ -141,6 +182,7 @@ Live::~Live() {
   wake_.notify_all();
   source_->cancel();
   for (std::thread& t : threads_) t.join();
+  past.reset();
   if (!logFile_.empty() && caughtUp_) fc::appendFile(logFile_, knownLine());
 }
 
@@ -180,7 +222,7 @@ void Live::want(const char* part, double every) {
       if (j.wantedUntil < t) {  // the page was just opened
         auto it = net_->fetched.find(j.name);
         const double age = it == net_->fetched.end() ? 1e9 : fc::unixNow() - it->second;
-        if (age > every && j.fails == 0) j.due = t, now = true;
+        if (j.fails == 0) j.due = std::min(j.due, t + std::max(0., every - age)), now = true;
       }
       j.wantedUntil = t + 3;
       j.wantedEvery = every;
@@ -188,7 +230,97 @@ void Live::want(const char* part, double every) {
   }
   if (now) wake_.notify_all();
 }
+bool Live::change(const Change& c) {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (changing_ && (changing_->phase == Changing::Sending || changing_->phase == Changing::Waiting)) return false;
+    changing_ = std::make_shared<const Changing>(Changing{c, Changing::Sending, "", fc::unixNow()});
+  }
+  wake_.notify_all();
+  return true;
+}
+std::shared_ptr<const Changing> Live::changing() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return changing_;
+}
+/** Carries out one change at a time, and waits until the console's own data shows it. */
+void Live::hand() {
+  fc::nameThread(L"console changes");
+  std::unique_lock<std::mutex> lk(mu_);
+  std::shared_ptr<const Net> n;
+  auto turn = [&](Changing::Phase p, const std::string& text, bool works = true) {
+    auto next = std::make_shared<Changing>(*changing_);
+    next->phase = p, next->text = text, next->at = fc::unixNow(), next->works = works, next->noted = noted(*n, next->what, works);
+    changing_ = std::move(next);
+    lk.unlock();
+    if (changed_) changed_();
+    lk.lock();
+  };
+  while (!stop_) {
+    if (!changing_ || changing_->phase != Changing::Sending) {
+      wake_.wait_for(lk, std::chrono::seconds(1));
+      continue;
+    }
+    const Change c = changing_->what;
+    n = net_;
+    lk.unlock();
+    Outcome o = apply(*source_, *n, c);
+    lk.lock();
+    const bool done = o.how == Outcome::Done, unsure = o.how == Outcome::Unsure, visible = c.kind != Change::Restart && c.kind != Change::PowerCycle && c.kind != Change::Reconnect;
+    const bool block = c.kind == Change::Internet && !c.on;  // that takes two steps: the policy, and its place in the list
+    // One line in the log for whatever has been sent, once it is as clear as it gets what came of it.
+    auto noting = [&](bool confirmed, bool works = true) {
+      if (done || unsure) note(Happening::Changed, confirmed && works ? 0 : 1, n->device(c.id) || n->client(c.id) ? c.id : "", noted(*n, c, works) + " via Linkglass" + (!confirmed ? " (not confirmed by the console)" : works ? "" : c.on ? " (another policy still blocks it)" : " (not in effect)"));
+    };
+    const bool wifi = c.kind == Change::Wifi, client = c.kind >= Change::Reconnect;
+    // The first of these is the one that shows it.
+    const std::vector<std::string> parts = client ? std::vector<std::string>{"records", "clients", "facts", "past"} : wifi ? std::vector<std::string>{"wlans", "clients"} : visible ? std::vector<std::string>{"policies", "grid"} : std::vector<std::string>{"devices"};
+    auto look = [&] {
+      for (Job& j : jobs_)
+        if (std::find(parts.begin(), parts.end(), j.name) != parts.end()) j.due = 0;
+      wake_.notify_all();
+    };
+    if (stop_ || !visible || o.how == Outcome::Failed) {
+      noting(done);
+      if (stop_) break;
+      look();
+      turn(done ? Changing::Done : unsure ? Changing::Unsure : Changing::Failed, o.text);
+      continue;
+    }
+    // Whatever the answer was, the console's own data says in a moment whether the change is there. Unless that doesn't come.
+    turn(Changing::Waiting, "");
+    bool looked = false, seen = false;
+    const Job& tells = *std::find_if(jobs_.begin(), jobs_.end(), [&](const Job& j) { return j.name == parts[0]; });
+    auto wait = [&] {
+      const double since = fc::nowSec();
+      do {
+        look();
+        wake_.wait_for(lk, std::chrono::milliseconds(700));
+        looked = tells.asked >= since, seen = looked && shows(*net_, c);
+      } while (!stop_ && !seen && fc::nowSec() < since + settling);
+    };
+    wait();
+    if (seen && unsure) o.text.clear();  // it was applied after all
+    if (!stop_ && seen && unsure && block) {  // the second one is still to come
+      const std::shared_ptr<const Net> after = net_;
+      lk.unlock();
+      const Outcome rest = finish(*source_, *after, c);
+      lk.lock();
+      o.text = rest.text, o.top = rest.top;
+      if (!stop_) wait();
+      seen |= o.text.empty();
+    }
+    const std::string but = looked && seen && !o.top ? overruled(*net_, c) : "";
+    noting(seen || (done && !looked && (!block || o.text.empty())), but.empty());
+    if (stop_) break;
+    if (!but.empty()) turn(Changing::Done, but, false);
+    else if (seen || o.how == Outcome::Already) turn(Changing::Done, o.text);
+    else if (looked) turn(Changing::Unsure, done ? "The console accepted the change but still reports the previous setting." : o.text.substr(0, o.text.find(". ")) + " and still reports the previous setting.");
+    else turn(Changing::Unsure, done ? "The console accepted the change, but its settings couldn't be read again to check it." : o.text);
+  }
+}
 void Live::refresh() {
+  past->refresh();
   {
     std::lock_guard<std::mutex> lk(mu_);
     heldUntil_ = 0;
@@ -256,8 +388,9 @@ void Live::work() {
     lk.lock();
     next->busy = false;
     if (stop_) break;
-    if (r.ok() && doc.ok()) took(*next, r, doc, now);
-    else failed(*next, r, r.ok());
+    const bool refused = read::refused(doc);
+    if (r.ok() && doc.ok() && !refused) took(*next, r, doc, now);
+    else failed(*next, r, r.ok() && !(refused && !next->core && next->fails > 2));
     lk.unlock();
     if (changed_) changed_();
     lk.lock();
@@ -272,7 +405,7 @@ void Live::phase(Link::Phase p, const std::string& text) {
 
 void Live::took(Job& j, const fc::HttpReply& r, const fc::JsonDoc& doc, double asked) {
   const double t = fc::unixNow();
-  j.fails = 0;
+  j.fails = 0, j.asked = asked;
   j.due = std::max(asked + pace(j), fc::nowSec() + 0.1);
   fc::Json root = doc.root(), data = root["data"].isArr() ? root["data"] : root;
   auto next = std::make_shared<Net>(*net_);
@@ -309,33 +442,33 @@ void Live::failed(Job& j, const fc::HttpReply& r, bool nonsense) {
   j.fails++;
   const double later = std::min(30.0, std::pow(2.0, std::min(j.fails, 6) - 1));
   if (r.wrongCert) {
-    phase(Link::WrongCert, "What answers at this address shows a different certificate from the one you connected to, so nothing was sent to it.");
+    phase(Link::WrongCert, "The certificate at this address isn't the one you connected to. Nothing was sent.");
     heldUntil_ = now + 20;
   } else if (r.status == 401 || (r.status == 403 && j.core)) {
-    phase(Link::Refused, "The console no longer accepts the key. It may have been deleted, or its owner may not be an admin any more.");
+    phase(Link::Refused, "The console rejected the API key. It may have been deleted, or its owner may no longer be an admin.");
     heldUntil_ = now + 30;
   } else if (r.status == 0) {
     const bool plain = r.error.empty() || r.code == ERROR_WINHTTP_TIMEOUT || r.code == ERROR_WINHTTP_CANNOT_CONNECT;
-    phase(Link::Trouble, "The console isn't answering." + (plain ? "" : " " + r.error + "."));
+    phase(Link::Trouble, "The console isn't responding." + (plain ? "" : " " + r.error + "."));
     heldUntil_ = now + later;
   } else if (r.status == 429) {
     heldUntil_ = now + std::max(5.0, later);
   } else if (r.status >= 500) {
     if (j.core) {
-      phase(Link::Trouble, "The console answers, but UniFi Network on it doesn't. It may be starting up.");
+      phase(Link::Trouble, "The console is reachable, but UniFi Network isn't responding. It may be starting up.");
       heldUntil_ = now + later;
     }
     j.due = now + later * 4;
     return;
   } else if (!nonsense) {  // this console does not have it
     auto next = std::make_shared<Net>(*net_);
-    next->missing[j.name] = fc::fmt("The console answered %d", r.status);
+    next->missing[j.name] = r.ok() ? "The console refused to answer" : fc::fmt("The console returned %d", r.status);
     next->version++;
     net_ = next;
-    j.due = now + 900;
+    j.due = now + (r.ok() ? later : 900);  // one that says no with status 200 may only be busy
     return;
   }
-  if (nonsense) fc::logLine("could not read the answer for " + j.name);
+  if (nonsense && j.fails == 1) fc::logLine("could not read the answer for " + j.name);
   j.due = now + later;
 }
 
@@ -396,9 +529,9 @@ void Live::catchUp(const Net& n, double t) {
   auto add = [&](double at, H::Kind kind, int weight, const std::string& mac, const std::string& text) { past_.log.push_back({at, kind, weight, mac, text, 0, 0}); };
   for (const Client& c : n.clients) {
     const bool isNew = c.first > t - 7 * 86400 && c.first < t;
-    if (isNew && !known(c.mac, c.first, 1e9, {H::Fresh})) add(c.first, H::Fresh, 1, c.mac, "New device" + (c.network.empty() ? "" : " on " + c.network) + ": " + nameOf(c));
+    if (isNew && !known(c.mac, c.first, 1e9, {H::Fresh})) add(c.first, H::Fresh, 1, c.mac, "New client" + (c.network.empty() ? "" : " on " + c.network) + ": " + nameOf(c));
     if (!c.online) {
-      if (c.seen > t - 86400 && c.seen < t && !known(c.mac, c.seen, 300, {H::Leave})) add(c.seen, H::Leave, 0, c.mac, nameOf(c) + " left");
+      if (c.seen > t - 86400 && c.seen < t && !known(c.mac, c.seen, 300, {H::Leave})) add(c.seen, H::Leave, 0, c.mac, nameOf(c) + " disconnected");
       continue;
     }
     if (c.since < t - 86400 || c.since > t) continue;
@@ -406,9 +539,9 @@ void Live::catchUp(const Net& n, double t) {
     const bool roamed = c.moved > c.since + 60;
     if (!known(c.mac, c.since, 300, {H::Join, H::Fresh})) {
       if (c.wired) add(c.since, H::Join, 0, c.mac, nameOf(c) + " connected" + (d ? " to " + d->name + (c.port ? ", port " + std::to_string(c.port) : "") : ""));
-      else add(c.since, H::Join, 0, c.mac, nameOf(c) + " joined " + (c.ssid.empty() ? "the Wi-Fi" : c.ssid) + (d && !roamed ? " on " + d->name : ""));
+      else add(c.since, H::Join, 0, c.mac, nameOf(c) + " connected to " + (c.ssid.empty() ? "Wi-Fi" : c.ssid) + (d && !roamed ? " on " + d->name : ""));
     }
-    if (roamed && d && c.moved < t && !known(c.mac, c.moved, 300, {H::Move, H::Join})) add(c.moved, H::Move, 0, c.mac, nameOf(c) + " moved to " + d->name);
+    if (roamed && d && c.moved < t && !known(c.mac, c.moved, 300, {H::Move, H::Join})) add(c.moved, H::Move, 0, c.mac, nameOf(c) + " roamed to " + d->name);
   }
   for (const Device& d : n.devices)
     if (const double at = t - d.uptime; d.online() && d.uptime > 0 && d.uptime < 14 * 86400.0 && !known(d.mac, at, 900, {H::Gear})) add(at, H::Gear, 1, d.mac, d.name + " restarted");
@@ -445,8 +578,8 @@ void Live::watch(const Net& n, const Device& d, Port& p, double t) {
   }
   const std::string name = d.name + ", port " + std::to_string(p.idx);
   if (p.speed >= c.speed) {
-    if (p.speed == c.speed && c.told) note(Happening::Speed, 3, d.mac, name + " is back at " + speedName(p.speed), t, p.idx, c.other);
-    else if (p.speed > c.speed) note(Happening::Speed, 0, d.mac, name + " went from " + speedName(c.told ? c.other : c.speed) + " to " + speedName(p.speed), t, p.idx, c.told ? c.other : c.speed);
+    if (p.speed == c.speed && c.told) note(Happening::Speed, 3, d.mac, name + ": link speed restored to " + speedName(p.speed), t, p.idx, c.other);
+    else if (p.speed > c.speed) note(Happening::Speed, 0, d.mac, name + ": link speed changed from " + speedName(c.told ? c.other : c.speed) + " to " + speedName(p.speed), t, p.idx, c.told ? c.other : c.speed);
     c = {c.who, p.speed, t};
     return;
   }
@@ -454,8 +587,7 @@ void Live::watch(const Net& n, const Device& d, Port& p, double t) {
   // A computer that goes to sleep drops its own link to a crawl, and counts as here for some minutes more. That is no fault.
   if (!c.told && (gear || t - c.since > patience)) {
     c.told = true;
-    const bool seen = c.since - c.t < 900;  // the app was there when it happened
-    note(Happening::Speed, 1, d.mac, name + (seen ? " dropped to " : " runs at ") + speedName(p.speed) + (seen ? ". It was at " : " now. It was at ") + speedName(c.speed) + (seen ? "." : " before."), c.since, p.idx, c.speed);
+    note(Happening::Speed, 1, d.mac, name + ": link speed dropped from " + speedName(c.speed) + " to " + speedName(p.speed), c.since, p.idx, c.speed);
   }
   if (!c.told) return;
   if (t - c.since > 14 * 86400) c = {c.who, p.speed, t};  // that is how it is, then
@@ -494,12 +626,12 @@ void Live::compare(const Net& was, const Net& is, const std::string& part, doubl
       const bool back = !p.here;
       if (back && met_) {
         const std::string where = placed(c.at, c.port, c.wired);
-        if (c.first > t - 900) note(Happening::Fresh, 1, c.mac, "New device" + (c.network.empty() ? "" : " on " + c.network) + ": " + nameOf(c));
+        if (c.first > t - 900) note(Happening::Fresh, 1, c.mac, "New client" + (c.network.empty() ? "" : " on " + c.network) + ": " + nameOf(c));
         else if (c.wired) note(Happening::Join, 0, c.mac, nameOf(c) + (where.empty() ? " connected" : " connected to " + where) + (c.linkMbps ? " at " + speedName(c.linkMbps) : ""));
-        else note(Happening::Join, 0, c.mac, nameOf(c) + " joined " + (c.ssid.empty() ? "the Wi-Fi" : c.ssid) + (where.empty() ? "" : " on " + where));
+        else note(Happening::Join, 0, c.mac, nameOf(c) + " connected to " + (c.ssid.empty() ? "Wi-Fi" : c.ssid) + (where.empty() ? "" : " on " + where));
       } else if (!back && !c.at.empty() && !p.at.empty() && (p.at != c.at || (c.wired && c.port && p.port && p.port != c.port))) {
         const std::string from = placed(p.at, p.port, c.wired), to = placed(c.at, c.port, c.wired);
-        if (!from.empty() && !to.empty()) note(Happening::Move, 0, c.mac, nameOf(c) + " moved from " + from + " to " + to);
+        if (!from.empty() && !to.empty()) note(Happening::Move, 0, c.mac, nameOf(c) + (c.wired ? " moved from " : " roamed from ") + from + " to " + to);
       }
       p = {t, true, c.at, nameOf(c), c.port, c.since};
     }
@@ -508,7 +640,7 @@ void Live::compare(const Net& was, const Net& is, const std::string& part, doubl
       if (p.here && t - p.seen > 45) {
         p.here = false;
         const double stay = p.seen - p.since;
-        if (met_) note(Happening::Leave, 0, mac, p.name + " left" + (p.since > 0 && stay > 60 ? " after " + fc::spanOf(stay) : ""), p.seen);
+        if (met_) note(Happening::Leave, 0, mac, p.name + " disconnected" + (p.since > 0 && stay > 60 ? " after " + fc::spanOf(stay) : ""), p.seen);
       }
     met_ = true;
     return;
@@ -526,10 +658,10 @@ void Live::compare(const Net& was, const Net& is, const std::string& part, doubl
     }
     if (o->online() && !d.online()) {
       gone_[d.mac] = t;
-      note(Happening::Gear, 2, d.mac, d.name + (d.state == 6 ? " stopped answering" : " went offline"));
+      note(Happening::Gear, 2, d.mac, d.name + (d.state == 6 ? " stopped responding" : " went offline"));
     } else if (!o->online() && d.online()) {
       auto it = gone_.find(d.mac);
-      note(Happening::Gear, 3, d.mac, d.name + " is back" + (it == gone_.end() ? "" : " after " + fc::spanOf(t - it->second)));
+      note(Happening::Gear, 3, d.mac, d.name + " is back online" + (it == gone_.end() ? "" : " after " + fc::spanOf(t - it->second)));
       gone_.erase(d.mac);
     } else if (d.online() && o->uptime > 300 && d.uptime > 0 && d.uptime + 120 < o->uptime) {
       note(Happening::Gear, 1, d.mac, d.name + " restarted");
@@ -543,12 +675,12 @@ void Live::compare(const Net& was, const Net& is, const std::string& part, doubl
       note(Happening::Line, 2, "", w.name + " went down");
     } else if (!it->up && w.up) {
       auto g = gone_.find(w.key);
-      note(Happening::Line, 3, "", w.name + " is back" + (g == gone_.end() ? "" : " after " + fc::spanOf(t - g->second)));
+      note(Happening::Line, 3, "", w.name + " is back up" + (g == gone_.end() ? "" : " after " + fc::spanOf(t - g->second)));
       gone_.erase(w.key);
     } else if (w.up && !it->active && w.active) {
-      note(Happening::Line, 1, "", "Traffic now goes through " + w.name);
+      note(Happening::Line, 1, "", "Failover: traffic now uses " + w.name);
     }
-    if (w.up && it->up && !it->ip.empty() && !w.ip.empty() && it->ip != w.ip) note(Happening::Line, 0, "", w.name + " has a new public address");
+    if (w.up && it->up && !it->ip.empty() && !w.ip.empty() && it->ip != w.ip) note(Happening::Line, 0, "", w.name + " has a new public IP");
   }
 }
 

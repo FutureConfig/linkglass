@@ -4,14 +4,14 @@
 namespace app {
 
 namespace {
-int g_which = 0;  // everything, trouble, internet, devices, clients
+int g_which = 0;  // everything, trouble, internet, devices, clients, changes
 bool g_side = false;
 TextField g_filter;
 Scroll g_scroll, g_rightScroll;
 
 struct Line {
   double t = 0;
-  int group = 0;   // 2 internet, 3 devices, 4 clients
+  int group = 0;   // 2 internet, 3 devices, 4 clients, 5 changed from here
   int weight = 0;  // 1 worth a look, 2 something broke, 3 it works again
   const char* ico = nullptr;
   std::string text, mac, more;
@@ -31,27 +31,29 @@ const std::vector<Line>& lines() {
   v.clear();
   using H = net::Happening;
   for (const H& h : *Log) {
-    const int group = h.kind == H::Line ? 2 : h.kind == H::Gear || h.kind == H::Software || h.kind == H::Speed ? 3 : 4;
+    const int group = h.kind == H::Line ? 2 : h.kind == H::Gear || h.kind == H::Software || h.kind == H::Speed ? 3 : h.kind == H::Changed ? 5 : 4;
     v.push_back({h.t, group, h.weight, happeningIcon(h), h.text, h.mac, "", h.port});
   }
   for (const net::Alert& a : N->alerts) v.push_back({a.t, 2, a.severity == "HIGH" || a.severity == "CRITICAL" ? 2 : 1, I_GLOBE, titleOf(*N, a), "", a.text, 0});
   for (const net::JoinTrouble& j : N->joins.troubles) {
     const net::Client* c = N->client(j.mac);
     const net::Device* d = N->device(j.ap);
-    v.push_back({j.t, 4, 1, I_WIFI, (c ? nameOf(*c) : nameOf(j)) + " " + troubleText(j) + (d ? " at " + d->name : "") + (j.times > 1 ? ", " + fc::plural(j.times, "time", "times") : ""), j.mac, "", 0});
+    v.push_back({j.t, 4, 1, I_WIFI, (c ? nameOf(*c) : nameOf(j)) + ": " + troubleText(j, true) + (d ? " on " + d->name : "") + (j.times > 1 ? " (" + std::to_string(j.times) + " times)" : ""), j.mac, "", 0});
   }
   std::stable_sort(v.begin(), v.end(), [](const Line& a, const Line& b) { return a.t < b.t; });
   return v;
 }
 void open(const Line& l) {
   if (l.port) selectPort(l.mac, l.port);
-  if (l.mac.empty()) {
+  if (l.mac.empty() && l.group == 5) {
+    go(fc::startsWith(l.text, "Wi-Fi") ? Page::Wifi : Page::Firewall);
+  } else if (l.mac.empty()) {
     if (N->gateway()) go(Page::Device, N->gateway()->mac);
   } else {
     go(N->device(l.mac) ? Page::Device : Page::Clients, l.mac);
   }
 }
-bool canOpen(const Line& l) { return l.mac.empty() ? N->gateway() != nullptr : N->device(l.mac) || N->client(l.mac); }
+bool canOpen(const Line& l) { return l.mac.empty() ? l.group == 5 || N->gateway() : N->device(l.mac) || N->client(l.mac); }
 
 // ---- the list ---------------------------------------------------------------------------------------------------
 void list(const R& r) {
@@ -86,7 +88,7 @@ void list(const R& r) {
 
   card(r, 12, col(pal::panel), col(pal::border));
   const float field = std::min(280.f, r.w * 0.45f);
-  if (textField(g_filter, {r.x + 10, r.y + 8, field, 28}, "A name, a place or a word", true)) g_scroll = {}, dirty(2);
+  if (textField(g_filter, {r.x + 10, r.y + 8, field, 28}, "Search events", true)) g_scroll = {}, dirty(2);
   if (keyWith('F', true)) g_filter.focused = true, g_filter.anchor = 0, g_filter.caret = g_filter.w.size(), dirty(2);
   if (g_filter.focused && key(VK_ESCAPE)) {
     if (g_filter.w.empty()) g_filter.focused = false;
@@ -95,7 +97,8 @@ void list(const R& r) {
   textC(r.r() - 16, r.y + 22, F_SMALL, col(pal::dim), fc::plural(found, "event", "events"), 2);
   fill({r.x + 8, r.y + 44, r.w - 16, 1}, col(pal::border));
   const R body{r.x + 8, r.y + 46, r.w - 12, r.h - 52};
-  if (rows.empty()) return empty(body, all.empty() ? "Nothing yet" : "Nothing matches", all.empty() ? "What comes, goes, moves, slows down or breaks is noted here while the app is open." : "");
+  if (rows.empty() && g_which == 5 && g_filter.value().empty()) return empty(body, "No changes yet", "Changes made from Linkglass are listed here.");
+  if (rows.empty()) return empty(body, all.empty() ? "No events yet" : "No matches", all.empty() ? "Connections, roaming, link speed changes and outages are recorded while the app is open." : "");
   constexpr float kRow = 27;
   // The keys move the page: there is nothing to pick here.
   if (!g_filter.focused) {
@@ -140,7 +143,7 @@ float when(const R& at, bool draw) {
   static int span = 0;
   const R r{at.x, at.y, at.w, h};
   const std::vector<std::string> names = {"24 h", "14 days"};
-  panel(r, span ? "PER DAY" : "PER HOUR", pal::blue, "");
+  panel(r, span ? "EVENTS PER DAY" : "EVENTS PER HOUR", pal::blue, "");
   const float sw = segmentedW(names);
   const int hit = segmented(r.r() - 12 - sw, r.y + 5, names, span);
   if (hit >= 0) span = hit, dirty(2);
@@ -159,11 +162,11 @@ float when(const R& at, bool draw) {
   }
   const R g{r.x + 16, r.y + 58, r.w - 32, r.h - 58 - 30};
   float kx = r.x + 16;
-  for (auto& [name, c] : {std::pair<const char*, Color>{"ordinary", acc(pal::blue)}, {"trouble", acc(pal::warn)}}) {
+  for (auto& [name, c] : {std::pair<const char*, Color>{"Normal", acc(pal::blue)}, {"Issues", acc(pal::warn)}}) {
     rfill({kx, r.y + 39, 8, 8}, 2, c);
     kx += 13 + text(kx + 13, r.y + 35, F_SMALL, col(pal::dim), name) + 14;
   }
-  text(g.r(), r.y + 35, F_NOTE, col(pal::dim), "most " + std::to_string(top), 2);
+  text(g.r(), r.y + 35, F_NOTE, col(pal::dim), "Peak " + std::to_string(top), 2);
   fill({g.x, g.b(), g.w, 1}, col(0xFFFFFF, 0.13f));
   const float bw = g.w / n;
   for (int i = 0; i < n; i++) {
@@ -175,7 +178,7 @@ float when(const R& at, bool draw) {
     if (calm[i]) rfill({b.x, g.b() - hb - (bad[i] ? 2 : 0) - std::max(2.f, hc), b.w, std::max(2.f, hc)}, 2, acc(pal::blue, 0.85f));
     const double t = start + i * step + 60;
     if (i % (span ? 3 : 6) == (n - 1) % (span ? 3 : 6)) textC(b.cx(), g.b() + 12, F_TINY, col(pal::dim), span ? fc::fmt("%d", fc::wallOf(t).day) : fc::fmt("%02d", fc::wallOf(t).hour), 1);
-    if (hov) tip({{span ? fc::dayOf(t) : fc::dayOf(t) + fc::fmt(", %02d:00", fc::wallOf(t).hour), col(pal::text2), F_SMALLB}, {fc::plural(calm[i] + bad[i], "event", "events"), col(pal::text3)}, {bad[i] ? std::to_string(bad[i]) + " worth a look" : "no trouble", col(bad[i] ? pal::warn : pal::dim)}});
+    if (hov) tip({{span ? fc::dayOf(t) : fc::dayOf(t) + fc::fmt(", %02d:00", fc::wallOf(t).hour), col(pal::text2), F_SMALLB}, {fc::plural(calm[i] + bad[i], "event", "events"), col(pal::text3)}, {bad[i] ? fc::plural(bad[i], "issue", "issues") : "No issues", col(bad[i] ? pal::warn : pal::dim)}});
   }
   return at.y + h;
 }
@@ -206,14 +209,14 @@ float restless(const R& at, bool draw) {
   const float h = 36 + v.size() * kRow + 10;
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "MOST RESTLESS", pal::violet, "in the last 7 days");
+  panel(r, "FREQUENT RECONNECTS", pal::violet, "Last 7 days");
   const float most = static_cast<float>(v[0].moves + v[0].joins);
   float y = r.y + 36;
   for (const Who& w : v) {
     const R row{r.x + 8, y, r.w - 16, kRow};
     y += kRow;
     const bool hov = hover(row);
-    if (hov) rfill(row, 5, col(pal::row)), cursor(IDC_HAND), tip({{w.name, col(pal::text), F_SMALLB}, {"Changed access point " + fc::plural(w.moves, "time", "times"), col(pal::text3)}, {"Came " + fc::plural(w.joins, "time", "times"), col(pal::text3)}});
+    if (hov) rfill(row, 5, col(pal::row)), cursor(IDC_HAND), tip({{w.name, col(pal::text), F_SMALLB}, {"Roamed " + fc::plural(w.moves, "time", "times"), col(pal::text3)}, {"Connected " + fc::plural(w.joins, "time", "times"), col(pal::text3)}});
     textC(r.x + 16, row.cy(), F_BODY, col(pal::text), fit(F_BODY, w.name, r.w * 0.42f));
     const float x = r.x + r.w * 0.5f, room = r.r() - 48 - x;
     bar({x, row.cy() - 3, room, 6}, (w.moves + w.joins) / most, acc(pal::violet));
@@ -232,9 +235,9 @@ float outagesList(const R& at, float least, bool draw) {
   const float h = std::max(least, 36 + (v.empty() ? 60 : v.size() * kRow) + 10);
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "INTERNET TROUBLE", pal::down, "");
+  panel(r, "INTERNET ISSUES", pal::down, "");
   if (v.empty()) {
-    empty({r.x, r.y + 30, r.w, r.h - 30}, "No trouble noted", "");
+    empty({r.x, r.y + 30, r.w, r.h - 30}, "No issues recorded", "");
     return at.y + h;
   }
   float y = r.y + 36;
@@ -267,8 +270,8 @@ void eventsPage(const R& page) {
   int day = 0, trouble = 0;
   for (const Line& l : lines())
     if (l.t > fc::unixNow() - 86400) day++, trouble += l.weight == 1 || l.weight == 2;
-  const R a = header(page, "Events", {std::to_string(day) + " in the last day", trouble ? std::to_string(trouble) + " worth a look" : "no trouble", lines().empty() ? "" : "back to " + fc::dayOf(lines().front().t)}, [](float right, float cy) {
-    const std::vector<std::string> names = {"All", "Trouble", "Internet", "Devices", "Clients"};
+  const R a = header(page, "Events", {std::to_string(day) + " in the last 24 h", trouble ? fc::plural(trouble, "issue", "issues") : "no issues", lines().empty() ? "" : "since " + fc::dayIn(lines().front().t)}, [](float right, float cy) {
+    const std::vector<std::string> names = {"All", "Issues", "Internet", "Devices", "Clients", "Changes"};
     const float w = segmentedW(names);
     const int hit = segmented(right - w, cy - 13, names, g_which);
     if (hit >= 0) g_which = hit, g_scroll = {}, dirty(2);

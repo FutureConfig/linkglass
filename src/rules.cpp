@@ -2,9 +2,7 @@
 
 namespace net {
 
-namespace {
-/** An IPv4 address as a number; false for anything else. */
-bool address(std::string_view s, uint32_t& out) {
+bool ipv4(std::string_view s, uint32_t& out) {
   uint32_t v = 0;
   int parts = 0;
   size_t i = 0;
@@ -18,10 +16,29 @@ bool address(std::string_view s, uint32_t& out) {
   out = v;
   return parts == 4;
 }
+std::string ipText(uint32_t v) { return fc::fmt("%u.%u.%u.%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255); }
+static int bitsOf(const Network& w) {
+  const size_t slash = w.subnet.find('/');
+  return slash == std::string::npos ? 32 : std::clamp(atoi(w.subnet.c_str() + slash + 1), 1, 32);
+}
+bool edges(const Network& w, uint32_t& first, uint32_t& last) {
+  uint32_t ip = 0;
+  const size_t slash = w.subnet.find('/');
+  if (slash == std::string::npos || !ipv4(std::string_view(w.subnet).substr(0, slash), ip)) return false;
+  const uint32_t mask = ~0u << (32 - bitsOf(w));
+  first = ip & mask, last = first | ~mask;
+  return true;
+}
+std::string subnetText(const Network& w) {
+  uint32_t first, last;
+  return edges(w, first, last) ? ipText(first) + "/" + std::to_string(bitsOf(w)) : w.subnet;
+}
+
+namespace {
 bool inSubnet(std::string_view subnet, uint32_t ip) {
   const size_t slash = subnet.find('/');
   uint32_t base;
-  if (!address(subnet.substr(0, slash), base)) return false;
+  if (!ipv4(subnet.substr(0, slash), base)) return false;
   const int bits = slash == std::string_view::npos ? 32 : std::clamp(atoi(std::string(subnet.substr(slash + 1)).c_str()), 0, 32);
   const uint32_t mask = bits ? ~0u << (32 - bits) : 0;
   return (ip & mask) == (base & mask);
@@ -37,18 +54,21 @@ std::string zoneOf(const Net& n, const std::string& networkId) {
     if (std::find(z.networks.begin(), z.networks.end(), networkId) != z.networks.end()) return z.id;
   return "";
 }
+}  // namespace
 std::string whoHas(const Net& n, const std::string& ip) {
   for (const Client& c : n.clients)
-    if (c.ip == ip || c.fixedIp == ip) return nameOf(c);
+    if ((c.ip == ip && !c.kept) || c.fixedIp == ip) return nameOf(c);  // what somebody had long ago may be another's by now
   return ip;
 }
 
+namespace {
 enum class Fit : uint8_t { No, Yes, CannotTell };
 Fit fits(const Net& n, const Match& m, const End& e, int port) {
   if (!m.ports.empty()) {
     if (m.ports.find_first_not_of("0123456789,-: ") != std::string::npos) return Fit::CannotTell;
     if (portIn(m.ports, port) == m.portsNot) return Fit::No;
   }
+  if (!m.macs.empty() && std::none_of(m.macs.begin(), m.macs.end(), [&](const std::string& v) { return fc::lower(v) == e.mac; })) return Fit::No;
   bool in = false;
   switch (m.what) {
     case Match::Any: return Fit::Yes;
@@ -74,11 +94,11 @@ bool speaks(const Policy& p, const std::string& proto) {
 
 bool covers(const std::vector<std::string>& list, std::string_view ip) {
   uint32_t v;
-  if (!address(ip, v)) return false;
+  if (!ipv4(ip, v)) return false;
   for (const std::string& s : list) {
     if (const size_t dash = s.find('-'); dash != std::string::npos) {
       uint32_t a, b;
-      if (address(fc::trim(s.substr(0, dash)), a) && address(fc::trim(s.substr(dash + 1)), b) && v >= a && v <= b) return true;
+      if (ipv4(fc::trim(s.substr(0, dash)), a) && ipv4(fc::trim(s.substr(dash + 1)), b) && v >= a && v <= b) return true;
     } else if (inSubnet(s, v)) {
       return true;
     }
@@ -100,7 +120,7 @@ std::string portsText(std::string_view ports) {
   std::vector<std::string> v;
   for (const std::string& raw : fc::split(ports, ',')) {
     std::string s = fc::trim(raw);
-    if (const size_t dash = s.find_first_of("-:"); dash != std::string::npos) s = s.substr(0, dash) + " to " + s.substr(dash + 1);
+    if (const size_t dash = s.find_first_of("-:"); dash != std::string::npos) s = s.substr(0, dash) + "\xE2\x80\x93" + s.substr(dash + 1);
     if (!s.empty()) v.push_back(s);
   }
   if (v.size() > 4) {
@@ -136,7 +156,7 @@ bool resolve(const Net& n, End& e) {
     }
     case End::Address: {
       uint32_t v;
-      if (!address(e.id, v)) return false;
+      if (!ipv4(e.id, v)) return false;
       e.ip = e.name = e.id;
       for (const Network& w : n.networks) {
         if (!inSubnet(w.subnet, v)) continue;
@@ -145,7 +165,7 @@ bool resolve(const Net& n, End& e) {
           return resolve(n, e);
         }
         for (const Client& c : n.clients)
-          if (c.ip == e.id) {
+          if (c.ip == e.id && !c.kept) {
             e.kind = End::Client, e.id = c.mac;
             return resolve(n, e);
           }
@@ -168,7 +188,7 @@ std::vector<const Policy*> between(const Net& n, const std::string& from, const 
 namespace {
 /** Matches any packet, apart from which connection it belongs to. */
 bool matchesAnything(const Policy& p) {
-  return p.on && p.schedule.empty() && !p.ipsec && p.from.what == Match::Any && p.to.what == Match::Any && p.to.ports.empty() && p.from.ports.empty() && p.protocol == "all" && !p.protocolNot;
+  return p.on && p.schedule.empty() && !p.ipsec && p.from.what == Match::Any && p.from.macs.empty() && p.to.what == Match::Any && p.to.macs.empty() && p.to.ports.empty() && p.from.ports.empty() && p.protocol == "all" && !p.protocolNot;
 }
 }  // namespace
 bool catchesAll(const Policy& p) { return matchesAnything(p) && isNew(p) && p.ip != "IPV6"; }
@@ -205,95 +225,107 @@ Reach reach(const Net& n, const std::string& from, const std::string& to) {
 
 std::string describe(const Net& n, const Policy& p) {
   if (!p.states.empty() && !isNew(p)) {
-    if (p.states == "INVALID") return "packets that belong to nothing";
-    return "answers to open connections";
+    if (p.states == "INVALID") return "Invalid packets";
+    return "Return traffic";
   }
   auto side = [&](const Match& m) -> std::string {
     std::vector<std::string> v;
+    auto gear = [&](const std::vector<std::string>& macs) {
+      for (const std::string& s : macs) {
+        const Client* c = n.client(fc::lower(s));
+        v.push_back(c ? nameOf(*c) : s);
+      }
+    };
     switch (m.what) {
-      case Match::Any: return "";
+      case Match::Any:
+        if (m.macs.empty()) return "";
+        gear(m.macs);
+        break;
       case Match::Ips:
         for (const std::string& s : m.values) v.push_back(whoHas(n, s));
         break;
       case Match::Networks:
-        for (const std::string& s : m.values) v.push_back(n.network(s) ? n.network(s)->name : "a network");
+        for (const std::string& s : m.values) v.push_back(n.network(s) ? n.network(s)->name : "unknown network");
         break;
       case Match::Clients:
-      case Match::Macs:
-        for (const std::string& s : m.values) {
-          const Client* c = n.client(fc::lower(s));
-          v.push_back(c ? nameOf(*c) : s);
-        }
-        break;
+      case Match::Macs: gear(m.values); break;
       case Match::Domains: v = m.values; break;
-      case Match::Apps: return m.values.size() == 1 ? "an app" : std::to_string(m.values.size()) + " apps";
-      case Match::Regions: return m.values.size() == 1 ? "a country" : std::to_string(m.values.size()) + " countries";
-      case Match::Other: return "a saved list";
+      case Match::Apps: return fc::plural(static_cast<long long>(m.values.size()), "app", "apps");
+      case Match::Regions: return fc::plural(static_cast<long long>(m.values.size()), "country", "countries");
+      case Match::Other: return "a matching list";
     }
     std::string s = v.size() > 2 ? std::to_string(v.size()) + (m.what == Match::Ips ? " addresses" : m.what == Match::Networks ? " networks" : m.what == Match::Domains ? " websites" : " devices") : fc::listOf(v);
-    return m.not_ ? "all but " + s : s;
+    if (m.not_) s = "all except " + s;
+    if (m.what != Match::Any && !m.macs.empty()) s += " with MAC address " + fc::listOf(m.macs);
+    return s;
   };
-  static const std::pair<const char*, const char*> names[] = {{"all", ""}, {"tcp", "TCP"}, {"udp", "UDP"}, {"tcp_udp", "TCP and UDP"}, {"icmp", "Ping"}, {"icmpv6", "Ping (IPv6)"}};
+  static const std::pair<const char*, const char*> names[] = {{"all", ""}, {"tcp", "TCP"}, {"udp", "UDP"}, {"tcp_udp", "TCP/UDP"}, {"icmp", "Ping"}, {"icmpv6", "Ping (IPv6)"}};
   std::string proto = p.protocol;
   for (auto& [k, v] : names)
     if (p.protocol == k) proto = v;
-  std::string s = p.protocolNot && !proto.empty() ? "all but " + proto : proto;
+  std::string s = p.protocolNot && !proto.empty() ? "All except " + proto : proto;
   if (!p.to.ports.empty()) {
-    if (p.protocol == "tcp_udp" || s.empty()) s = "port " + portsText(p.to.ports);
+    if (p.protocol == "tcp_udp" || s.empty()) s = "Port " + portsText(p.to.ports);
     else s += " " + portsText(p.to.ports);
-    if (p.to.portsNot) s = "all ports but " + portsText(p.to.ports);
+    if (p.to.portsNot) s = "All ports except " + portsText(p.to.ports);
   }
   const std::string from = side(p.from), to = side(p.to);
-  if (!to.empty()) s += (s.empty() ? "anything to " : " to ") + to;
-  if (!from.empty()) s += (s.empty() ? "anything from " : " from ") + from;
-  if (p.ip == "IPV6") s += s.empty() ? "anything over IPv6" : " (IPv6)";
-  if (p.ip == "IPV4" && s.empty()) s = "anything over IPv4";
-  if (!p.schedule.empty()) s += (s.empty() ? "anything" : std::string()) + ", at set times";
-  return s.empty() ? "anything" : s;
+  if (!to.empty()) s += (s.empty() ? "Any traffic to " : " to ") + to;
+  if (!from.empty()) s += (s.empty() ? "Any traffic from " : " from ") + from;
+  if (p.ip == "IPV6") s += s.empty() ? "Any IPv6 traffic" : " (IPv6)";
+  if (p.ip == "IPV4" && s.empty()) s = "Any IPv4 traffic";
+  if (!p.schedule.empty()) s += (s.empty() ? "Any traffic" : std::string()) + ", scheduled";
+  return s.empty() ? "Any traffic" : s;
 }
 
 Trial tryConnection(const Net& n, End from, End to, const std::string& proto, int port) {
   Trial r;
   const bool a = resolve(n, from), b = resolve(n, to);
   r.from = from.zoneId, r.to = to.zoneId;
+  for (const End* e : {&from, &to})
+    if (const Client* c = n.client(e->mac); c && c->blocked) {
+      r.answer = Trial::Blocked;
+      r.verdict = "Blocked. " + e->name + " is blocked from the network.";
+      return r;
+    }
   if (!a || !b) {
-    r.verdict = n.zones.empty() ? "The console hasn't listed its firewall zones." : "No telling where " + (a ? to : from).name + " is.";
+    r.verdict = n.zones.empty() ? "Firewall zones aren't available." : "The firewall zone of " + (a ? to : from).name + " is unknown.";
     return r;
   }
   const std::string what = proto == "icmp" ? "ping" : (proto == "udp" ? "UDP " : "TCP ") + std::to_string(port);
   if (from.kind != End::Internet && from.kind != End::Gateway && !from.networkId.empty() && from.networkId == to.networkId) {
     const Network* w = n.network(from.networkId);
     r.answer = Trial::Direct;
-    r.verdict = "Goes straight there. Both are on " + (w ? w->name : "the same network") + ", so the firewall never sees it.";
+    r.verdict = "Direct. Both are on " + (w ? w->name : "the same network") + ", so the gateway firewall isn't involved.";
     for (const End* e : {&from, &to})
       if (const Client* c = n.client(e->mac); c && !c->wired)
         for (const Wlan& l : n.wlans)
           if (l.name == c->ssid && l.isolated) {
             r.answer = Trial::Blocked;
-            r.verdict = "Blocked. " + l.name + " keeps its devices apart from each other.";
+            r.verdict = "Blocked. Client isolation is on for " + l.name + ".";
           }
     return r;
   }
   // From outside, something has to forward the port first.
   if (from.kind == End::Internet && to.kind != End::Gateway && proto != "icmp") {
     if (!n.told("forwards")) {
-      r.verdict = "The console hasn't listed its port forwards, so there is no telling.";
+      r.verdict = "Port forwards aren't available, so the result is unknown.";
       return r;
     }
     const Forward* hit = nullptr;
     for (const Forward& f : n.forwards)
       if (f.on && portIn(f.port, port) && f.to == to.ip && (f.proto == proto || f.proto == "tcp_udp" || f.proto.empty())) hit = &f;
     if (!hit) {
-      r.steps.push_back({2, "Port forward for " + what + " to " + to.name, "none", ""});
+      r.steps.push_back({2, "Port forward for " + what + " to " + to.name, "not found", ""});
       r.answer = Trial::Blocked;
-      r.verdict = "Blocked. Nothing forwards " + what + " to " + to.name + ".";
+      r.verdict = "Blocked. No port forward for " + what + " to " + to.name + ".";
       return r;
     }
-    r.steps.push_back({1, "Port forward " + (hit->name.empty() ? what : hit->name) + (hit->upnp ? ", opened by the device itself" : ""), "found", ""});
+    r.steps.push_back({1, "Port forward " + (hit->name.empty() ? what : hit->name) + (hit->upnp ? " (UPnP)" : ""), "found", ""});
     if (const int inside = atoi(hit->toPort.c_str()); inside > 0 && hit->toPort.find_first_of("-,") == std::string::npos) port = inside;
   }
   if (!n.told("policies")) {
-    r.verdict = "The console hasn't listed its policies, so there is no telling.";
+    r.verdict = "Firewall policies aren't available, so the result is unknown.";
     return r;
   }
   int at = 0;
@@ -302,7 +334,7 @@ Trial tryConnection(const Net& n, End from, End to, const std::string& proto, in
     at++;
     const std::string name = std::to_string(at) + "  " + (p->name.empty() ? describe(n, *p) : p->name);
     if (!p->on) {
-      r.steps.push_back({0, name, "turned off", p->id});
+      r.steps.push_back({0, name, "disabled", p->id});
       continue;
     }
     const Fit s = fits(n, p->from, from, 0), d = fits(n, p->to, to, port);
@@ -312,23 +344,23 @@ Trial tryConnection(const Net& n, End from, End to, const std::string& proto, in
     }
     if (s == Fit::CannotTell || d == Fit::CannotTell || !p->schedule.empty()) {
       r.maybe = true;
-      r.steps.push_back({3, name, !p->schedule.empty() ? "at set times" : "only for some", p->id});
+      r.steps.push_back({3, name, !p->schedule.empty() ? "scheduled" : "conditional", p->id});
       continue;
     }
     const bool ok = p->action == "ALLOW";
-    r.steps.push_back({ok ? 1 : 2, name, ok ? "allows it" : p->action == "REJECT" ? "refuses it" : "blocks it", p->id});
+    r.steps.push_back({ok ? 1 : 2, name, ok ? "allow" : p->action == "REJECT" ? "reject" : "block", p->id});
     r.answer = ok ? Trial::Allowed : Trial::Blocked;
     r.decided = p->id;
-    r.verdict = std::string(ok ? "Allowed" : "Blocked") + (p->builtin ? " by the built-in policy " : " by your policy ") + (p->name.empty() ? std::to_string(at) : "\xE2\x80\x9C" + p->name + "\xE2\x80\x9D") + ".";
+    r.verdict = std::string(ok ? "Allowed" : "Blocked") + (p->builtin ? " by built-in policy " : " by custom policy ") + (p->name.empty() ? std::to_string(at) : "\xE2\x80\x9C" + p->name + "\xE2\x80\x9D") + ".";
     break;
   }
   if (r.answer == Trial::Unknown) {
     const Reach g = reach(n, from.zoneId, to.zoneId);
     if (g == Reach::All || g == Reach::Nothing) {
       r.answer = g == Reach::All ? Trial::Allowed : Trial::Blocked;
-      r.verdict = std::string(g == Reach::All ? "Allowed" : "Blocked") + " by what the gateway does when no policy matches.";
+      r.verdict = std::string(g == Reach::All ? "Allowed" : "Blocked") + " by the default action.";
     } else {
-      r.verdict = "None of the policies the console listed decides about this.";
+      r.verdict = "No policy matches this traffic.";
     }
   }
   return r;

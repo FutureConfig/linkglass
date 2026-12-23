@@ -124,6 +124,13 @@ bool take(const R& r, int button, bool needPress, Click* out) {
 bool clicked(const R& r, Click* out) { return take(r, 0, true, out); }
 bool rightClicked(const R& r, Click* out) { return take(r, 1, false, out); }
 bool dragging(const R& r) { return active() && in.down && r.has(in.downX, in.downY); }
+bool dismissed(const R& box) {
+  if (!painting() || !active() || !in.pressed || box.has(in.downX, in.downY)) return false;
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_raw.downX = g_raw.downY = in.downX = in.downY = -1e5f;  // so its release is no click on anything
+  in.clicks.clear();
+  return true;
+}
 bool keyWith(int vk, bool ctrl, bool alt) {
   if (!painting() || !active()) return false;
   for (auto it = in.keys.begin(); it != in.keys.end(); ++it)
@@ -261,6 +268,15 @@ bool checkbox(float x, float y, std::string_view label, bool on) {
   return clicked(hit);
 }
 
+bool toggle(float right, float cy, bool on, bool enabled) {
+  const R box{right - 32, cy - 9, 32, 18};
+  const bool hov = enabled && hover(box.inset(-4, -3));
+  const float t = anim(at("toggle", box), on ? 1.f : 0.f, 22.f), a = enabled ? 1.f : 0.45f;
+  card(box, 9, fade(mix(col(hov ? pal::btnHover : pal::btn), acc(pal::cyan, hov ? 0.5f : 0.38f), t), a), fade(mix(col(hov ? pal::borderHover : pal::edge), acc(pal::cyan, 0.9f), t), a));
+  circle(box.x + 9 + 14 * t, cy, 5.5f, fade(mix(col(pal::dim), col(0xFFFFFF), t), a));
+  if (hov) cursor(IDC_HAND);
+  return enabled && clicked(box.inset(-4, -3));
+}
 void spinner(float cx, float cy, float rad, const Color& c) {
   Dyn d;
   ring(cx, cy, rad, fade(c, 0.18f), 2.f);

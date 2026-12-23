@@ -1,0 +1,185 @@
+#pragma once
+// What the console remembers: how much each client and app has used, and the list of flows. Pages say every frame
+// what they show, and only that is asked for, in small steps on threads of its own, so that a slow answer never
+// holds up the live picture.
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#include "model.h"
+
+namespace net {
+
+class Source;
+
+// ---- traffic by client and app ------------------------------------------------------------------------
+enum class Range : uint8_t { Day, Week, Month, Quarter };
+
+struct Usage {
+  struct App {
+    int cat = 0, app = 0;
+    double down = 0, up = 0;
+    double all() const { return down + up; }
+  };
+  struct Who {
+    std::string mac, name;  // name: what the console called it, for one that is no longer listed
+    double down = 0, up = 0;
+    std::vector<App> apps;  // the largest first
+    double all() const { return down + up; }
+  };
+  struct Bar {
+    double from = 0, to = 0, down = 0, up = 0;
+    bool known = false;
+  };
+  double from = 0, to = 0;
+  double down = 0, up = 0;
+  std::vector<Bar> bars;     // the oldest first
+  std::vector<App> apps;     // the largest first
+  std::vector<Who> clients;  // the largest first, when asked about everybody
+  bool told = false;         // the totals are in
+  double at = 0;             // when they came
+  std::string error;
+  double all() const { return down + up; }
+};
+/** The pieces a range is cut into, on the borders of what a console stores: recent traffic by the hour, older by eight hours. */
+std::vector<Usage::Bar> cuts(Range r, double now, bool coarse = false);
+/** Whether the pieces that are over add up to more than the whole: the console stores even recent traffic in larger steps then. */
+bool overlapping(const Usage& u);
+
+// ---- flows ----------------------------------------------------------------------------------------------
+struct Flow {
+  struct Side {
+    std::string mac, ip, name, domain, region, network, zone;  // region: "DE"
+    int port = 0;
+  };
+  std::string id, protocol, service, policy, policyId, policyKind, threat;
+  double t = 0, began = 0, ended = 0;
+  bool blocked = false;
+  int risk = 0;  // 0 low, 1 medium, 2 high
+  enum Way : uint8_t { Outgoing, Incoming, Local } way = Outgoing;
+  int cat = 0, app = 0, count = 1;
+  double bytes = 0, down = 0, up = 0;
+  int64_t packets = 0;
+  Side from, to;
+};
+struct FlowFilter {
+  std::string mac;      // a client at either end
+  std::string text;     // the console's own search: names, addresses, domains
+  int action = 0;       // 1 allowed, 2 blocked
+  int risk = 0;         // 1 medium and high, 2 high
+  int way = 0;          // 1 outgoing, 2 incoming, 3 local
+  std::string region;   // at the far end
+  std::string service;  // "DNS"
+  int port = 0;         // the destination's
+  bool operator==(const FlowFilter&) const = default;
+  bool none() const { return *this == FlowFilter{}; }
+};
+struct Flows {
+  FlowFilter filter;
+  std::vector<std::shared_ptr<const Flow>> list;  // the newest first
+  double back = 0;    // everything after this has been looked through
+  bool end = false;   // and there is nothing before it
+  double at = 0;      // when it was last brought up to date
+  uint64_t version = 0;
+  std::string error;
+};
+struct FlowStats {
+  struct Item {
+    std::string key, name;  // a MAC, an address or domain, a policy's id, a country
+    double n = 0, blocked = 0;
+  };
+  double allowed[3] = {}, blocked[3] = {};  // by risk
+  std::vector<Item> clients, destinations, regions, policies;
+  std::vector<Usage::App> apps;
+  double at = 0;
+  std::string error;
+};
+/** One flow as the console tells it. */
+Flow flowFrom(fc::Json j);
+/** The filter as the console wants it, for one page of the flows between two moments. `side`: 1 the client is the source, 2 the destination. */
+std::string flowQuery(const FlowFilter& f, double from, double to, int page, int side);
+
+class Past {
+ public:
+  Past(Source& s, std::function<void()> changed);
+  ~Past();
+  Past(const Past&) = delete;
+  Past& operator=(const Past&) = delete;
+
+  /** Traffic of one client, or of everybody for "". Never null; fills up while the page keeps asking. */
+  std::shared_ptr<const Usage> usage(const std::string& mac, Range r);
+  /** The flows that pass a filter. `fresh`: keep looking for new ones; `more`: go further back. */
+  std::shared_ptr<const Flows> flows(const FlowFilter& f, bool fresh, bool more);
+  /** The last hour, day, week or month in figures. */
+  std::shared_ptr<const FlowStats> stats(int period);
+  /** "Netflix"; until the console has told its names, nothing. */
+  std::string appName(int cat, int app) const;
+  std::string catName(int cat) const;
+  /** Names the page needs. */
+  void wantNames();
+  /** Ask again for all of it, when it is next looked at. */
+  void refresh();
+  /** Something is being asked for right now, because of a page. */
+  bool busy() const;
+
+ private:
+  struct Want {
+    double seen = 0;  // when a page last asked
+    double due = 0;
+    int flying = 0, fails = 0;
+  };
+  struct UsageJob : Want {
+    std::string mac;
+    Range range = Range::Day;
+    Usage now;                 // what is known so far
+    std::vector<int> todo;     // the bars still to ask for; -1 for the totals
+    bool broken = false;       // something in this round didn't come, so it isn't complete
+    std::shared_ptr<const Usage> shown;
+  };
+  struct FlowJob : Want {
+    struct Side {
+      int end;      // which end the filter is about: 0 neither, 1 the source, 2 the destination
+      double back;  // looked through down to here
+      double step;  // how far the next question reaches, in seconds
+    };
+    FlowFilter filter;
+    std::vector<Side> sides;
+    std::vector<std::shared_ptr<const Flow>> list;
+    std::unordered_map<std::string, bool> ids;
+    double top = 0;  // and up to here
+    bool fresh = false, more = false, end = false;
+    bool begun = false;        // the first answer is in, and shown
+    double newer = 0;          // when to look for new ones
+    std::string error;
+    std::shared_ptr<const Flows> shown;
+  };
+  struct StatsJob : Want {
+    std::shared_ptr<const FlowStats> shown;
+  };
+  void work();
+  bool askUsage(std::unique_lock<std::mutex>& lk, double now);
+  bool askFlows(std::unique_lock<std::mutex>& lk, double now);
+  bool askStats(std::unique_lock<std::mutex>& lk, double now);
+  bool askNames(std::unique_lock<std::mutex>& lk, double now);
+  void plan(UsageJob& j);
+  void show(UsageJob& j);
+  void show(FlowJob& j);
+
+  Source& source_;
+  std::function<void()> changed_;
+  mutable std::mutex mu_;
+  std::condition_variable wake_;
+  bool stop_ = false;
+  std::map<std::pair<std::string, int>, UsageJob> usage_;
+  bool coarse_[4] = {};  // for each range: this console stores even recent traffic in larger steps
+  std::shared_ptr<FlowJob> flows_;
+  StatsJob stats_[4];
+  std::unordered_map<int, std::string> apps_, cats_;
+  bool named_ = false;
+  double namesWanted_ = 0, namesDue_ = 0;
+  std::vector<std::thread> threads_;
+};
+
+}  // namespace net

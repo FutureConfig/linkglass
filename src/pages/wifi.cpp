@@ -105,16 +105,16 @@ void channels(const R& r, const std::vector<Own>& own) {
   };
   double scannedAt = 0;
   for (const net::Scan& s : N->scans) scannedAt = std::max(scannedAt, s.at);
-  if (scannedAt > 0) key("busy when last scanned", acc(pal::up));
-  key("neighbours", col(pal::soft));
+  if (scannedAt > 0) key("Utilisation at last scan", acc(pal::up));
+  key("Neighbouring networks", col(pal::soft));
   std::vector<std::pair<std::string, uint32_t>> names;
   for (const Own& o : own)
     if (names.empty() || names.back().first != o.d->name) names.push_back({o.d->name, o.color});
   if (names.size() <= 6)
     for (size_t i = names.size(); i-- > 0;)
       if (kx - textW(F_SMALL, names[i].first) > r.x + tw + 60) key(names[i].first, acc(names[i].second));
-  const std::string how = "Taller is louder. Yours are always at the top.";
-  text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), textW(F_SMALL, how) < kx - r.x - tw - 40 ? how : fit(F_SMALL, "Taller is louder.", kx - r.x - tw - 40));
+  const std::string how = "Height shows signal strength. Your access points are always at the top.";
+  text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), textW(F_SMALL, how) < kx - r.x - tw - 40 ? how : fit(F_SMALL, "Height shows signal strength.", kx - r.x - tw - 40));
 
   // Which bands, and how much width each gets.
   std::vector<Axis> bands;
@@ -126,7 +126,7 @@ void channels(const R& r, const std::vector<Own>& own) {
   if (any(Band::G2)) bands.push_back({Band::G2, 0, 31, 10, {{2399, 2485}}, {1, 6, 11}});
   if (any(Band::G5)) bands.push_back({Band::G5, 0, 69, 10, {{5165, 5335}, {5490, high > 165 ? 5900 : 5835}}, {36, 52, 100, 116, 132, 149}});
   if (any(Band::G6)) bands.push_back({Band::G6, 0, 60, 6, {{5940, 7120}}, {1, 33, 65, 97, 129, 161, 193, 225}});
-  if (bands.empty()) return empty(r, "No radio is on", "");
+  if (bands.empty()) return empty(r, "No active radios", "");
   float shares = 0, x = left;
   for (const Axis& a : bands) shares += a.w;
   for (Axis& a : bands) {
@@ -162,7 +162,7 @@ void channels(const R& r, const std::vector<Own>& own) {
     textC(left - 7, Y(static_cast<float>(v)), F_KEY, col(pal::dim), "\xE2\x88\x92" + std::to_string(-v), 2);
   }
   textC(left - 7, Y(-40) - 16, F_KEY, col(pal::dim), "dBm", 2);
-  if (scannedAt > 0) textC(left - 7, base + 9, F_TINY, col(pal::dim), "busy", 2);
+  if (scannedAt > 0) textC(left - 7, base + 9, F_TINY, col(pal::dim), "util.", 2);
 
   struct Drawn {  // to find again under the pointer
     const Own* own = nullptr;
@@ -178,7 +178,7 @@ void channels(const R& r, const std::vector<Own>& own) {
     if (a.band == Band::G5) {
       const float r1 = a.at(5250), r2 = a.at(5730);
       fill({r1, base + 34, r2 - r1, 1}, col(pal::dim, 0.35f));
-      if (r2 - r1 > 150) text((r1 + r2) / 2, base + 37, F_KEY, col(pal::dim), "shared with weather radar", 1);
+      if (r2 - r1 > 150) text((r1 + r2) / 2, base + 37, F_KEY, col(pal::dim), "DFS (radar)", 1);
     }
     for (const Heard& h : scanned(a.band)) {
       const float x0 = a.at(h.cell(a.band).first), x1 = a.at(h.cell(a.band).second);
@@ -230,7 +230,7 @@ void channels(const R& r, const std::vector<Own>& own) {
       std::string name;
       R at;
       for (const float room : {180.f, std::max(o.b - o.a + a.slope, 74.f)}) {  // the whole name if there is a place for it
-        name = g.crowd() ? std::to_string(g.who.size()) + " of yours" : fit(F_SMALLB, o.own->d->name, std::min(room, a.w));
+        name = g.crowd() ? std::to_string(g.who.size()) + " APs" : fit(F_SMALLB, o.own->d->name, std::min(room, a.w));
         if (g.crowd() && textW(F_SMALLB, name) > o.b - o.a + a.slope - 10) name = std::to_string(g.who.size());
         const float w = textW(F_SMALLB, name), lx = std::clamp(cx, a.x + w / 2, a.x + a.w - w / 2);
         at = {lx - w / 2 - 4, o.y - 20, w + 8, 16};
@@ -264,18 +264,18 @@ void channels(const R& r, const std::vector<Own>& own) {
     if (o.own) {
       poly(hump(o.a, o.b, o.y, o.axis->slope, base), col(0xFFFFFF, 0.5f), 1.2f);
       t.push_back({o.own->d->name + ", channel " + std::to_string(o.own->r->channel), acc(o.own->color), F_SMALLB});
-      t.push_back({fc::fmt("%d MHz wide, %d%% busy, ", o.own->r->width, o.own->r->busy) + fc::plural(o.own->r->clients, "client", "clients"), col(pal::text3)});
+      t.push_back({fc::fmt("%d MHz, %d%% utilisation, ", o.own->r->width, o.own->r->busy) + fc::plural(o.own->r->clients, "client", "clients"), col(pal::text3)});
     } else {
       poly(hump(o.a, o.b, o.y, o.axis->slope, base), col(0xFFFFFF, 0.35f), 1);
       const net::Device* by = N->device(o.other->by);
-      t.push_back({(o.other->ssid.empty() ? "hidden name" : o.other->ssid) + ", " + dbm(o.other->signal) + (o.other->width > 20 ? fc::fmt(", %d MHz", o.other->width) : "") + (by ? ", at " + by->name : ""), col(pal::dim)});
+      t.push_back({(o.other->ssid.empty() ? "Hidden SSID" : o.other->ssid) + ", " + dbm(o.other->signal) + (o.other->width > 20 ? fc::fmt(", %d MHz", o.other->width) : "") + (by ? ", seen by " + by->name : ""), col(pal::dim)});
     }
   }
   if (more) t.push_back({fc::fmt("and %d more", more), col(pal::dim)});
   for (const Axis& a : bands)
     for (const Heard& h : scanned(a.band))
       if (in.mx >= a.at(h.cell(a.band).first) && in.mx < a.at(h.cell(a.band).second)) {
-        t.push_back({fc::fmt("Channel %d was busy %d%% of the time, ", h.channel, h.busy) + fc::agoOf(scannedAt), acc(pal::up)});
+        t.push_back({fc::fmt("Channel %d: %d%% utilisation, scanned ", h.channel, h.busy) + fc::agoOf(scannedAt), acc(pal::up)});
         break;
       }
   if (!t.empty()) tip(t);
@@ -321,18 +321,18 @@ Advice advise(const std::vector<Own>& own) {
     if (score > most) most = score, worst = &o, with = x;
   }
   if (N->neighbours.empty() && !with) return {};
-  if (!worst) return {"YOUR CHANNELS ARE WELL CHOSEN", "No two of your access points overlap, and no neighbour is loud enough on their channels to matter."};
+  if (!worst) return {"NO CHANNEL CONFLICTS", "Your access points don't overlap, and neighbouring networks on their channels are weak."};
 
   Advice v;
   v.color = pal::violet, v.about = worst->d;
   const Air now_ = airOf(*worst, worst->from, worst->to, true);
   const std::string band = net::bandName(worst->r->band), channel = std::to_string(worst->r->channel);
   if (with) {
-    v.title = fc::upper(worst->d->name) + " AND " + fc::upper(with->d->name) + " SHARE THE AIR";
-    v.text = "Both use channel " + channel + (with->r->channel != worst->r->channel ? " and " + std::to_string(with->r->channel) + ", which overlap" : "") + " on " + band + ", so only one of them can talk at a time.";
+    v.title = "CHANNEL OVERLAP: " + fc::upper(worst->d->name) + " AND " + fc::upper(with->d->name);
+    v.text = (with->r->channel != worst->r->channel ? "Channels " + channel + " and " + std::to_string(with->r->channel) + " overlap on " + band : "Both use channel " + channel + " on " + band) + ", so they share the same capacity.";
   } else {
-    v.title = fc::upper(worst->d->name) + " SHARES ITS CHANNEL";
-    v.text = "On " + band + " a neighbour on channel " + std::to_string(now_.who->channel) + " comes in at " + dbm(now_.loudest) + ", and other people's Wi-Fi takes up " + std::to_string(now_.busy) + "% of the airtime.";
+    v.title = "INTERFERENCE ON " + fc::upper(worst->d->name);
+    v.text = "On " + band + ", a neighbouring network on channel " + std::to_string(now_.who->channel) + " is received at " + dbm(now_.loudest) + ". Neighbouring networks use " + std::to_string(now_.busy) + "% of the channel.";
   }
   // A better place, if the last scan knows one.
   std::vector<int> places;
@@ -355,10 +355,10 @@ Advice advise(const std::vector<Own>& own) {
   }
   if (best && !scanned(worst->r->band, worst->d->mac).empty()) {
     auto [from, to] = net::spanOf(worst->r->band, best, w);
-    v.text += " Channel " + std::to_string(best) + (bestAir.loudest < -88 && bestAir.busy < 10 ? " is empty." : fc::fmt(" is quieter: it was busy %d%% of the time when last scanned.", bestAir.busy));
-    if (radar(worst->r->band, from, to)) v.text += " It is shared with weather radar, so an access point listens there for a minute before it starts.";
+    v.text += " Channel " + std::to_string(best) + (bestAir.loudest < -88 && bestAir.busy < 10 ? " is free." : fc::fmt(" has less interference: %d%% utilisation at the last scan.", bestAir.busy));
+    if (radar(worst->r->band, from, to)) v.text += " It is a DFS channel: access points check for radar for a minute before using it.";
   } else if (with && worst->r->band == Band::G2) {
-    v.text += " With only three channels that don't overlap, turning 2.4 GHz off on one of them can help.";
+    v.text += " 2.4 GHz has only three channels that don't overlap. Turning 2.4 GHz off on one access point can help.";
   }
   return v;
 }
@@ -379,8 +379,8 @@ float names(const R& at, bool draw) {
   const float h = 34 + 25 + kRow * std::max<size_t>(1, N->wlans.size()) + 8;
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "NAMES", pal::cyan, "");
-  static Table t{-1, false, {}, {{"Name", 32}, {"Puts on", 27}, {"GHz", 24}, {"Now", 17, 2}}, {}};
+  panel(r, "WI-FI NETWORKS", pal::cyan, "");
+  static Table t{-1, false, {}, {{"SSID", 30}, {"Network", 24}, {"GHz", 17}, {"Clients", 15, 2}, {"On", 14, 2}}, {}};
   const R head{r.x + 8, r.y + 34, r.w - 16, 24};
   t.xs.assign(1, head.x);
   for (const Column& c : t.cols) {
@@ -389,7 +389,7 @@ float names(const R& at, bool draw) {
   }
   fill({head.x, head.b(), head.w, 1}, col(pal::border));
   float y = head.b() + 2;
-  if (N->wlans.empty()) textC(r.x + 16, y + kRow / 2, F_BODY, col(pal::dim), N->told("wlans") ? "none" : N->missing.count("wlans") ? "This console doesn't list them" : "");
+  if (N->wlans.empty()) textC(r.x + 16, y + kRow / 2, F_BODY, col(pal::dim), N->told("wlans") ? "None" : N->missing.count("wlans") ? "Not available on this console" : "");
   for (const net::Wlan& w : N->wlans) {
     const R row{head.x, y, head.w, kRow};
     y += kRow;
@@ -402,19 +402,25 @@ float names(const R& at, bool draw) {
     const net::Network* on = N->network(w.networkId);
     if (on) networkTag(b.x + 8, b.cy(), on, b.w - 12);
     std::string bands;
-    for (Band x : w.bands) bands += (bands.empty() ? "" : " + ") + std::string(net::bandShort(x));
+    for (Band x : w.bands) bands += (bands.empty() ? "" : ", ") + std::string(net::bandShort(x));
     t.put(row, 2, bands, col(pal::text3));
-    t.put(row, 3, w.on ? std::to_string(now_) : "off", col(w.on && now_ ? pal::text : pal::dim));
-    if (hov) {
-      std::vector<TipLine> l = {{w.name, col(pal::text), F_SMALLB}, {w.open ? "Open, no password" : w.security, col(w.open ? pal::warn : pal::text3)}};
-      if (w.hidden) l.push_back({"Hidden from lists", col(pal::dim)});
-      if (w.isolated) l.push_back({"Clients can't reach each other", col(pal::dim)});
-      if (w.guest) l.push_back({"For guests", col(pal::dim)});
-      if (w.fastRoaming) l.push_back({"Changes access point quickly", col(pal::dim)});
-      if (now_) l.push_back({"Click to see who is on it", col(pal::dim)});
+    t.put(row, 3, std::to_string(now_), col(now_ ? pal::text : pal::dim));
+    const net::Change other{net::Change::Wifi, w.id, 0, !w.on};
+    const std::string no = net::barred(*N, other);
+    const R sw = t.cell(row, 4);
+    if (toggle(sw.r() - 6, sw.cy(), w.on, no.empty())) ask(other);
+    if (hover(sw)) {
+      tip(no.empty() ? w.on ? "Disable this network" : "Enable this network" : no);
+    } else if (hov) {
+      std::vector<TipLine> l = {{w.name, col(pal::text), F_SMALLB}, {w.open ? "Open (no password)" : w.security, col(w.open ? pal::warn : pal::text3)}};
+      if (w.hidden) l.push_back({"Hidden SSID", col(pal::dim)});
+      if (w.isolated) l.push_back({"Client isolation on", col(pal::dim)});
+      if (w.guest) l.push_back({"Guest network", col(pal::dim)});
+      if (w.fastRoaming) l.push_back({"Fast roaming on", col(pal::dim)});
+      if (now_) l.push_back({"Click to show its clients", col(pal::dim)});
       tip(l);
     }
-    if (clicked(row)) findClients(w.name);
+    if (clicked({row.x, row.y, sw.x - row.x, row.h})) findClients(w.name);
   }
   return at.y + h;
 }
@@ -431,7 +437,7 @@ float weakest(const R& at, bool draw) {
   const float h = 36 + kRow * v.size() + 10;
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "WEAKEST SIGNAL", pal::warn, "and how much is sent twice");
+  panel(r, "WEAKEST SIGNAL", pal::warn, "Signal and retries");
   float y = r.y + 36;
   const float x1 = r.r() - 16, xSignal = x1 - 38, xBar = xSignal - 56 - 40, place = std::clamp(r.w * 0.21f, 58.f, 130.f);
   for (const net::Client* c : v) {
@@ -458,10 +464,10 @@ float joins(const R& at, float least, bool draw) {
   const float h = std::max(least, 36 + (n ? n * kRow : 60) + 10);
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "JOINING", pal::teal, j.success >= 0 ? fc::fmt("%.0f%% of %d tries went well", j.success, j.tried) : "");
+  panel(r, "CONNECTION ATTEMPTS", pal::teal, j.success >= 0 ? fc::fmt("%.0f%% of %d successful", j.success, j.tried) : "");
   if (!n) {
     const R room{r.x, r.y + 30, r.w, r.h - 30};
-    if (!untold(room, "joins", "who had trouble joining")) empty(room, "Nobody had trouble", "");
+    if (!untold(room, "joins", "connection attempts")) empty(room, "No failed connections", "");
     return at.y + h;
   }
   float y = r.y + 36;
@@ -475,7 +481,7 @@ float joins(const R& at, float least, bool draw) {
     const float w = text(r.r() - 16, row.y + 3, F_SMALL, col(pal::dim), fc::agoOf(t.t), 2);
     text(r.x + 16, row.y + 2, F_BODY, col(pal::text), fit(F_BODY, c ? nameOf(*c) : nameOf(t), r.w - w - 44));
     const net::Device* d = N->device(t.ap);
-    text(r.x + 16, row.y + 20, F_SMALL, col(pal::dim), fit(F_SMALL, troubleText(t) + (d ? " at " + d->name : "") + (t.times > 1 ? ", " + fc::plural(t.times, "time", "times") : ""), r.w - 32));
+    text(r.x + 16, row.y + 20, F_SMALL, col(pal::dim), fit(F_SMALL, troubleText(t) + (d ? " on " + d->name : "") + (t.times > 1 ? " (" + std::to_string(t.times) + " times)" : ""), r.w - 32));
     if (c && clicked(row)) go(Page::Clients, c->mac);
   }
   return at.y + h;
@@ -514,8 +520,8 @@ void air(const R& r, const std::vector<Own>& own) {
   channels({r.x, y, r.w, chart}, own);
   const R a{r.x, y + chart + kGap, r.w, airH};
   card(a, 12, col(pal::panel), col(pal::border));
-  const float tw = text(a.x + 16, a.y + 10, F_CAPS, acc(pal::up), "AIRTIME"), kx = airKeys(a.r() - 16, a.y + 10);
-  text(a.x + 25 + tw, a.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "How busy each radio is. Over 60% feels slow.", kx - a.x - tw - 34));
+  const float tw = text(a.x + 16, a.y + 10, F_CAPS, acc(pal::up), "CHANNEL UTILISATION"), kx = airKeys(a.r() - 16, a.y + 10);
+  text(a.x + 25 + tw, a.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "Performance drops above 60%.", kx - a.x - tw - 34));
   const float cw = (inner - (n - 1) * 10) / n;
   for (size_t i = 0; i < cards.size(); i++) {
     if (!cards[i]) continue;
@@ -552,7 +558,7 @@ void wifiPage(const R& page) {
   for (const Own& o : own) aps.insert(o.d);
   int names_ = 0;
   for (const net::Wlan& w : N->wlans) names_ += w.on;
-  const R a = header(page, "Wi-Fi", {counted("wlans", names_, "name", "names"), fc::plural(static_cast<long long>(aps.size()), "access point", "access points"), fc::plural(N->wireless, "client", "clients"), N->neighbours.empty() ? "" : std::to_string(N->neighbours.size()) + " neighbours in range"}, [](float right, float cy) {
+  const R a = header(page, "Wi-Fi", {counted("wlans", names_, "SSID", "SSIDs"), fc::plural(static_cast<long long>(aps.size()), "access point", "access points"), fc::plural(N->wireless, "client", "clients"), N->neighbours.empty() ? "" : std::to_string(N->neighbours.size()) + " neighbouring networks"}, [](float right, float cy) {
     const float w = segmentedW(kSpanNames);
     const int hit = segmented(right - w, cy - 13, kSpanNames, g_span);
     if (hit >= 0) g_span = hit, dirty(2);
@@ -560,10 +566,10 @@ void wifiPage(const R& page) {
   });
   if (own.empty()) {
     card(a, 12, col(pal::panel), col(pal::border));
-    return empty(a, "No access points", "The console has none that are on, so there is no air to show.");
+    return empty(a, "No access points", "No access points are online.");
   }
   if (a.w < 900) {
-    const std::vector<std::string> tabs = {"Air", "Names and clients"};
+    const std::vector<std::string> tabs = {"Channels", "Networks and Clients"};
     const float w = segmentedW(tabs);
     const int hit = segmented(a.r() - w, a.y, tabs, g_side);
     if (hit >= 0) g_side = hit != 0;

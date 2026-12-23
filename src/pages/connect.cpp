@@ -37,11 +37,11 @@ Found look(std::string host, int port) {
   fc::HttpsReader r(host, port);
   f.seen = r.look("/api/system");
   if (!f.seen.status) f.error = f.seen.error + ".";
-  else if (!f.seen.ok()) f.error = "Something answered there, but it isn't a UniFi console.";
+  else if (!f.seen.ok()) f.error = "The device at this address isn't a UniFi console.";
   if (!f.error.empty()) return f;
   fc::JsonDoc d(std::move(f.seen.body));
   f.name = d.root()["name"].str(), f.model = modelName(d.root()["hardware"]["shortname"].str());
-  if (f.model.empty()) f.error = "Something answered there, but it isn't a UniFi console.";
+  if (f.model.empty()) f.error = "The device at this address isn't a UniFi console.";
   else f.vouched = r.trusted("/api/system") == f.seen.cert;
   return f;
 }
@@ -51,9 +51,9 @@ Tried tryKey(const std::string& host, int port, const std::string& cert, const s
   r.secret("X-API-KEY", key);
   const fc::HttpReply a = r.get("/proxy/network/api/s/default/stat/sysinfo", 8000);
   if (a.ok()) return {200, ""};
-  if (a.status == 401 || a.status == 403) return {a.status, saved ? "The console no longer accepts the key from before. It needs a new one." : "The console doesn't accept this key. Check that all of it was copied."};
+  if (a.status == 401 || a.status == 403) return {a.status, saved ? "The console no longer accepts the saved API key. Enter a new one." : "The console rejected this API key. Check that it was copied in full."};
   if (a.status == 404) return {404, "This console doesn't run UniFi Network."};
-  if (a.status) return {a.status, fc::fmt("The console answered with error %d. It may still be starting.", a.status)};
+  if (a.status) return {a.status, fc::fmt("The console returned error %d. It may still be starting.", a.status)};
   return {0, a.error + "."};
 }
 template <typename T>
@@ -104,7 +104,7 @@ void connectPage(const R& r) {
   if (ready(g_looking)) {
     g_found = g_looking.get();
     if (!g_found.error.empty()) {
-      g_problem = g_typed ? g_found.error : "There is no console at this PC's gateway. Enter its address.";
+      g_problem = g_typed ? g_found.error : "No console found at this PC's gateway. Enter its address.";
       if (!g_typed) g_typed = true, g_host.focused = true;
     } else {
       g_key.focused = true;
@@ -114,6 +114,7 @@ void connectPage(const R& r) {
   if (ready(g_trying)) {
     Tried t = g_trying.get();
     if (t.status == 200) {
+      if (!isKnown() || (cfg.cert != g_found.seen.cert && !g_found.vouched)) cfg.changes = false;  // that was allowed for another one
       if (isKnown() && cfg.cert != g_found.seen.cert) sameConsole(cfg.cert, g_found.seen.cert);
       cfg.host = g_found.host, cfg.port = g_found.port, cfg.cert = g_found.seen.cert, cfg.console = g_found.name;
       cfg.key = fc::protect(t.key);
@@ -139,20 +140,20 @@ void connectPage(const R& r) {
   card(box, 14, col(pal::panel), col(pal::border));
   const float x = box.x + 32, rw = box.w - 64;
   float y = box.y + 28;
-  text(x, y, F_HEAD, col(pal::text), "Connect to your UniFi console");
+  text(x, y, F_HEAD, col(pal::text), "Connect to a UniFi Console");
   y += 36;
-  y += para({x, y, rw, 60}, F_BODY, col(pal::dim), "The app reads your network straight from the console, over your own network. It can't change anything on it.", 19) + 20;
+  y += para({x, y, rw, 60}, F_BODY, col(pal::dim), "The app connects directly to the console over your local network.", 19) + 20;
 
   text(x, y, F_BOLD, col(pal::text2), "Console");
   y += 24;
   if (g_typed && !have) {
-    const float bw = buttonW("Look");
-    textField(g_host, {x, y, rw - bw - 8, 32}, "Its address, such as 192.168.1.1");
+    const float bw = buttonW("Find");
+    textField(g_host, {x, y, rw - bw - 8, 32}, "IP address or hostname, such as 192.168.1.1");
     const bool enter = g_host.focused && key(VK_RETURN);
     if (looking) {
       spinner(x + rw - bw / 2, y + 16, 8, acc(pal::cyan));
       moving();
-    } else if (button({x + rw - bw, y, bw, 32}, "Look", B_PLAIN, !g_host.w.empty()) || enter) {
+    } else if (button({x + rw - bw, y, bw, 32}, "Find", B_PLAIN, !g_host.w.empty()) || enter) {
       lookAtTyped();
     }
   } else {
@@ -161,13 +162,13 @@ void connectPage(const R& r) {
     if (looking) {
       spinner(b.x + 24, b.cy(), 8, acc(pal::cyan));
       moving();
-      textC(b.x + 46, b.cy(), F_BODY, col(pal::dim), "Looking for a console on this network");
+      textC(b.x + 46, b.cy(), F_BODY, col(pal::dim), "Searching for a console on this network");
     } else {
       icon(I_GATEWAY, b.x + 15, b.cy() - 9, 18, acc(pal::cyan));
       const bool plain = g_found.name.empty() || masked();
       const float nw = textC(b.x + 46, b.cy(), F_BOLD, col(pal::text), fit(F_BOLD, plain ? g_found.model : g_found.name, 200));
       if (!masked()) textC(b.x + 46 + nw + 10, b.cy(), F_BODY, col(pal::dim), (plain ? "" : g_found.model + "  \xC2\xB7  ") + g_found.host + (g_found.port == 443 ? "" : ":" + std::to_string(g_found.port)));
-      const std::string other = "Another one";
+      const std::string other = "Use Another Console";
       if (link(b.r() - 14 - textW(F_SMALL, other), b.cy() - lineH(F_SMALL) / 2, F_SMALL, other, acc(pal::cyan))) g_found = {}, g_typed = true, g_problem.clear(), g_host.focused = true;
     }
   }
@@ -175,30 +176,30 @@ void connectPage(const R& r) {
   if (have) {
     y += 8;
     if (g_found.vouched) {
-      text(x, y, F_SMALL, col(pal::soft), "Windows trusts its certificate.");
+      text(x, y, F_SMALL, col(pal::soft), "Certificate trusted by Windows");
     } else if (changed) {
       mark(x + 6, y + 8, 1);
-      y += para({x + 20, y, rw - 20, 60}, F_SMALL, col(pal::text2), "Its certificate has changed. That's normal after a reset or an update. If there was none, something else may be answering here.", 17);
-      text(x + 20, y, F_SMALL, col(pal::soft), "The one it shows now: " + fingerprint(g_found.seen.cert));
+      y += para({x + 20, y, rw - 20, 60}, F_SMALL, col(pal::text2), "The certificate has changed. This is expected after a reset or an update. Otherwise, another device may be using this address.", 17);
+      text(x + 20, y, F_SMALL, col(pal::soft), "New certificate: " + fingerprint(g_found.seen.cert));
     } else {
-      text(x, y, F_SMALL, col(pal::soft), "From now on the app will only trust this certificate: " + fingerprint(g_found.seen.cert));
+      text(x, y, F_SMALL, col(pal::soft), "Certificate fingerprint (pinned when you connect): " + fingerprint(g_found.seen.cert));
     }
     y += 16;
   }
   y += 22;
 
-  text(x, y, F_BOLD, col(pal::text2), "Key");
+  text(x, y, F_BOLD, col(pal::text2), "API Key");
   y += 22;
-  text(x, y, F_BODY, col(pal::dim), "In UniFi Network: Settings, Control Plane, Integrations, Create API key.");
+  text(x, y, F_BODY, col(pal::dim), "In UniFi Network: Settings > Control Plane > Integrations > Create API Key");
   y += 26;
-  textField(g_key, {x, y, rw, 32}, saved ? "Leave this empty to use the key from before" : "Paste the key here");
+  textField(g_key, {x, y, rw, 32}, saved ? "Leave empty to use the saved key" : "Paste the API key");
   const bool enter = g_key.focused && key(VK_RETURN) && !changed;  // a changed certificate takes a look and a click
   y += 38;
   if (!g_problem.empty()) mark(x + 6, y + 9, 1), text(x + 20, y, F_BODY, col(pal::text), fit(F_BODY, g_problem, rw - 20));
-  else text(x, y, F_SMALL, col(pal::soft), "Windows encrypts it for your account on this PC. It is only ever sent to that console.");
+  else text(x, y, F_SMALL, col(pal::soft), "Encrypted by Windows for your account on this PC. Only sent to this console.");
 
   const float by = box.b() - 32 - 28;
-  if (link(x, by + 8, F_BODY, "Look around an invented network first", acc(pal::cyan))) return openDemo();
+  if (link(x, by + 8, F_BODY, "Open the Demo Network", acc(pal::cyan))) return openDemo();
   const float cw = std::max(110.f, buttonW("Connect", B_GO));
   const R go{box.r() - 32 - cw, by, cw, 32};
   if (trying) {

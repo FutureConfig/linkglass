@@ -37,12 +37,12 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
     std::sort(usual.begin(), usual.end());
     const double lo = usual.empty() ? 0 : usual[usual.size() / 10], hi = usual.empty() ? 0 : usual[usual.size() * 9 / 10];
     if (!w->up) {
-      add(w->name, "down", 2, "", Check::OnDevice, gate);
+      add(w->name, "Down", 2, "", Check::OnDevice, gate);
     } else {
-      std::string s = w->latency > 0 ? fc::fmt("%.0f ms", w->latency) : "up";
-      if (!usual.empty()) s += lo == hi ? fc::fmt(", usually %.0f", lo) : fc::fmt(", usually %.0f to %.0f", lo, hi);
+      std::string s = w->latency > 0 ? fc::fmt("%.0f ms", w->latency) : "Up";
+      if (!usual.empty()) s += lo == hi ? fc::fmt(", typically %.0f", lo) : fc::fmt(", typically %.0f to %.0f", lo, hi);
       const bool slow = w->latency > 60 && !usual.empty() && w->latency > hi * 3;
-      add("Internet", s, slow, slow ? "Answers take much longer than they usually do." : "", Check::OnDevice, gate);
+      add("Internet", s, slow, slow ? "Latency is much higher than usual." : "", Check::OnDevice, gate);
     }
     if (!n.line.empty()) {
       // Five minutes is how closely the console looks back, so the app's own notes say it better if they are there.
@@ -53,12 +53,12 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
         if (h.weight == 2) times++, first = h.t;
         else if (first) total += h.t - first, first = 0;
       }
-      if (times) add("Dropouts", std::to_string(times) + " in the last day" + (total > 0 ? ", " + fc::spanOf(total) : ""), times > 2, "", Check::OnEvents);
-      else if (out) add("Dropouts", fc::fmt(outages == 1 ? "%d in the last day, up to %d min" : "%d in the last day, up to %d min together", outages, out * 5), out > 3, "", Check::OnEvents);
-      else add("Dropouts", "none in the last day");
+      if (times) add("Outages", std::to_string(times) + " in the last 24 h" + (total > 0 ? ", " + fc::spanOf(total) : ""), times > 2, "", Check::OnEvents);
+      else if (out) add("Outages", fc::fmt(outages == 1 ? "%d in the last 24 h, up to %d min" : "%d in the last 24 h, up to %d min in total", outages, out * 5), out > 3, "", Check::OnEvents);
+      else add("Outages", "None in the last 24 h");
     }
     for (const Wan& x : n.wans)
-      if (&x != w && !x.ifname.empty()) add(x.name, x.up ? "ready to take over" : "not connected", !x.up && x.availability >= 0 && !x.ip.empty(), "", Check::OnDevice, gate);
+      if (&x != w && !x.ifname.empty()) add(x.name, x.up ? "Standby" : "Not connected", !x.up && x.availability >= 0 && !x.ip.empty(), "", Check::OnDevice, gate);
   }
 
   // Devices.
@@ -78,28 +78,28 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
 
   // Cables: slower than they were, slower than two UniFi devices should be, or damaging what they carry.
   int slow = 0, bad = 0, held = 0;
-  Check slowest{"Link speeds", "all as fast as they were", "", 0}, worst{"Port errors", "none coming in", "", 0};
+  Check slowest{"Link Speeds", "Normal", "", 0}, worst{"Port Errors", "None", "", 0};
   int64_t most = 0;
   for (const Device& d : n.devices)
     for (const Port& p : d.ports) {
       if (!p.up) continue;
       const std::string name = d.name + ", port " + std::to_string(p.idx);
       held += p.stp == "blocking" || p.stp == "discarding";
-      if (p.risen > most) most = p.risen, worst = {"Port errors", name + ": " + std::to_string(p.risen) + " in the last hour", "Usually a damaged cable, a loose plug or a module that is failing.", p.risen > 20, Check::OnDevice, d.mac, p.idx};
+      if (p.risen > most) most = p.risen, worst = {"Port Errors", name + ": " + std::to_string(p.risen) + " in the last hour", "Usually caused by a damaged cable, a loose connector or a failing module.", p.risen > 20, Check::OnDevice, d.mac, p.idx};
       bad += p.risen > 20;
       const bool drop = p.was > p.speed;
       bool between = false;
       for (const Device& x : n.devices) between |= x.upMac == d.mac && x.upPort == p.idx && x.online() && p.speed < 1000;
       if (!drop && !between) continue;
       slow++;
-      slowest = {"Link speeds", name + " is at " + speedName(p.speed), "Usually a damaged cable or a loose plug.", 1, Check::OnDevice, d.mac, p.idx};
-      if (drop) slowest.why = "It was at " + speedName(p.was) + " before " + (p.wasAt > now - 72000 ? "" : fc::dayOf(p.wasAt) + " ") + fc::clockOf(p.wasAt) + ". " + slowest.why;
+      slowest = {"Link Speeds", name + " is at " + speedName(p.speed), "Usually caused by a damaged cable or a loose connector.", 1, Check::OnDevice, d.mac, p.idx};
+      if (drop) slowest.why = "Previously " + speedName(p.was) + ", until " + (p.wasAt > now - 72000 ? "" : fc::dayIn(p.wasAt) + " ") + fc::clockOf(p.wasAt) + ". " + slowest.why;
     }
   if (slow > 1) slowest.value += fc::fmt(", and %d more", slow - 1);
   if (bad > 1) worst.value += fc::fmt(", and %d more ports", bad - 1);
   if (!n.devices.empty()) v.push_back(slowest), v.push_back(worst);
-  if (budget > 0) add("PoE", fc::fmt("%.0f of %.0f W", used, budget), strained != nullptr, strained ? strained->name + " has little left for another device." : "", Check::OnDevice, strained ? strained->mac : "");
-  if (held) add("Loops", fc::plural(held, "port", "ports") + " held back to keep a loop from forming");
+  if (budget > 0) add("PoE", fc::fmt("%.0f of %.0f W", used, budget), strained != nullptr, strained ? strained->name + " is close to its PoE limit." : "", Check::OnDevice, strained ? strained->mac : "");
+  if (held) add("Spanning Tree", fc::plural(held, "port", "ports") + " blocked to prevent a loop");
 
   // Wi-Fi.
   std::vector<const Client*> weak;
@@ -107,11 +107,11 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
     if (c.online && !c.wired && c.signal <= -80 && c.signal > -120) weak.push_back(&c);
   std::sort(weak.begin(), weak.end(), [](const Client* a, const Client* b) { return a->signal < b->signal; });
   if (weak.empty()) {
-    if (n.wireless) add("Weak signal", "nobody", 0, "", Check::OnWifi);
+    if (n.wireless) add("Weak Signal", "None", 0, "", Check::OnWifi);
   } else {
     const Client& c = *weak[0];
-    std::string why = c.retries >= 8 ? fc::fmt("It sends one packet in %.0f again. A closer access point would help.", 100 / c.retries) : "A closer access point would help.";
-    add("Weak signal", weak.size() == 1 ? nameOf(c) + ", " + dbm(c.signal) : std::to_string(weak.size()) + " devices, weakest " + nameOf(c) + ", " + dbm(c.signal), 1, why, Check::OnClient, c.mac);
+    std::string why = c.retries >= 8 ? fc::fmt("Retry rate %.0f%%. A closer access point would help.", c.retries) : "A closer access point would help.";
+    add("Weak Signal", weak.size() == 1 ? nameOf(c) + ", " + dbm(c.signal) : std::to_string(weak.size()) + " clients, weakest: " + nameOf(c) + ", " + dbm(c.signal), 1, why, Check::OnClient, c.mac);
   }
   struct Air {
     const Device* d;
@@ -131,13 +131,13 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
         auto [b0, b1] = spanOf(air[k].r->band, air[k].r->channel, air[k].r->width);
         if (a0 < b1 && b0 < a1 && clash.empty()) clash = air[i].d->name + " and " + air[k].d->name + " share a channel on " + bandName(air[i].r->band);
       }
-    add("Channels", clash.empty() ? "no two of yours overlap" : clash, 0, "", Check::OnWifi);
+    add("Channels", clash.empty() ? "No overlap between your access points" : clash, 0, "", Check::OnWifi);
     const Air* busy = &air[0];
     for (const Air& a : air)
       if (a.r->busy > busy->r->busy) busy = &a;
-    add("Airtime", "busiest is " + busy->d->name + ", " + bandName(busy->r->band) + ", " + std::to_string(busy->r->busy) + "%", busy->r->busy > 70, busy->r->busy > 70 ? "Above about 60% everything on that radio feels slow." : "", Check::OnWifi);
+    add("Channel Utilisation", "Highest: " + busy->d->name + ", " + bandName(busy->r->band) + ", " + std::to_string(busy->r->busy) + "%", busy->r->busy > 70, busy->r->busy > 70 ? "Performance drops above about 60%." : "", Check::OnWifi);
   }
-  if (n.joins.tried > 20 && n.joins.success >= 0) add("Wi-Fi joins", fc::fmt("%.0f%% go well", n.joins.success), n.joins.success < 80, "", Check::OnEvents);
+  if (n.joins.tried > 20 && n.joins.success >= 0) add("Wi-Fi Connections", fc::fmt("%.0f%% successful", n.joins.success), n.joins.success < 80, "", Check::OnEvents);
 
   // Room left.
   const Network* tight = nullptr;
@@ -147,10 +147,10 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
     counted = true;
     if (w.leases > w.pool * 0.9) tight = &w;
   }
-  if (tight) add("Addresses", fc::fmt("%s has %d of %d left", tight->name.c_str(), std::max(0, tight->pool - tight->leases), tight->pool), 1, "When they run out, new devices can't join.", Check::OnNetworks);
-  else if (counted) add("Addresses", "plenty left on every network", 0, "", Check::OnNetworks);
-  if (!n.devices.empty()) add("Firmware", newer.empty() ? "all " + std::to_string(n.devices.size()) + " up to date" : "there is an update for " + fc::listOf(newer), 0, "", newer.empty() ? Check::Nowhere : Check::OnDevice, newerId);
-  if (warm) add("Temperature", "warmest is " + warm->name + fc::fmt(", %.0f \xC2\xB0""C", warm->temp), warm->hot ? 2 : warm->temp > 90, warm->hot ? "It says it is overheating." : "", Check::OnDevice, warm->mac);
+  if (tight) add("DHCP Leases", fc::fmt("%s: %d of %d available", tight->name.c_str(), std::max(0, tight->pool - tight->leases), tight->pool), 1, "When none are left, new devices can't connect.", Check::OnNetworks);
+  else if (counted) add("DHCP Leases", "Available on all networks", 0, "", Check::OnNetworks);
+  if (!n.devices.empty()) add("Firmware", newer.empty() ? "All " + std::to_string(n.devices.size()) + " devices up to date" : "Update available for " + fc::listOf(newer), 0, "", newer.empty() ? Check::Nowhere : Check::OnDevice, newerId);
+  if (warm) add("Temperature", "Highest: " + warm->name + fc::fmt(", %.0f \xC2\xB0""C", warm->temp), warm->hot ? 2 : warm->temp > 90, warm->hot ? "The device reports overheating." : "", Check::OnDevice, warm->mac);
   return v;
 }
 

@@ -20,10 +20,10 @@ void internet(const R& r) {
     if (!w->isp.empty()) about.push_back(w->isp);
     if (w->capDown > 0) about.push_back(net::speedName(static_cast<int>(w->capDown)) + " plan");
     text(x, r.y + 10, F_SMALL, col(pal::dim), fc::join(about, ", "));
-    std::string s = !w->up ? "The line is down" : "";
+    std::string s = !w->up ? "Connection down" : "";
     for (const net::Check& c : checksNow()) {
-      if (c.name == "Internet" && w->up) s = "Answers in " + c.value;
-      if (c.name == "Dropouts") s += "  \xC2\xB7  dropouts: " + c.value;
+      if (c.name == "Internet" && w->up) s = "Latency " + c.value;
+      if (c.name == "Outages") s += "  \xC2\xB7  outages: " + c.value;
     }
     text(r.x + 16, r.y + 28, F_SMALL, col(w->up ? pal::dim : pal::badText), fit(F_SMALL, s, r.w - 300));
     downUp(r.r() - 16, r.y + 11, w->down, w->upl);
@@ -64,7 +64,7 @@ void internet(const R& r) {
     circle(vx, Y(v.down), 3.5f, acc(pal::down, 1, 0.5f));
     circle(vx, Y(v.up), 3.5f, acc(pal::up, 1, 0.5f));
     std::vector<TipLine> tips = {{whenText(v.t, span), col(pal::text2), F_SMALLB}, {"\xE2\x86\x93 " + rate0(v.down), acc(pal::down)}, {"\xE2\x86\x91 " + rate0(v.up), acc(pal::up)}};
-    if (v.latency > 0) tips.push_back({fc::fmt("answers in %.0f ms", v.latency), col(pal::dim)});
+    if (v.latency > 0) tips.push_back({fc::fmt("Latency %.0f ms", v.latency), col(pal::dim)});
     tip(tips);
   }
 }
@@ -150,8 +150,8 @@ Drawing arrange(const net::Net& n, float W, float H) {
     int used = 0;
     for (const net::Port& q : d.ports) used += q.up, sum += (q.rx + q.tx) / 2;
     if (!d.online()) p.say[0] = net::stateName(d);
-    else if (d.kind == net::Kind::Gateway) p.say[0] = d.cpu >= 0 ? fc::fmt("CPU %.0f%%", d.cpu) : "", p.say[1] = d.mem >= 0 ? fc::fmt("memory %.0f%%", d.mem) : "";
-    else p.say[0] = d.poeBudget > 0 ? fc::fmt("%.0f W PoE", d.poeUsed) : sum < 6000 ? "quiet" : rate0(sum), p.say[1] = std::to_string(used) + " of " + std::to_string(d.ports.size()) + " in use";
+    else if (d.kind == net::Kind::Gateway) p.say[0] = d.cpu >= 0 ? fc::fmt("CPU %.0f%%", d.cpu) : "", p.say[1] = d.mem >= 0 ? fc::fmt("Memory %.0f%%", d.mem) : "";
+    else p.say[0] = d.poeBudget > 0 ? fc::fmt("%.0f W PoE", d.poeUsed) : sum < 6000 ? "Idle" : rate0(sum), p.say[1] = std::to_string(used) + " of " + std::to_string(d.ports.size()) + " in use";
     p.ports = std::max(92.f, std::ceil(std::max(textW(F_BOLD, d.name), textW(F_NOTE, d.model))) + 32);
     p.r = {0, 0, p.ports + p.face.w + 26 + std::ceil(std::max({textW(F_SMALL, p.say[0]), textW(F_NOTE, p.say[1]), 62.f})), kPlate};
     p.row = depth(&d);
@@ -457,7 +457,7 @@ void wiring(const R& view) {
         open = {Page::Device, s.d->mac};
         tips = {{s.d->name, col(pal::text), F_SMALLB}, {fc::plural(n, "client", "clients"), col(pal::text3)}};
         for (const net::Radio& r : s.d->radios)
-          if (r.channel) tips.push_back({std::string(net::bandName(r.band)) + ", channel " + std::to_string(r.channel) + ", " + std::to_string(r.busy) + "% busy", col(pal::dim)});
+          if (r.channel) tips.push_back({std::string(net::bandName(r.band)) + ", channel " + std::to_string(r.channel) + ", " + std::to_string(r.busy) + "% utilisation", col(pal::dim)});
       }
     }
 
@@ -511,13 +511,13 @@ void wiringPanel(const R& r) {
     int hi = lo;
     while (++it != speeds.end() && speedColor(*it) == speedColor(lo)) hi = *it;
     const std::string from = net::speedName(lo);
-    key((hi != lo ? from.substr(0, from.find(' ')) + " to " : "") + (lo > 0 ? net::speedName(hi) : "speed unknown"), speedColor(lo), false);
+    key((hi != lo ? from.substr(0, from.find(' ')) + " to " : "") + (lo > 0 ? net::speedName(hi) : "Unknown speed"), speedColor(lo), false);
   }
   x -= 8;
   for (net::Band b : bands)
     if (b != net::Band::None) key(net::bandName(b), bandColor(b), true);
-  const float w = text(r.x + 16, base, F_CAPS, acc(pal::cyan), "WIRING");
-  std::string sub = fc::fmt("%zu ports, %d in use. Point at a port or a client to trace it.", ports, used);
+  const float w = text(r.x + 16, base, F_CAPS, acc(pal::cyan), "TOPOLOGY");
+  std::string sub = fc::fmt("%zu ports, %d in use. Hover over a port or client to trace its path.", ports, used);
   if (textW(F_SMALL, sub) > x - r.x - w - 40) sub = fc::fmt("%zu ports, %d in use", ports, used);
   text(r.x + 25 + w, base, F_SMALL, col(pal::dim), fit(F_SMALL, sub, x - r.x - w - 40));
 
@@ -527,13 +527,13 @@ void wiringPanel(const R& r) {
   const float cy = r.b() - foot / 2;
   const Way way = trace(*N, g_hot);
   if (!way.c || !way.c->online) {
-    textC(r.x + 16, cy, F_BODY, col(pal::dim), "Point at something above to see its way to the internet.");
+    textC(r.x + 16, cy, F_BODY, col(pal::dim), "Hover over a port or client to see its path to the internet.");
     return;
   }
   float tx = r.x + 16;
   const float right = r.r() - 16;
   tx += textC(tx, cy, F_BOLD, col(pal::text), nameOf(*way.c)) + 9;
-  const std::string slow = way.slowest ? "Slowest cable: " + net::speedName(way.slowest) : "";
+  const std::string slow = way.slowest ? "Slowest link: " + net::speedName(way.slowest) : "";
   const float sw = textW(F_BODY, slow);
   std::string path;
   for (const Way::Hop& h : way.hops) {
@@ -546,7 +546,7 @@ void wiringPanel(const R& r) {
 }
 
 // ---- lists --------------------------------------------------------------------------------------------
-Table g_clients{2, true, {}, {{"Name", 35}, {"Connected to", 27}, {"Down", 19, 2, true}, {"Up", 19, 2, true}}, {}};
+Table g_clients{2, true, {}, {{"Name", 35}, {"Connected To", 27}, {"Down", 19, 2, true}, {"Up", 19, 2, true}}, {}};
 Scroll g_eventScroll, g_healthScroll;
 int g_tab = 0;
 
@@ -591,11 +591,11 @@ void clientList(const R& r) {
     rateCell(t.cell(row, 3), c->up, pal::up);
   });
   if (hit >= 0) go(Page::Clients, order[hit]);
-  if (order.empty() && !untold(list, "clients", "who is here")) empty(list, "Nobody is here", "");
+  if (order.empty() && !untold(list, "clients", "clients")) empty(list, "No clients connected", "");
 }
 
 void eventList(const R& r) {
-  happenings(r, &g_eventScroll, "all", [](const net::Happening&) { return true; }, "Nothing has happened yet", "Devices coming and going, cables that slow down and lost internet connections are listed here from now on.");
+  happenings(r, &g_eventScroll, "all", [](const net::Happening&) { return true; }, "No events yet", "Connections, link speed changes and outages are listed here as they happen.");
 }
 
 void healthList(const R& r) {
@@ -664,12 +664,12 @@ void overview(const R& page) {
   }
   std::vector<std::string> facts = {fc::plural(static_cast<long long>(N->devices.size()), "device", "devices"), fc::plural(N->online, "client", "clients")};
   if (!N->app.empty()) facts.push_back("Network " + N->app.substr(0, N->app.find('.', N->app.find('.') + 1)));
-  if (const net::Device* g = N->gateway(); g && g->uptime > 0) facts.push_back("up " + fc::spanOf(g->uptime));
+  if (const net::Device* g = N->gateway(); g && g->uptime > 0) facts.push_back("uptime " + fc::spanOf(g->uptime));
   const R a = header(page, "Overview", facts, [](float right, float cy) {
     int cur = 0;
     for (int i = 0; i < 4; i++)
       if (kSpans[i] == cfg.span) cur = i;
-    const std::vector<std::string> names = {"1 min", "5 min", "1 h", "1 day"};
+    const std::vector<std::string> names = {"1 min", "5 min", "1 h", "24 h"};
     const float w = segmentedW(names);
     const int hit = segmented(right - w, cy - 13, names, cur);
     if (hit >= 0) cfg.span = kSpans[hit], saveSettings();
@@ -682,7 +682,7 @@ void overview(const R& page) {
   const R low{a.x, a.y + net + kGap, main, a.h - net - kGap};
   if (narrow) {
     static bool showLists = false;
-    const std::vector<std::string> names = {"Wiring", "Lists"};
+    const std::vector<std::string> names = {"Topology", "Lists"};
     const float w = segmentedW(names);
     const int hit = segmented(low.x + low.w - w, low.y, names, showLists);
     if (hit >= 0) showLists = hit != 0;

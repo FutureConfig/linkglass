@@ -48,6 +48,9 @@ class JsonDoc {
   JsonDoc& operator=(const JsonDoc&) = delete;
   bool ok() const { return ok_; }
   Json root() const;
+  /** Overwrites the text and lets go of it, for an answer that holds a password. */
+  void wipe();
+  size_t size() const { return text_.size(); }
 
  private:
   friend class Json;
@@ -123,6 +126,9 @@ class JsonOut {
   JsonOut& b(std::string_view key, bool v);
   JsonOut& raw(std::string_view key, std::string_view json);
   const std::string& text() const { return out_; }
+  /** Room for so many bytes at once, so that growing leaves no copies of a password behind. */
+  /** The text itself rather than a copy, at the end. */
+  std::string take() { return std::move(out_); }
 
  private:
   JsonOut& open(std::string_view key, char c);
@@ -158,6 +164,8 @@ Wall wallOf(double unixTime);
 std::string clockOf(double unixTime, bool seconds = false);
 /** "Today", "Yesterday", "Monday", "3 October" */
 std::string dayOf(double unixTime);
+/** The same in the middle of a sentence: "since yesterday". */
+std::string dayIn(double unixTime);
 /** "just now", "12 s ago", "4 min ago", "3 h ago", "2 days ago" */
 std::string agoOf(double unixTime);
 /** "41 d 6 h", "3 h 20 min", "52 s" */

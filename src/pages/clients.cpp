@@ -5,16 +5,16 @@ namespace app {
 
 namespace {
 enum Col { Name, Place, Netw, Addr, Signal, Down, Up, Day, Stay, What };
-const Column kCols[] = {{"Name", 25}, {"Connected to", 20}, {"Network", 15}, {"Address", 17}, {"Link", 17, 0, true}, {"Down", 12, 2, true}, {"Up", 12, 2, true}, {"Last day", 11, 2, true}, {"Here for", 12, 2, true}, {"What it is", 25}};
+const Column kCols[] = {{"Name", 25}, {"Connected To", 19}, {"Network", 14.5f}, {"IP Address", 17}, {"Link", 17, 0, true}, {"Down", 12, 2, true}, {"Up", 12, 2, true}, {"24 h Usage", 12, 2, true}, {"Uptime", 13.5f, 2, true}, {"Device Type", 25}};
 int g_by = Down;      // the column it is sorted by
 bool g_desc = true;
-int g_which = 0;      // everything, by cable, by Wi-Fi, gone
+int g_which = 0;      // everything, by cable, by Wi-Fi, gone, blocked
 int g_span = 0;       // of the graph
 bool g_side = false;  // in a narrow window: one client instead of the list
 TextField g_filter;
 Table g_table;
 Scroll g_sideScroll;
-const std::vector<std::string> kSpans = {"5 min", "1 h"};
+const std::vector<std::string> kSpans = {"5 min", "1 h", "24 h", "7 d", "30 d"};
 
 bool matches(const net::Client& c, const std::vector<std::string>& words) {
   if (words.empty()) return true;
@@ -41,13 +41,13 @@ double order(const net::Client& a, const net::Client& b, int by) {
     default: return compareText(a.maker + a.model, b.maker + b.model);
   }
 }
-/** The model is the console's guess. The maker comes from the hardware address, so it is the one who made the network
-    chip: worth a word when the two don't go together. */
-std::string whatItIs(const net::Client& c) {
-  const std::string brand = c.maker.empty() ? "" : net::brandOf(c.maker);
-  if (c.model.empty() || c.model == c.maker) return brand;
-  const std::string first = fc::lower(brand.substr(0, brand.find(' ')));
-  return first.empty() || fc::lower(c.model).find(first) != std::string::npos ? c.model : c.model + ", network chip by " + brand;
+/** The model is the console's guess; without one there is still the maker, from the hardware address. */
+std::string deviceType(const net::Client& c) { return !c.model.empty() ? c.model : c.maker.empty() ? "" : net::brandOf(c.maker); }
+/** The hardware address belongs to whoever made the network adapter, which needn't be who made the device. */
+bool adapterOnly(const net::Client& c) {
+  if (c.model.empty() || c.model == c.maker) return false;
+  const std::string brand = net::brandOf(c.maker), first = fc::lower(brand.substr(0, brand.find(' ')));
+  return !first.empty() && fc::lower(c.model).find(first) == std::string::npos;
 }
 void clientIcon(const net::Client& c, float cx, float cy) {
   if (!c.online) return ring(cx, cy, 3.2f, col(pal::faint), 1.3f);
@@ -70,7 +70,7 @@ void list(const R& r) {
     was = now_, sorted = now();
     std::vector<const net::Client*> v;
     for (const net::Client& c : N->clients)
-      if ((g_which == 0 || (g_which == 1 && c.online && c.wired) || (g_which == 2 && c.online && !c.wired) || (g_which == 3 && !c.online)) && matches(c, words)) v.push_back(&c);
+      if ((g_which == 0 || (g_which == 1 && c.online && c.wired) || (g_which == 2 && c.online && !c.wired) || (g_which == 3 && !c.online && !c.blocked && !c.kept) || (g_which == 4 && c.blocked)) && matches(c, words)) v.push_back(&c);
     std::sort(v.begin(), v.end(), [](const net::Client* a, const net::Client* b) {
       if (a->online != b->online) return a->online;
       const double k = order(*a, *b, g_by);
@@ -84,7 +84,7 @@ void list(const R& r) {
 
   card(r, 12, col(pal::panel), col(pal::border));
   const float field = std::min(280.f, r.w * 0.45f);
-  if (textField(g_filter, {r.x + 10, r.y + 8, field, 28}, "Name, address, maker or place", true)) dirty(2);
+  if (textField(g_filter, {r.x + 10, r.y + 8, field, 28}, "Search by name, IP, MAC or vendor", true)) dirty(2);
   if (keyWith('F', true)) g_filter.focused = true, g_filter.anchor = 0, g_filter.caret = g_filter.w.size(), dirty(2);
   if (g_filter.focused && key(VK_ESCAPE)) {
     if (g_filter.w.empty()) g_filter.focused = false;
@@ -94,7 +94,7 @@ void list(const R& r) {
   for (const std::string& m : rows)
     if (const net::Client* c = N->client(m)) down += c->down, up += c->up;
   const float used = 26 + field;
-  if (r.w - used > 330) text(r.x + used, r.y + 14, F_SMALL, col(pal::dim), words.empty() ? std::to_string(rows.size()) + " shown" : fc::plural(static_cast<long long>(rows.size()), "match", "matches"));
+  if (r.w - used > 330) text(r.x + used, r.y + 14, F_SMALL, col(pal::dim), words.empty() ? std::to_string(rows.size()) + " clients" : fc::plural(static_cast<long long>(rows.size()), "match", "matches"));
   if (r.w - used > 230) downUp(r.r() - 16, r.y + 12, down, up, F_BOLD);
 
   // The columns there is room for.
@@ -114,13 +114,12 @@ void list(const R& r) {
   if (t.head({r.x + 8, r.y + 42, r.w - 24, 24})) g_by = cols[t.sort], g_desc = t.desc, dirty(2);
 
   const R body{r.x + 8, r.y + 67, r.w - 12, r.h - 74};
-  if (rows.empty()) return empty(body, words.empty() ? "Nobody here" : "Nothing matches", words.empty() ? "" : "Try part of a name, an address like 192.168.1, or a place.");
+  if (rows.empty()) return empty(body, words.empty() ? "No clients" : "No matches", words.empty() ? "" : "Search by part of a name, an IP address such as 192.168.1, a MAC address or a vendor.");
   int cur = -1;
   for (size_t i = 0; i < rows.size(); i++)
     if (rows[i] == view().id) cur = static_cast<int>(i);
   static std::string shown;
   if (cur >= 0 && shown != view().id) scrollTo(t.scroll, cur * 23.f, 27, body.h), shown = view().id;
-  const net::Client* own = thisPc();
   const int hit = t.rows(body, static_cast<int>(rows.size()), 23, cur, [&](int i, const R& row0, bool) {
     const net::Client* c = N->client(rows[i]);
     if (!c) return;
@@ -132,9 +131,10 @@ void list(const R& r) {
       switch (cols[k]) {
         case Name: {
           clientIcon(*c, b.x + 15, b.cy());
-          const std::string s = fit(F_BODY, nameOf(*c), b.w - 34 - (c == own ? 48 : 0));
+          const bool own = isThisPc(*c);
+          const std::string s = fit(F_BODY, nameOf(*c), b.w - 34 - (own ? 48 : 0));
           const float tw = textC(b.x + 29, b.cy(), F_BODY, c->online ? i == cur ? acc(pal::cyan) : col(pal::text) : dimmed, s);
-          if (c == own) textC(b.x + 36 + tw, b.cy(), F_NOTE, col(pal::soft), "this PC");
+          if (own) textC(b.x + 36 + tw, b.cy(), F_NOTE, col(pal::soft), "This PC");
           break;
         }
         case Place: {
@@ -148,9 +148,10 @@ void list(const R& r) {
           break;
         case Addr: t.put(w, n, c->ip, col(c->online ? pal::text3 : pal::dim)); break;
         case Signal:
-          if (!c->online) break;
+          if (c->blocked) t.put(w, n, "Blocked", col(pal::warn));
+          if (!c->online || c->blocked) break;
           if (c->wired) {
-            t.put(w, n, c->linkMbps ? net::speedName(c->linkMbps) : "cable", col(c->linkMbps && c->linkMbps < 1000 ? pal::warn : pal::text3));
+            t.put(w, n, c->linkMbps ? net::speedName(c->linkMbps) : "Wired", col(c->linkMbps && c->linkMbps < 1000 ? pal::warn : pal::text3));
           } else {
             bar({b.x + 8, b.cy() - 3, 34, 6}, signalPart(c->signal), acc(signalColor(c->signal)));
             textC(b.x + 50, b.cy(), F_BODY, col(c->signal <= -80 ? pal::warn : pal::text3), fit(F_BODY, dbm(c->signal), b.w - 54));
@@ -159,7 +160,7 @@ void list(const R& r) {
         case Down: rateCell(b, c->online ? c->down : 0, pal::down); break;
         case Up:
           if (c->online) rateCell(b, c->up, pal::up);
-          else t.put(w, n, fc::agoOf(c->seen), dimmed, F_SMALL);
+          else if (c->seen > 0) t.put(w, n, fc::agoOf(c->seen), dimmed, F_SMALL);
           break;
         case Day:
           if (c->dayBytes >= 1e5) t.put(w, n, amount(c->dayBytes), col(pal::text3));
@@ -167,7 +168,7 @@ void list(const R& r) {
         case Stay:
           if (c->online && c->since > 0) t.put(w, n, fc::spanOf(stay(*c)), col(stay(*c) < 900 ? pal::text : pal::dim));
           break;
-        case What: t.put(w, n, whatItIs(*c), dimmed); break;
+        case What: t.put(w, n, deviceType(*c), dimmed); break;
       }
     }
   });
@@ -177,22 +178,35 @@ void list(const R& r) {
 
 // ---- one of them ---------------------------------------------------------------------------------------
 float who(const R& at, const net::Client& c, bool draw) {
-  const float h = 232;
+  const float h = 270;
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
   card(r, 12, col(pal::panel), col(pal::border));
-  const float sw = segmentedW(kSpans);
-  const int hit = segmented(r.r() - 12 - sw, r.y + 10, kSpans, g_span);
-  if (hit >= 0) g_span = hit, dirty(2);
-  text(r.x + 16, r.y + 12, F_MED, col(c.online ? pal::text : pal::dim), fit(F_MED, nameOf(c), r.w - sw - 44));
-  std::string about = whatItIs(c);
-  if (&c == thisPc()) about = "This PC" + (about.empty() ? "" : ", " + about);
-  if (c.blocked) about += (about.empty() ? "" : ", ") + std::string("blocked");
+  const float bw = buttonW("Rename", B_TOOL) - 6;
+  changeButton({r.r() - 12 - bw, r.y + 11, bw, 22}, {net::Change::Name, c.mac}, "Rename", B_TOOL);
+  text(r.x + 16, r.y + 12, F_MED, col(c.online ? pal::text : pal::dim), fit(F_MED, nameOf(c), r.w - bw - 40));
+  std::string about = c.blocked ? "Blocked" : "";
+  auto add = [&](const std::string& s) { about += (about.empty() || s.empty() ? "" : ", ") + s; };
+  if (!c.online && c.seen > 0) add((c.blocked ? "last seen " : "Last seen ") + fc::agoOf(c.seen));
+  if (isThisPc(c)) add("This PC");
+  add(deviceType(c));
   text(r.x + 16, r.y + 36, F_SMALL, col(pal::dim), fit(F_SMALL, about, r.w - 32));
-  if (!c.online) text(r.x + 16, r.y + 60, F_BODY, col(pal::text3), "Left " + fc::agoOf(c.seen));
-  else downUp(r.r() - 16, r.y + 58, c.down, c.up);
+  const int hit = segmented(r.x + 12, r.y + 58, kSpans, g_span);
+  if (hit >= 0) g_span = hit, dirty(2);
 
-  const R g{r.x + 12, r.y + 88, r.w - 24, r.b() - r.y - 100};
+  const R g{r.x + 12, r.y + 118, r.w - 24, r.b() - r.y - 130};
+  if (g_span > 1) {  // what the console remembers
+    static std::shared_ptr<const net::Usage> used;
+    latest(used, live->past->usage(c.mac, static_cast<net::Range>(g_span - 2)));
+    if (used->told) {
+      const std::string up = "\xE2\x86\x91 " + amount(used->up);
+      text(r.r() - 16, r.y + 92, F_MED, acc(pal::up), up, 2);
+      text(r.r() - 32 - textW(F_MED, up), r.y + 92, F_MED, acc(pal::down), "\xE2\x86\x93 " + amount(used->down), 2);
+    }
+    usageBars({g.x, g.y, g.w, g.h + 6}, *used);
+    return at.y + h;
+  }
+  if (c.online) downUp(r.r() - 16, r.y + 92, c.down, c.up);
   const double span = g_span ? 3600 : 300, t1 = fc::unixNow() - (g_span ? 0 : 2.5), t0 = t1 - span;
   static std::string of;
   static uint64_t version = 0;
@@ -209,9 +223,34 @@ float who(const R& at, const net::Client& c, bool draw) {
   curve(g, t0, t1, top, s.size(), [&](size_t i) { return std::pair(s[i].t, s[i].down); }, {pal::down, 1.7f, 0.28f});
   curve(g, t0, t1, top, s.size(), [&](size_t i) { return std::pair(s[i].t, s[i].up); }, {pal::up, 1.5f, 0.16f});
   if (peak > 0) text(g.x + 4, g.y, F_NOTE, col(pal::dim), topName(topAt));
-  if (s.size() < 2) textC(g.cx(), g.cy(), F_SMALL, col(pal::dim), c.online ? "Nothing to draw yet." : "It hasn't been here while the app was open.", 1);
+  if (s.size() < 2) textC(g.cx(), g.cy(), F_SMALL, col(pal::dim), c.online ? "No data yet" : "No data: offline while the app was open", 1);
   if (const int i = readAt(g, t0, t1, s.size(), [&](size_t k) { return s[k].t; }); i >= 0)
     tip({{whenText(s[i].t, span), col(pal::text2), F_SMALLB}, {"\xE2\x86\x93 " + rate0(s[i].down), acc(pal::down)}, {"\xE2\x86\x91 " + rate0(s[i].up), acc(pal::up)}});
+  return at.y + h;
+}
+/** What it has used the most, over a day or as long as the graph above goes back. */
+float apps(const R& at, const net::Client& c, bool draw) {
+  constexpr float kRow = 24, kRows = 4;
+  const float h = 34 + kRows * kRow + 36;
+  if (!draw) return at.y + h;
+  const R r{at.x, at.y, at.w, h};
+  static std::shared_ptr<const net::Usage> used;
+  live->past->wantNames();
+  latest(used, live->past->usage(c.mac, static_cast<net::Range>(std::max(0, g_span - 2))));
+  panel(r, "TOP APPS", pal::violet, "Last " + kSpans[std::max(2, g_span)]);
+  const float mid = r.y + 34 + kRows * kRow / 2;
+  if (!used->told) {
+    Dyn turns;
+    if (used->error.empty()) moving(), spinner(r.cx(), mid, 8, acc(pal::cyan));
+    else textC(r.cx(), mid, F_BODY, col(pal::dim), fit(F_BODY, used->error, r.w - 32), 1);
+  } else if (used->apps.empty()) {
+    textC(r.cx(), mid, F_BODY, col(pal::dim), "No usage recorded", 1);
+  }
+  for (size_t i = 0; i < used->apps.size() && i < kRows; i++) appRow({r.x + 8, r.y + 34 + i * kRow, r.w - 16, kRow}, *used, used->apps[i], false);
+  float w = 0;
+  const float y = r.b() - 26;
+  if (link(r.x + 16, y, F_SMALL, "Traffic History", acc(pal::cyan), &w)) go(Page::Traffic, c.mac);
+  if (link(r.x + 16 + w + 18, y, F_SMALL, "Flows", acc(pal::cyan))) go(Page::Flows, c.mac);
   return at.y + h;
 }
 
@@ -223,7 +262,7 @@ float path(const R& at, const net::Client& c, bool draw) {
   const float h = 38 + 30 + kRow * w.hops.size() + 6;
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "WAY TO THE INTERNET", pal::cyan, "");
+  panel(r, "NETWORK PATH", pal::cyan, "");
   const float x = r.x + 29;
   float y = r.y + 38 + 15;
   auto stop = [&](float cy, const char* ico, bool own) {
@@ -273,37 +312,79 @@ float path(const R& at, const net::Client& c, bool draw) {
   return at.y + h;
 }
 
+/** Whether the firewall lets it reach the internet, and a switch where Linkglass can change that. */
+std::optional<Fact> internet(const net::Client& c) {
+  static std::optional<Fact> f;
+  static uint64_t of = 0;
+  static std::string mac;
+  if (of == news && mac == c.mac) return f;
+  of = news, mac = c.mac, f.reset();
+  if (!N->told("policies") || !N->told("zones") || !N->told("networks")) return f;
+  const net::Network* w = N->network(c.networkId);
+  if (w && !w->internet) return f = Fact{"Internet Access", "Blocked for network " + w->name, pal::warn};
+  // What decides is the first policy that matches, which need not be the one Linkglass made.
+  const net::Trial t = net::tryConnection(*N, {net::End::Client, c.mac}, {net::End::Internet}, "tcp", 443);
+  const net::Policy *own = net::blockOf(*N, c.mac), *by = N->policy(t.decided);
+  const auto change = [&](bool on) { f->change = net::Change{net::Change::Internet, c.mac, 0, on}; };
+  if (own && own->on && (by == own || t.answer == net::Trial::Unknown)) {
+    f = Fact{"Internet Access", "Blocked", pal::warn};
+    change(true);
+  } else if (t.answer == net::Trial::Blocked) {
+    f = Fact{"Internet Access", by && !by->name.empty() ? "Blocked by " + by->name : "Blocked by the firewall", pal::warn};
+  } else if (t.answer == net::Trial::Allowed) {
+    const net::Policy* away = net::blockElsewhere(*N, c.mac);
+    if (own && own->on) f = Fact{"Internet Access", by && !by->name.empty() ? "Allowed by " + by->name : "Allowed", pal::warn};
+    else if (away && away->on) f = Fact{"Internet Access", "Allowed (blocked in " + net::zoneName(*N, away->from.zoneId) + ")"};
+    else f = Fact{"Internet Access", "Allowed"};
+    change(false);
+  }
+  // A policy with a schedule says something else at other times, and that may be now.
+  const bool timed = std::any_of(t.steps.begin(), t.steps.end(), [&](const net::Trial::Step& s) {
+    const net::Policy* p = s.mark == 3 ? N->policy(s.policy) : nullptr;
+    return p && !p->schedule.empty() && (p->action == "ALLOW") != (t.answer == net::Trial::Allowed);
+  });
+  if (f && timed) f->value += " (schedule applies)";
+  return f;
+}
 std::vector<Fact> about(const net::Client& c) {
   std::vector<Fact> f;
   if (!c.wired && c.online) {
-    if (!c.ssid.empty()) f.push_back({"Wi-Fi name", c.ssid});
-    f.push_back({"Signal", dbm(c.signal) + (c.noise < 0 ? fc::fmt(", %d dB over the noise", c.signal - c.noise) : ""), c.signal <= -80 ? pal::warn : pal::text});
-    f.push_back({"Channel", std::to_string(c.channel) + (c.width ? ", " + std::to_string(c.width) + " MHz wide" : "")});
-    if (!c.standard.empty()) f.push_back({"Speaks", c.standard + (c.streams ? ", " + fc::plural(c.streams, "stream", "streams") : "")});
-    if (c.toMbps > 0) f.push_back({"Radio speed", fc::fmt("\xE2\x86\x93 %.0f  \xE2\x86\x91 %.0f Mbps", c.toMbps, c.fromMbps)});
-    f.push_back({"Sent twice", fc::fmt("%.0f%%", c.retries), c.retries >= 15 ? pal::warn : pal::text});
-    if (c.roams > 0) f.push_back({"Changed access point", fc::plural(c.roams, "time", "times")});
+    if (!c.ssid.empty()) f.push_back({"SSID", c.ssid});
+    f.push_back({"Signal", dbm(c.signal) + (c.noise < 0 ? fc::fmt(" (SNR %d dB)", c.signal - c.noise) : ""), c.signal <= -80 ? pal::warn : pal::text});
+    f.push_back({"Channel", std::to_string(c.channel) + (c.width ? " (" + std::to_string(c.width) + " MHz)" : "")});
+    if (!c.standard.empty()) f.push_back({"Wi-Fi Standard", c.standard + (c.streams ? ", " + fc::plural(c.streams, "spatial stream", "spatial streams") : "")});
+    if (c.toMbps > 0) f.push_back({"Link Rate", fc::fmt("\xE2\x86\x93 %.0f  \xE2\x86\x91 %.0f Mbps", c.toMbps, c.fromMbps)});
+    f.push_back({"Retries", fc::fmt("%.0f%%", c.retries), c.retries >= 15 ? pal::warn : pal::text});
+    if (c.roams > 0) f.push_back({"Roams", std::to_string(c.roams)});
   }
   if (c.wired && c.online && c.port)
     if (const net::Device* d = N->device(c.at))
       if (const net::Port* p = d->port(c.port); p && p->up && plugged(*d, c.port).client == c.mac)
-        f.push_back({"Through its cable", "\xE2\x86\x93 " + rate0(downOf(*p)) + "  \xE2\x86\x91 " + rate0(upOf(*p))});
+        f.push_back({"Port Traffic", "\xE2\x86\x93 " + rate0(downOf(*p)) + "  \xE2\x86\x91 " + rate0(upOf(*p))});
   const net::Network* w = N->network(c.networkId);
-  f.push_back({"Network", w ? w->name : c.network.empty() ? "unknown" : c.network, pal::text, std::nullopt, false, -1, w});
-  if (!c.ip.empty()) f.push_back({c.fixedIp.empty() ? "Address" : "Fixed address", c.ip, pal::text, std::nullopt, true});
-  if (!c.dns.empty()) f.push_back({"Name in DNS", c.dns, pal::text, std::nullopt, true});
-  if (!c.host.empty() && c.host != nameOf(c)) f.push_back({"Calls itself", c.host});
-  f.push_back({"MAC", c.mac, pal::text, std::nullopt, true});
-  if (!c.maker.empty()) f.push_back({"Maker", net::brandOf(c.maker)});
-  if (c.online && c.since > 0) f.push_back({"Here for", fc::spanOf(stay(c))});
+  f.push_back({"Network", w ? w->name : c.network.empty() ? "Unknown" : c.network, pal::text, std::nullopt, false, -1, w});
+  f.push_back({"Network Access", c.blocked ? "Blocked" : "Allowed", c.blocked ? pal::warn : pal::text});
+  f.back().change = net::Change{net::Change::Access, c.mac, 0, c.blocked};
+  if (!c.blocked && isThisPc(c)) f.back().no = "This PC can't be blocked from here: it would lose its connection to the console.";
+  if (!c.blocked)
+    if (const std::optional<Fact> way = internet(c)) f.push_back(*way);
+  if (!c.ip.empty()) f.push_back({"IP Address", c.ip, pal::text, std::nullopt, true});
+  f.push_back({"Fixed IP", c.fixedIp.empty() ? "None" : c.fixedIp, c.fixedIp.empty() ? pal::dim : pal::text, std::nullopt, !c.fixedIp.empty()});
+  f.back().change = net::Change{net::Change::Address, c.mac}, f.back().act = c.fixedIp.empty() ? "Set" : "Edit";
+  if (!c.dns.empty()) f.push_back({"Local DNS Name", c.dns, pal::text, std::nullopt, true});
+  if (!c.host.empty() && c.host != nameOf(c)) f.push_back({"Hostname", c.host});
+  f.push_back({"MAC Address", c.mac, pal::text, std::nullopt, true});
+  if (!c.maker.empty()) f.push_back({adapterOnly(c) ? "Network Adapter" : "Manufacturer", net::brandOf(c.maker)});
+  if (c.online && c.since > 0) f.push_back({"Uptime", fc::spanOf(stay(c))});
+  if (c.online && c.since > 0 && !c.wired) f.back().change = net::Change{net::Change::Reconnect, c.mac}, f.back().act = "Reconnect";
   if (c.online && c.downBytes + c.upBytes > 1e5) {
     // The gateway counts what goes over a cable, and begins again when it restarts.
     const net::Device* gate = N->gateway();
     const bool again = c.wired && gate && gate->uptime > 0 && c.since > 0 && gate->uptime < stay(c) - 120;
-    f.push_back({again ? "Moved in " + fc::spanOf(gate->uptime) : "Moved since it came", "\xE2\x86\x93 " + amount(c.downBytes) + "  \xE2\x86\x91 " + amount(c.upBytes)});
+    f.push_back({again ? "Traffic in " + fc::spanOf(gate->uptime) : "Session Traffic", "\xE2\x86\x93 " + amount(c.downBytes) + "  \xE2\x86\x91 " + amount(c.upBytes)});
   }
-  if (c.dayBytes >= 1e5) f.push_back({"In the last day", amount(c.dayBytes)});
-  if (c.first > 0) f.push_back({"First seen", fc::dayOf(c.first)});
+  if (c.dayBytes >= 1e5) f.push_back({"24 h Usage", amount(c.dayBytes)});
+  if (c.first > 0) f.push_back({"First Seen", fc::dayOf(c.first)});
   return f;
 }
 
@@ -311,22 +392,23 @@ void side(const R& r) {
   const net::Client* c = N->client(view().id);
   if (!c) {
     card(r, 12, col(pal::panel), col(pal::border));
-    return empty(r, "Pick a client", "Its way through the network, its signal and what it has been doing show up here.");
+    return empty(r, "Select a client", "Traffic, network path and details are shown here.");
   }
   static std::string of;
   if (of != c->mac) of = c->mac, g_sideScroll = {};
   auto parts = [&](float y, bool draw) {
     y = who({r.x, y, r.w, 0}, *c, draw) + kGap;
+    y = apps({r.x, y, r.w, 0}, *c, draw) + kGap;
     if (c->online) y = path({r.x, y, r.w, 0}, *c, draw) + kGap;
-    return factPanel({r.x, y, r.w, 0}, "ABOUT IT", pal::teal, "", about(*c), draw) + kGap;
+    return factPanel({r.x, y, r.w, 0}, "DETAILS", pal::teal, "", about(*c), draw) + kGap;
   };
   const float need = parts(0, false), rest = std::max(150.f, r.h - need);
   const R room{r.x, r.y, r.w + 10, r.h};  // the bar stands in the margin
   pushClip(room);
   const float off = scroll(g_sideScroll, room, need + rest), y = parts(r.y - off, true);
   const R last{r.x, y, r.w, rest};
-  panel(last, "RECENT", pal::blue);
-  happenings({last.x + 8, last.y + 32, last.w - 12, last.h - 38}, nullptr, "client " + c->mac, [&](const net::Happening& h) { return h.mac == c->mac; }, "Nothing lately", "When it comes, goes or moves is noted here while the app is open.");
+  panel(last, "RECENT EVENTS", pal::blue);
+  happenings({last.x + 8, last.y + 32, last.w - 12, last.h - 38}, nullptr, "client " + c->mac, [&](const net::Happening& h) { return h.mac == c->mac; }, "No recent events", "Events are recorded while the app is open.");
   popClip();
 }
 }  // namespace
@@ -345,10 +427,12 @@ void clientsPage(const R& page) {
         if (x.online && (!c || x.down + x.up > c->down + c->up)) c = &x;
     if (c) pick(c->mac);
   }
-  int gone = 0;
-  for (const net::Client& c : N->clients) gone += !c.online;
-  const R a = header(page, "Clients", {std::to_string(N->online) + " here now", std::to_string(N->online - N->wireless) + " on a cable", std::to_string(N->wireless) + " on Wi-Fi", gone ? std::to_string(gone) + " left in the last day" : ""}, [](float right, float cy) {
-    const std::vector<std::string> names = {"All", "Cable", "Wi-Fi", "Gone"};
+  int gone = 0, blocked = 0;
+  for (const net::Client& c : N->clients) gone += !c.online && !c.blocked && !c.kept, blocked += c.blocked;
+  if (g_which == 4 && !blocked) g_which = 0;
+  const R a = header(page, "Clients", {std::to_string(N->online) + " online", std::to_string(N->online - N->wireless) + " wired", std::to_string(N->wireless) + " wireless", gone ? std::to_string(gone) + " offline in the last 24 h" : "", blocked ? std::to_string(blocked) + " blocked" : ""}, [&](float right, float cy) {
+    std::vector<std::string> names = {"All", "Wired", "Wireless", "Offline"};
+    if (blocked) names.push_back("Blocked");
     const float w = segmentedW(names);
     const int hit = segmented(right - w, cy - 13, names, g_which);
     if (hit >= 0) g_which = hit, dirty(2);

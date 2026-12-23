@@ -8,13 +8,6 @@ bool g_side = false;
 Table g_table{1};
 Scroll g_rightScroll, g_mapScroll;
 
-bool ip4(std::string_view s, uint32_t& out) {
-  unsigned a, b, c, d;
-  if (sscanf_s(std::string(s).c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) return false;
-  out = a << 24 | b << 16 | c << 8 | d;
-  return true;
-}
-std::string ipText(uint32_t v) { return fc::fmt("%u.%u.%u.%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255); }
 int countOn(const net::Network& w) {
   int n = 0;
   for (const net::Client& c : N->clients) n += c.online && c.networkId == w.id;
@@ -23,14 +16,6 @@ int countOn(const net::Network& w) {
 std::string leaseText(double s) {
   const long long n = static_cast<long long>(s);
   return n % 86400 == 0 ? fc::plural(n / 86400, "day", "days") : n % 3600 == 0 ? fc::plural(n / 3600, "hour", "hours") : fc::spanOf(s);
-}
-/** 192.168.1.0/24 rather than the gateway's own address in it. */
-std::string subnetText(const net::Network& w) {
-  uint32_t ip = 0;
-  const size_t slash = w.subnet.find('/');
-  if (slash == std::string::npos || !ip4(w.subnet.substr(0, slash), ip)) return w.subnet;
-  const int bits = std::clamp(atoi(w.subnet.c_str() + slash + 1), 1, 32);
-  return ipText(ip & (~0u << (32 - bits))) + "/" + std::to_string(bits);
 }
 
 // ---- the list ------------------------------------------------------------------------------------------------
@@ -42,9 +27,9 @@ void list(const R& r, const net::Network* on) {
   for (const net::Network& w : N->networks) v.push_back(&w);
   Table& t = g_table;
   const bool zone = r.w > 760, plenty = r.w > 620;
-  t.cols = {{"Name", 23}, {"VLAN", 11}, {"Addresses", 20}};
+  t.cols = {{"Name", 23}, {"VLAN", 11}, {"Subnet", 20}};
   if (zone) t.cols.push_back({"Zone", 14});
-  t.cols.push_back({"Handed out", 20, 0, true});
+  t.cols.push_back({"DHCP Leases", 20, 0, true});
   if (plenty) t.cols.push_back({"Clients", 10, 2, true});
   t.cols.push_back({"Down", 13, 2, true}), t.cols.push_back({"Up", 13, 2, true});
   if (t.sort >= static_cast<int>(t.cols.size())) t.sort = 1;
@@ -74,7 +59,7 @@ void list(const R& r, const net::Network* on) {
     rfill({b.x + 8, b.cy() - 5, 10, 10}, 2.5f, w.on ? acc(hueOf(&w)) : col(pal::faint));
     textC(b.x + 26, b.cy(), F_BOLD, i == cur ? acc(pal::cyan) : col(w.on ? pal::text : pal::dim), fit(F_BOLD, w.name, b.w - 30));
     t.put(row, 1, std::to_string(w.vlan), ink);
-    t.put(row, 2, subnetText(w), ink);
+    t.put(row, 2, net::subnetText(w), ink);
     if (zone) t.put(row, cZone, w.zoneId.empty() ? "" : zoneName(*N, w.zoneId), ink);
     const R p = t.cell(row, cPool);
     if (w.dhcp && w.pool > 0 && w.leases < 0) {
@@ -86,7 +71,7 @@ void list(const R& r, const net::Network* on) {
       bar({p.x + 8, p.cy() - 3, bw, 6}, static_cast<float>(w.leases) / w.pool, tight ? acc(pal::warn) : acc(hueOf(&w)));
       textC(p.x + 16 + bw, p.cy(), F_BODY, tight ? acc(pal::warn) : ink, fit(F_BODY, s, p.w - bw - 18));
     } else {
-      t.put(row, cPool, w.on ? "by hand" : "off", col(pal::dim));
+      t.put(row, cPool, w.on ? "DHCP off" : "Disabled", col(pal::dim));
     }
     if (plenty) t.put(row, cClients, std::to_string(countOn(w)), ink);
     rateCell(t.cell(row, cDown), w.down, pal::down);
@@ -105,28 +90,35 @@ struct Holder {
 void addresses(const R& r, const net::Network& w) {
   card(r, 12, col(pal::panel), col(pal::border));
   const Color hue = acc(hueOf(&w));
-  const float tw = text(r.x + 16, r.y + 10, F_CAPS, hue, "ADDRESSES ON " + fc::upper(w.name));
+  const float tw = text(r.x + 16, r.y + 10, F_CAPS, hue, "IP ADDRESSES: " + fc::upper(w.name));
   uint32_t ip = 0, from = 0, to = 0;
   const size_t slash = w.subnet.find('/');
-  if (slash == std::string::npos || !ip4(w.subnet.substr(0, slash), ip)) return empty(r, "No addresses here", "The gateway doesn't route this network, so it doesn't know who has which address.");
+  if (slash == std::string::npos || !net::ipv4(w.subnet.substr(0, slash), ip)) return empty(r, "No subnet", "The gateway doesn't route this network, so its IP addresses aren't known.");
   const int bits = std::clamp(atoi(w.subnet.c_str() + slash + 1), 8, 30);
   const uint32_t mask = ~0u << (32 - bits), base = ip & mask, size = ~mask + 1;
-  const bool pool = w.dhcp && ip4(w.dhcpFrom, from) && ip4(w.dhcpTo, to);
+  const bool pool = w.dhcp && net::ipv4(w.dhcpFrom, from) && net::ipv4(w.dhcpTo, to);
 
   std::unordered_map<uint32_t, Holder> who;
   std::set<uint32_t> blocks;  // the parts of 256 that have somebody in them
   auto put = [&](const std::string& s) -> Holder* {
     uint32_t v;
-    if (!ip4(s, v) || (v & mask) != base) return nullptr;
+    if (!net::ipv4(s, v) || (v & mask) != base) return nullptr;
     blocks.insert(v >> 8);
     return &who[v];
   };
   int here = 0, away = 0, gear = 0;
+  auto keep = [&](const net::Client& c) {
+    if (c.fixedIp.empty()) return;
+    if (Holder* h = put(c.fixedIp); h && !h->c) h->c = &c, h->kept = true;
+  };
   for (const net::Client& c : N->clients) {
-    if (Holder* h = put(c.ip); h && (!h->c || c.online)) h->c = &c;
-    if (!c.fixedIp.empty() && c.fixedIp != c.ip)
-      if (Holder* h = put(c.fixedIp); h && !h->c) h->c = &c, h->kept = true;
+    if (c.online || !c.kept)  // after a day, somebody else may have the address
+      if (Holder* h = put(c.ip); h && (!h->c || c.online)) h->c = &c;
+    if (c.fixedIp != c.ip || c.kept) keep(c);
   }
+  if (N->known)  // those who haven't been here for longer than that
+    for (const auto& [mac, k] : *N->known)
+      if (!N->client(mac)) keep(k);
   for (const net::Device& d : N->devices)
     if (d.kind != net::Kind::Gateway)
       if (Holder* h = put(d.ip)) h->d = &d;
@@ -143,9 +135,9 @@ void addresses(const R& r, const net::Network& w) {
     x -= sw + 30;
   };
   const Color free = col(0x141926), byHand = col(0x0A0C12);
-  key("free, not handed out", [&](const R& c) { rfill(c, 2.5f, byHand), rstroke(c, 2.5f, col(0x1A1F2C)); });
-  if (pool) key("free", [&](const R& c) { rfill(c, 2.5f, free), rstroke(c, 2.5f, col(0x262D3D)); });
-  key(std::to_string(away) + " away", [&](const R& c) { rfill(c, 2.5f, fade(hue, 0.22f)), rstroke(c, 2.5f, fade(hue, 0.45f)); });
+  key("Free (outside DHCP range)", [&](const R& c) { rfill(c, 2.5f, byHand), rstroke(c, 2.5f, col(0x1A1F2C)); });
+  if (pool) key("Free", [&](const R& c) { rfill(c, 2.5f, free), rstroke(c, 2.5f, col(0x262D3D)); });
+  key(std::to_string(away) + " offline", [&](const R& c) { rfill(c, 2.5f, fade(hue, 0.22f)), rstroke(c, 2.5f, fade(hue, 0.45f)); });
   key(std::to_string(here) + " in use", [&](const R& c) { rfill(c, 2.5f, fade(hue, 0.85f)); });
   if (gear > 1) key(std::to_string(gear) + " UniFi devices", [&](const R& c) { rfill(c, 2.5f, acc(pal::cyan, 0.8f)); });
 
@@ -219,18 +211,18 @@ void addresses(const R& r, const net::Network& w) {
   const bool given = pool && hitAt >= from && hitAt <= to;
   if (hit) {
     l.push_back({hit->gateway ? N->gateway() ? N->gateway()->name : "Gateway" : hit->d ? hit->d->name : nameOf(*hit->c), col(pal::text), F_SMALLB});
-    l.push_back({ipText(hitAt), col(pal::text3)});
+    l.push_back({net::ipText(hitAt), col(pal::text3)});
     if (hit->c) {
-      l.push_back({hit->kept ? "kept for it" : hit->c->online ? placeOf(*N, *hit->c) : "left " + fc::agoOf(hit->c->seen), col(pal::dim)});
-      if (!hit->c->fixedIp.empty() && !hit->kept) l.push_back({"always gets this one", col(pal::dim)});
-      else if (pool && !given && hit->c->online) l.push_back({"set by hand on the device, or left from before", col(pal::dim)});
+      l.push_back({hit->kept ? "Reserved" : hit->c->online ? placeOf(*N, *hit->c) : hit->c->seen > 0 ? "Last seen " + fc::agoOf(hit->c->seen) : "Offline", col(pal::dim)});
+      if (!hit->c->fixedIp.empty() && !hit->kept) l.push_back({"Fixed IP", col(pal::dim)});
+      else if (pool && !given && hit->c->online) l.push_back({"Outside the DHCP range (static IP or old lease)", col(pal::dim)});
     }
   } else {
-    l.push_back({ipText(hitAt), col(pal::text), F_SMALLB});
-    l.push_back({given ? "free, handed out to whoever comes" : "free, never handed out", col(pal::dim)});
+    l.push_back({net::ipText(hitAt), col(pal::text), F_SMALLB});
+    l.push_back({given ? "Free (DHCP range)" : "Free (outside DHCP range)", col(pal::dim)});
   }
   tip(l);
-  if (hit && (hit->c || hit->d)) {
+  if (hit && (hit->d || (hit->c && N->client(hit->c->mac)))) {
     cursor(IDC_HAND);
     if (clicked(room)) go(hit->d ? Page::Device : Page::Clients, hit->d ? hit->d->mac : hit->c->mac);
   } else if (hit && hit->gateway && N->gateway()) {
@@ -242,33 +234,33 @@ void addresses(const R& r, const net::Network& w) {
 // ---- one network -----------------------------------------------------------------------------------------------------
 std::vector<Fact> about(const net::Network& w) {
   std::vector<Fact> f;
-  if (!w.on) f.push_back({"State", "turned off", pal::warn});
-  f.push_back({"Now", "\xE2\x86\x93 " + rate0(w.down) + "  \xE2\x86\x91 " + rate0(w.up)});
-  f.push_back({"VLAN", w.vlan > 1 ? std::to_string(w.vlan) : "1, untagged"});
-  if (!w.address.empty()) f.push_back({"Gateway address", w.address, pal::text, std::nullopt, true});
+  if (!w.on) f.push_back({"Status", "Disabled", pal::warn});
+  f.push_back({"Traffic", "\xE2\x86\x93 " + rate0(w.down) + "  \xE2\x86\x91 " + rate0(w.up)});
+  f.push_back({"VLAN", w.vlan > 1 ? std::to_string(w.vlan) : "1 (untagged)"});
+  if (!w.address.empty()) f.push_back({"Gateway IP", w.address, pal::text, std::nullopt, true});
   if (w.dhcp && !w.dhcpFrom.empty()) {
-    f.push_back({"Hands out", w.dhcpFrom + " to " + w.dhcpTo.substr(w.dhcpTo.rfind('.'))});
-    if (w.leaseTime > 0) f.push_back({"A lease lasts", leaseText(w.leaseTime)});
+    f.push_back({"DHCP Range", w.dhcpFrom + "\xE2\x80\x93" + w.dhcpTo.substr(w.dhcpTo.rfind('.') + 1)});
+    if (w.leaseTime > 0) f.push_back({"Lease Time", leaseText(w.leaseTime)});
   } else {
-    f.push_back({"Hands out", "nothing"});
+    f.push_back({"DHCP Server", "Off"});
   }
   if (!w.domain.empty()) f.push_back({"Domain", w.domain, pal::text, std::nullopt, true});
-  if (!w.zoneId.empty()) f.push_back({"Firewall zone", zoneName(*N, w.zoneId), pal::text, View{Page::Firewall, ""}});
-  f.push_back({"Internet", w.internet ? "yes" : "turned off for it", w.internet ? pal::text : pal::warn});
-  if (w.isolated) f.push_back({"Kept apart", "from the other networks"});
-  if (w.guest) f.push_back({"For", "guests"});
-  f.push_back({"IPv6", w.ipv6 ? "on" : "off", w.ipv6 ? pal::text : pal::dim});
-  f.push_back({"Found from other networks", w.mdns ? "yes, over mDNS" : "no", w.mdns ? pal::text : pal::dim});
-  f.push_back({"IGMP snooping", w.igmp ? "on" : "off", w.igmp ? pal::text : pal::dim});
+  if (!w.zoneId.empty()) f.push_back({"Firewall Zone", zoneName(*N, w.zoneId), pal::text, View{Page::Firewall, ""}});
+  f.push_back({"Internet Access", w.internet ? "Allowed" : "Blocked", w.internet ? pal::text : pal::warn});
+  if (w.isolated) f.push_back({"Isolation", "On"});
+  if (w.guest) f.push_back({"Guest Network", "Yes"});
+  f.push_back({"IPv6", w.ipv6 ? "On" : "Off", w.ipv6 ? pal::text : pal::dim});
+  f.push_back({"mDNS", w.mdns ? "On" : "Off", w.mdns ? pal::text : pal::dim});
+  f.push_back({"IGMP Snooping", w.igmp ? "On" : "Off", w.igmp ? pal::text : pal::dim});
   // Where it comes out.
   std::vector<std::string> names;
   for (const net::Wlan& l : N->wlans)
     if (l.networkId == w.id && l.on) names.push_back(l.name);
-  if (!names.empty()) f.push_back({"On Wi-Fi as", fc::listOf(names), pal::text, View{Page::Wifi, ""}});
+  if (!names.empty()) f.push_back({"SSIDs", fc::listOf(names), pal::text, View{Page::Wifi, ""}});
   int ports = 0;
   for (const net::Device& d : N->devices)
     for (const net::Port& p : d.ports) ports += p.networkId == w.id && p.up && !plugged(d, p.idx).gear;
-  if (ports) f.push_back({"Ports in use", std::to_string(ports)});
+  if (ports) f.push_back({"Active Ports", std::to_string(ports)});
   return f;
 }
 float busiest(const R& at, const net::Network& w, float least, bool draw) {
@@ -292,9 +284,9 @@ float busiest(const R& at, const net::Network& w, float least, bool draw) {
   const float h = std::max(least, 36 + (all ? v.size() * kLine : 60) + (all > v.size() ? 26 : 0) + 10);
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "ON IT NOW", pal::teal, all ? fc::plural(static_cast<long long>(all), "client", "clients") + ", busiest first" : "");
+  panel(r, "CONNECTED CLIENTS", pal::teal, all ? fc::plural(static_cast<long long>(all), "client", "clients") + ", by traffic" : "");
   if (!all) {
-    empty({r.x, r.y + 30, r.w, r.h - 30}, "Nobody right now", "");
+    empty({r.x, r.y + 30, r.w, r.h - 30}, "No clients connected", "");
     return at.y + h;
   }
   float y = r.y + 36;
@@ -308,7 +300,7 @@ float busiest(const R& at, const net::Network& w, float least, bool draw) {
     rateCell({r.r() - 94, row.y, 86, row.h}, c->up, pal::up);
     if (clicked(row)) go(Page::Clients, c->mac);
   }
-  if (all > v.size() && link(r.x + 16, y + 6, F_SMALL, "See all " + std::to_string(all), acc(pal::cyan))) findClients(w.name);
+  if (all > v.size() && link(r.x + 16, y + 6, F_SMALL, "Show all " + std::to_string(all), acc(pal::cyan))) findClients(w.name);
   return at.y + h;
 }
 void side(const R& r, const net::Network& w) {
@@ -327,7 +319,7 @@ void networksPage(const R& page) {
   const R a = header(page, "Networks", {counted("networks", N->networks.size(), "network", "networks"), fc::plural(N->online, "client", "clients")});
   if (N->networks.empty()) {
     card(a, 12, col(pal::panel), col(pal::border));
-    if (!untold(a, "networks", "its networks")) empty(a, "No networks", "The console lists none.");
+    if (!untold(a, "networks", "networks")) empty(a, "No networks", "");
     return;
   }
   const net::Network* w = N->network(view().id);

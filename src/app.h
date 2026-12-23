@@ -13,10 +13,11 @@
 namespace app {
 using namespace ui;
 
-enum class Page : uint8_t { Overview, Device, Clients, Wifi, Networks, Firewall, Events };
+enum class Page : uint8_t { Overview, Device, Clients, Wifi, Networks, Firewall, Events, Flows, Traffic };
 struct View {
   Page page = Page::Overview;
-  std::string id;  // a device's or a client's MAC, a network's id
+  std::string id;       // a device's or a client's MAC, a network's id
+  uint64_t opened = 0;  // another number each time a page is opened. Going back to one finds the old number, and what was picked there
   bool operator==(const View&) const = default;
 };
 const View& view();
@@ -35,6 +36,7 @@ struct Settings {
   int hdr = 2;
   int span = 60;  // seconds shown in the internet graph
   bool refused = false;  // the console no longer takes the key
+  bool changes = false;  // changing things on the console is allowed; each change is confirmed all the same
   WINDOWPLACEMENT place{};
   bool placed = false;
 };
@@ -62,6 +64,8 @@ void disconnect();
 bool masked();
 /** The client this PC is, if it is on this network. */
 const net::Client* thisPc();
+/** Whether a client is this PC. With a cable and Wi-Fi in use at once it is two of them. */
+bool isThisPc(const net::Client& c);
 
 // ---- figures ----------------------------------------------------------------------------------
 std::string rate(double bytesPerSecond);   // "12 Mbps", or nothing when next to nothing moves
@@ -75,6 +79,12 @@ uint32_t signalColor(int dbm);
 std::string dbm(int v);  // with a real minus sign; 0 is no reading
 float signalPart(int dbm);  // for a bar, 0 to 1
 std::string portName(const net::Device& d, int idx);
+std::string countryName(const std::string& code);  // "DE" in the words of this Windows
+/** Keeps what a page shows, and has the page painted again when it is another one than last time. */
+template <typename T>
+void latest(std::shared_ptr<const T>& kept, std::shared_ptr<const T> is) {
+  if (kept != is) kept = std::move(is), dirty(2);
+}
 
 // ---- pieces -----------------------------------------------------------------------------------
 constexpr float kSide = 224, kGap = 10;
@@ -97,6 +107,10 @@ struct Fact {
   float part = -1;                    // a bar beside it, 0 to 1
   const net::Network* net = nullptr;  // a coloured square before it
   bool head = false;                  // what follows belongs to it
+  std::optional<net::Change> change;  // a switch that asks for this change, showing the opposite of what it would become
+  const char* act = nullptr;          // a button with this label in place of the switch
+  std::function<void()> run;          // what that button does instead
+  const char* no = nullptr;           // why the switch can't be used here
 };
 /** Draws them under each other. Returns where the next would go. */
 float facts(const R& r, const std::vector<Fact>& f, bool draw = true);
@@ -105,7 +119,11 @@ float factPanel(const R& r, std::string_view title, uint32_t color, std::string_
 /** A page's title, facts and tools. Returns what is left for the page. */
 R header(const R& area, const std::string& title, const std::vector<std::string>& facts, const std::function<float(float right, float cy)>& tools = nullptr);
 void empty(const R& r, std::string_view title, std::string_view text);
-/** Says so in place of a list the console hasn't given, `what` being "its policies" or the like. False if it has. */
+/** Opens a box that says what a change will do, and sends it once that is confirmed. */
+void ask(const net::Change& c);
+/** A button that opens it. Dimmed when it can't be done, with the reason in a hint. */
+void changeButton(const R& r, const net::Change& c, std::string_view label, int style = B_PLAIN);
+/** Says so in place of a list the console hasn't given, `what` being "policies" or the like. False if it has. */
 bool untold(const R& r, const char* part, const char* what);
 /** "3 networks" for a header, or nothing as long as the console hasn't listed them. */
 std::string counted(const char* part, size_t n, const char* one, const char* many);
@@ -162,8 +180,8 @@ Way trace(const net::Net& n, const std::string& mac);
 void radioCard(const R& r, const net::Device& d, const net::Radio& a, double span, bool named);
 /** The meaning of its colours, ending at `right`. Returns where that begins. */
 float airKeys(float right, float y);
-/** Why something couldn't get on the Wi-Fi, in plain words. */
-std::string troubleText(const net::JoinTrouble& t);
+/** Why a client couldn't connect. inside: in the middle of a sentence. */
+std::string troubleText(const net::JoinTrouble& t, bool inside = false);
 
 struct Curve {
   uint32_t color = pal::down;
@@ -173,8 +191,7 @@ struct Curve {
 void gridLines(const R& r, double t0, double t1);
 /** Draws samples as a line that moves with time. `at` gives time and value of the i-th. */
 void curve(const R& r, double t0, double t1, float top, size_t n, const std::function<std::pair<double, float>(size_t)>& at, const Curve& c);
-/** The next round figure above, in bytes per second, for the top of a graph. */
-/** Where a graph's scale ends. The finer steps are for one that doesn't move. */
+/** The next round figure above, in bytes per second, for the top of a graph. The finer steps are for one that doesn't move. */
 double roundTop(double bytesPerSecond, bool fine = false);
 std::string topName(double bytesPerSecond);  // "1 Gbps", for the top line
 
@@ -197,6 +214,7 @@ struct Table {
   Scroll scroll;
   std::vector<Column> cols;
   std::vector<float> xs;
+  bool fixed = false;  // it has an order of its own
   /** Draws the headings; true when another order was picked. */
   bool head(const R& r);
   /** Draws the rows that are in sight. Returns the one that was clicked, or -1. */
@@ -253,10 +271,18 @@ void wifiPage(const R& r);
 void networksPage(const R& r);
 void firewallPage(const R& r);
 void eventsPage(const R& r);
+void flowsPage(const R& r);
+/** Opens the list of flows with this filter. */
+void showFlows(const net::FlowFilter& f);
+void trafficPage(const R& r);
+/** Usage over time as bars: downloaded below, uploaded on top of it. */
+void usageBars(const R& r, const net::Usage& u);
+/** One app and its part of the whole. `tall` has the bar under the name. */
+void appRow(const R& row, const net::Usage& u, const net::Usage::App& a, bool tall);
 void selectPort(const std::string& mac, int idx);
 /** Opens the list of clients with these words in its filter. */
 void findClients(const std::string& words);
 
-extern const char *I_OVERVIEW, *I_CLIENTS, *I_WIFI, *I_NETWORKS, *I_FIREWALL, *I_EVENTS, *I_GEAR, *I_SWITCH, *I_AP, *I_GATEWAY, *I_CABLE, *I_BACK, *I_GLOBE, *I_UPDATE, *I_NEW, *I_MOVE, *I_LEAVE, *I_SPEED;
+extern const char *I_CHANGED, *I_FLOWS, *I_TRAFFIC, *I_OVERVIEW, *I_CLIENTS, *I_WIFI, *I_NETWORKS, *I_FIREWALL, *I_EVENTS, *I_GEAR, *I_SWITCH, *I_AP, *I_GATEWAY, *I_CABLE, *I_BACK, *I_GLOBE, *I_UPDATE, *I_NEW, *I_MOVE, *I_LEAVE, *I_SPEED;
 
 }  // namespace app

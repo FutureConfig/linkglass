@@ -1,6 +1,7 @@
 #pragma once
-// Reads from one HTTPS server on the local network. GET is the only request this can make: there is no
-// method to choose, no body to attach, and no other function that opens a request.
+// Talks to one HTTPS server on the local network. HttpsReader only reads: it sends GET, and POST to the few paths
+// it was told are questions (a search whose filter has to go in the body). HttpsWriter is the one thing that can
+// change anything on the server, and does nothing else.
 //
 // Consoles on a home network sign their own certificates, so Windows cannot vouch for them. Instead the
 // certificate is remembered (pinned) when the person connects, and checked again on every request before
@@ -17,9 +18,11 @@ struct HttpReply {
   std::string error;       // what went wrong, in words
   DWORD code = 0;          // the Windows error behind it
   bool wrongCert = false;  // not the pinned certificate: nothing was sent
+  bool sent = false;       // the request went out, whatever came of it
   std::string cert;        // SHA-256 of the certificate the server showed
   double ms = 0;
   bool ok() const { return status == 200; }
+  bool done() const { return status >= 200 && status < 300; }  // what a change is answered with
 };
 
 class HttpsReader {
@@ -36,6 +39,10 @@ class HttpsReader {
 
   /** Safe to call from several threads at once. Connections stay open between calls. */
   HttpReply get(const std::string& path, int timeoutMs = 12000);
+  /** The paths that only search, although they are asked with POST. */
+  void questions(std::vector<std::string> paths);
+  /** Asks one of them. Any other path is refused here, and nothing is sent. */
+  HttpReply ask(const std::string& path, const std::string& body, int timeoutMs = 12000);
   /** A look at the server without the secret and whatever its certificate: for finding a console, and learning its certificate. */
   HttpReply look(const std::string& path, int timeoutMs = 4000);
   /** Ends every request that is under way, and all later ones, at once: for letting go of a server that does not answer. */
@@ -47,16 +54,42 @@ class HttpsReader {
   int port() const { return port_; }
 
  private:
+  friend class HttpsWriter;
   enum Mode { Keyed, Look, Strict };
-  HttpReply read(const std::string& path, int timeoutMs, Mode mode);
+  HttpReply send(const wchar_t* method, const std::string& path, std::string_view body, int timeoutMs, Mode mode, bool once = false);
   static void CALLBACK onStatus(HINTERNET h, DWORD_PTR ctx, DWORD status, void*, DWORD);
   void close(HINTERNET request);
   std::string host_, pin_, header_, value_;
+  std::vector<std::string> questions_;
   int port_;
   HINTERNET session_ = nullptr, connect_ = nullptr;
   std::vector<HINTERNET> open_;
   bool off_ = false;
   mutable std::mutex mu_;
+};
+
+/**
+ * Changes something on the server. Every call opens a connection of its own, checks the certificate like the reader
+ * does, and sends the request once: whether to try again after a failure is for the person to decide.
+ */
+class HttpsWriter {
+ public:
+  HttpsWriter(const std::string& host, int port) : host_(host), port_(port) {}
+  ~HttpsWriter();
+  HttpsWriter(const HttpsWriter&) = delete;
+  HttpsWriter& operator=(const HttpsWriter&) = delete;
+  void pin(const std::string& certSha256);
+  void secret(const std::string& header, const std::string& value);
+  enum Method { Post, Put, Patch, Delete };
+  HttpReply send(Method m, const std::string& path, const std::string& body, int timeoutMs = 20000);
+  void cancel();
+
+ private:
+  std::string host_, pin_, header_, value_;
+  int port_;
+  HttpsReader* open_ = nullptr;
+  bool off_ = false;
+  std::mutex mu_;
 };
 
 /** The first IPv4 gateway of this PC, which on a UniFi network is the console. Empty if there is none. */

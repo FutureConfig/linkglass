@@ -217,6 +217,8 @@ bool hover(const R& r);
 bool clicked(const R& r, Click* out = nullptr);
 bool rightClicked(const R& r, Click* out = nullptr);
 bool dragging(const R& r);
+/** The button went down beside a box, which closes it. What lies behind the box doesn't get that click. */
+bool dismissed(const R& box);
 bool key(int vk);              // pressed this frame, with neither Ctrl nor Alt; used up
 bool keyWith(int vk, bool ctrl, bool alt = false);
 void cursor(LPCWSTR shape);
@@ -243,6 +245,8 @@ float segmentedW(const std::vector<std::string>& items);
 /** One of several, 26 high; returns the one clicked or -1. */
 int segmented(float x, float y, const std::vector<std::string>& items, int cur);
 bool checkbox(float x, float y, std::string_view label, bool on);
+/** A switch, 32 wide, ending at `right`. Returns true when it was clicked: it doesn't move by itself. */
+bool toggle(float right, float cy, bool on, bool enabled = true);
 void spinner(float cx, float cy, float rad, const Color& c);
 
 struct TextField {

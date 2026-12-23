@@ -20,6 +20,9 @@ const char* I_UPDATE = "M8 2.500v7M5 6.800l3 3 3-3M3 13h10";
 const char* I_NEW = "M8 3v10M3 8h10";
 const char* I_MOVE = "M2.500 5.500h9M9 3l2.500 2.500L9 8M13.500 10.500h-9M7 8l-2.500 2.500L7 13";
 const char* I_LEAVE = "M6.500 3H3.500v10h3M7.500 8h6M11 5.500L13.500 8 11 10.500";
+const char* I_CHANGED = "M2.500 5h4.500M11.500 5h2M2.500 11h2M9 11h4.500M9.200 3v4M6.800 9v4";
+const char* I_FLOWS = "M2 8h3.500c2.200 0 2.200-4 4.400-4H14M5.500 8c2.200 0 2.200 4 4.400 4H14M12 2.200L14 4l-2 1.800M12 10.200l2 1.800-2 1.800";
+const char* I_TRAFFIC = "M3 13V8.500M6.300 13V3.500M9.700 13V6.500M13 13V9.800";
 const char* I_SPEED = "M2.500 11.500a5.800 5.800 0 1 1 11 0M8 10.500l2.800-3.800";
 
 // ---- figures ----------------------------------------------------------------------------------
@@ -32,6 +35,16 @@ std::string rate(double v) {
 std::string rate0(double v) {
   const std::string s = rate(v);
   return s.empty() ? "0 Mbps" : s;
+}
+std::string countryName(const std::string& code) {
+  static std::unordered_map<std::string, std::string> known;
+  auto [it, fresh] = known.emplace(code, code);
+  if (fresh && code.size() == 2) {
+    wchar_t name[128];
+    std::wstring w = fc::wide(code);
+    if (GetGeoInfoEx(w.data(), GEO_FRIENDLYNAME, name, static_cast<int>(std::size(name))) > 0) it->second = fc::utf8(name);
+  }
+  return it->second;
 }
 std::string amount(double b) {
   static const char* unit[] = {"bytes", "KB", "MB", "GB", "TB", "PB"};
@@ -48,7 +61,7 @@ uint32_t hueOf(const net::Network* w) {
   return w ? hues[w->hue % std::size(hues)] : pal::soft;
 }
 uint32_t signalColor(int v) { return v <= -80 ? pal::warn : pal::cyan; }
-std::string dbm(int v) { return v < 0 ? "\xE2\x88\x92" + std::to_string(-v) + "\xC2\xA0""dBm" : "no reading"; }
+std::string dbm(int v) { return v < 0 ? "\xE2\x88\x92" + std::to_string(-v) + "\xC2\xA0""dBm" : "Unknown"; }
 float signalPart(int v) { return v < 0 ? (v + 95) / 45.f : 0; }
 std::string portName(const net::Device& d, int idx) {
   const net::Port* p = d.port(idx);
@@ -102,7 +115,23 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
     if (f.head && &f != &all[0]) fill({r.x, y + kApart / 2, r.w, 1}, col(pal::border)), y += kApart;
     const float cy = y + kLine / 2, nw = textC(r.x, cy, f.head ? F_BOLD : F_BODY, col(f.head ? pal::text : pal::dim), fit(f.head ? F_BOLD : F_BODY, f.name, r.w * 0.62f));
     float x1 = r.r();
-    const float room = r.w - nw - 14 - (f.part >= 0 ? 66 : 0) - (f.net ? 15 : 0);
+    if (f.run && f.act) {
+      const float bw = buttonW(f.act, B_TOOL) - 6;
+      if (button({x1 - bw, y + 1, bw, 21}, f.act, B_TOOL)) f.run();
+      x1 -= bw + 10;
+    }
+    if (f.change) {
+      if (f.act) {
+        const float bw = buttonW(f.act, B_TOOL) - 6;
+        changeButton({x1 - bw, y + 1, bw, 21}, *f.change, f.act, B_TOOL), x1 -= bw + 10;
+      } else {
+        const std::string no = f.no ? f.no : net::barred(*N, *f.change);
+        if (toggle(x1, cy, !f.change->on, no.empty())) ask(*f.change);
+        if (!no.empty() && hover({x1 - 36, y, 40, kLine})) tip(no);
+        x1 -= 42;
+      }
+    }
+    const float room = x1 - r.x - nw - 14 - (f.part >= 0 ? 66 : 0) - (f.net ? 15 : 0);
     const std::string s = fit(F_BODY, f.value, room);
     const float w = textW(F_BODY, s);
     const R hit{x1 - w - 4, y, w + 8, kLine};
@@ -143,11 +172,16 @@ void empty(const R& r, std::string_view title, std::string_view s) {
 bool untold(const R& r, const char* part, const char* what) {
   if (N->told(part)) return false;
   const bool never = N->missing.count(part) != 0;
-  empty(r, never ? std::string("This console doesn't list ") + what : std::string("Asking for ") + what, never ? "It may run an older version of UniFi Network." : "");
+  empty(r, never ? std::string("This console doesn't provide ") + what : std::string("Loading ") + what, never ? "This may need a newer version of UniFi Network." : "");
   return true;
 }
 std::string counted(const char* part, size_t n, const char* one, const char* many) { return N->told(part) ? fc::plural(static_cast<long long>(n), one, many) : ""; }
 
+void changeButton(const R& r, const net::Change& c, std::string_view label, int style) {
+  const std::string no = net::barred(*N, c);
+  if (button(r, label, style, no.empty())) ask(c);
+  if (!no.empty() && hover(r)) tip(no);
+}
 R header(const R& a, const std::string& title, const std::vector<std::string>& facts, const std::function<float(float, float)>& tools) {
   const float y = a.y + 14, cy = y + 23;
   float right = headerTools(a.r() - 4, cy);
@@ -213,11 +247,11 @@ Plugged plugged(const net::Device& d, int idx) {
   const net::Port* p = d.port(idx);
   if (p && p->bundle && p->bundle != idx) return plugged(d, p->bundle);
   if (!p || !p->up) return {};
-  if (p->seenMac.empty() || p->seenAt <= 0) return {"nobody seen yet", {}, "", false, true};
+  if (p->seenMac.empty() || p->seenAt <= 0) return {"Never connected", {}, "", false, true};
   const net::Client* c = N->client(p->seenMac);
   const auto known = N->facts.find(p->seenMac);
   const std::string who = c ? nameOf(*c) : known != N->facts.end() && !known->second.name.empty() ? known->second.name : net::nameless("", p->seenMac);
-  return {who + ", seen " + fc::agoOf(p->seenAt), c ? View{Page::Clients, c->mac} : View{}, "", false, true};
+  return {who + ", last seen " + fc::agoOf(p->seenAt), c ? View{Page::Clients, c->mac} : View{}, "", false, true};
 }
 int speedBefore(const net::Device& d, int idx) {
   const net::Port* p = d.port(idx);
@@ -226,14 +260,14 @@ int speedBefore(const net::Device& d, int idx) {
 std::vector<TipLine> portTip(const net::Device& d, const net::Port& p) {
   std::vector<TipLine> t = {{portName(d, p.idx), col(pal::text), F_SMALLB}};
   if (!p.up || !d.online()) {
-    t.push_back({!d.online() ? net::stateName(d) : p.on ? "nothing plugged in" : "turned off", col(pal::dim)});
+    t.push_back({!d.online() ? net::stateName(d) : p.on ? "Not connected" : "Disabled", col(pal::dim)});
     return t;
   }
   const std::string what = plugged(d, p.idx).name, speed = net::speedName(p.speed);
-  t.push_back({what.empty() ? speed.empty() ? "something is plugged in" : speed : what + (speed.empty() ? "" : ", " + speed), col(pal::text3)});
-  if (const int was = speedBefore(d, p.idx)) t.push_back({"It was at " + net::speedName(was), col(pal::warn)});
+  t.push_back({what.empty() ? speed.empty() ? "Connected" : speed : what + (speed.empty() ? "" : ", " + speed), col(pal::text3)});
+  if (const int was = speedBefore(d, p.idx)) t.push_back({"Previously " + net::speedName(was), col(pal::warn)});
   if (p.rx + p.tx > 6000) t.push_back({"\xE2\x86\x93 " + rate0(downOf(p)) + "   \xE2\x86\x91 " + rate0(upOf(p)), acc(pal::down)});
-  if (p.feeding) t.push_back({fc::fmt("%.1f W over the cable", p.watts), col(pal::dim)});
+  if (p.feeding) t.push_back({fc::fmt("PoE %.1f W", p.watts), col(pal::dim)});
   if (p.risen > 0) t.push_back({fc::plural(p.risen, "error", "errors") + " in the last hour", col(pal::warn)});
   return t;
 }
@@ -387,11 +421,11 @@ bool Table::head(const R& r) {
     const Column& c = cols[i];
     if (!*c.name) continue;
     const R h{xs[i], r.y, xs[i + 1] - xs[i], 24};
-    const bool on = sort == static_cast<int>(i), hov = hover(h);
+    const bool on = sort == static_cast<int>(i), hov = !fixed && hover(h);
     const std::string s = fit(F_SMALL, std::string(c.name) + (on ? desc ? " \xE2\x96\xBE" : " \xE2\x96\xB4" : ""), h.w - 12);
     textC(c.align == 2 ? h.r() - 8 : c.align == 1 ? h.cx() : h.x + 8, h.cy(), F_SMALL, col(on || hov ? pal::text2 : pal::dim), s, c.align);
     if (hov) cursor(IDC_HAND);
-    if (clicked(h)) {
+    if (!fixed && clicked(h)) {
       if (on) desc = !desc;
       else sort = static_cast<int>(i), desc = c.big;
       changed = true;
@@ -441,17 +475,17 @@ void Table::put(const R& row, int c, std::string_view s, const Color& color, int
 }
 
 // ---- happenings ------------------------------------------------------------------------------
-std::string troubleText(const net::JoinTrouble& t) {
+std::string troubleText(const net::JoinTrouble& t, bool inside) {
   const std::string& s = t.reason;
   auto has = [&](const char* w) { return s.find(w) != std::string::npos || t.stage.find(w) != std::string::npos; };
-  if (has("DHCP")) return "got no address";
-  if (has("DNS")) return "got no answer from the name server";
-  if (has("WPA") || has("PASSWORD") || has("PSK")) return "didn't get past the password";
-  if (has("AUTH")) return "was turned away";
-  if (has("ASSOC")) return "couldn't connect to the radio";
+  if (has("DHCP")) return "DHCP failed";
+  if (has("DNS")) return "DNS failed";
+  if (has("WPA") || has("PASSWORD") || has("PSK")) return inside ? "wrong password" : "Wrong password";
+  if (has("AUTH")) return inside ? "authentication rejected" : "Authentication rejected";
+  if (has("ASSOC")) return inside ? "association failed" : "Association failed";
   std::string plain = fc::lower(s.empty() ? t.stage : s);
   std::replace(plain.begin(), plain.end(), '_', ' ');
-  return "failed: " + plain;
+  return (inside ? "failed: " : "Failed: ") + plain;
 }
 const char* happeningIcon(const net::Happening& h) {
   using H = net::Happening;
@@ -463,6 +497,7 @@ const char* happeningIcon(const net::Happening& h) {
     case H::Line: return I_GLOBE;
     case H::Software: return I_UPDATE;
     case H::Fresh: return I_NEW;
+    case H::Changed: return I_CHANGED;
     default: break;
   }
   const net::Client* c = N->client(h.mac);
