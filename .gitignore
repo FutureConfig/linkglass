@@ -1,0 +1,9 @@
+# build output
+build/
+*.obj
+*.pdb
+*.res
+*.ilk
+
+# a console's address and key, for testing against a real network
+.env

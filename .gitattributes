@@ -1,0 +1,7 @@
+* text=auto
+
+# cmd.exe can miss labels in batch files with LF-only line endings
+*.cmd text eol=crlf
+
+*.ico binary
+*.png binary

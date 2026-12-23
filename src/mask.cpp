@@ -1,0 +1,191 @@
+// Stand-ins for everything that tells whose network this is, for pictures that others may see (--mask). Every answer
+// is rewritten before anything reads it: names become other words of about the same length, hardware addresses and
+// public addresses become made-up ones. The same thing gets the same stand-in everywhere, until the app is closed.
+#include <random>
+#include <unordered_set>
+
+#include "live.h"
+
+namespace net {
+
+namespace {
+bool hexDigit(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+bool digit(char c) { return c >= '0' && c <= '9'; }
+/** The length of a hardware address at `p`, or 0. */
+size_t macAt(std::string_view s, size_t p) {
+  if (p + 17 > s.size() || (p && (hexDigit(s[p - 1]) || s[p - 1] == ':'))) return 0;
+  for (size_t i = 0; i < 17; i++)
+    if (i % 3 == 2 ? s[p + i] != ':' && s[p + i] != '-' : !hexDigit(s[p + i])) return 0;
+  return p + 17 < s.size() && (hexDigit(s[p + 17]) || s[p + 17] == ':') ? 0 : 17;
+}
+size_t ip4At(std::string_view s, size_t p, int (&o)[4]) {
+  if (p && (digit(s[p - 1]) || s[p - 1] == '.')) return 0;
+  size_t i = p;
+  for (int k = 0; k < 4; k++) {
+    if (k && (i >= s.size() || s[i++] != '.')) return 0;
+    const size_t from = i;
+    for (o[k] = 0; i < s.size() && digit(s[i]) && i - from < 3; i++) o[k] = o[k] * 10 + s[i] - '0';
+    if (i == from || o[k] > 255) return 0;
+  }
+  return i < s.size() && (digit(s[i]) || (s[i] == '.' && i + 1 < s.size() && digit(s[i + 1]))) ? 0 : i - p;
+}
+bool looksLikeIp6(std::string_view s) {
+  int colons = 0;
+  for (char c : s) {
+    if (c == ':') colons++;
+    else if (!hexDigit(c) && c != '/' && c != '.' && c != '%') return false;
+  }
+  return colons >= 2;
+}
+/** Names that say nothing about anybody: they come with the equipment. */
+bool generic(std::string_view v) {
+  static const std::unordered_set<std::string_view> known = {"", "Default", "Internal", "External", "Gateway", "Vpn", "Hotspot", "Dmz", "WAN", "WAN2", "LAN", "wan", "wan2", "lan", "CPU", "Local", "PHY"};
+  if (known.count(v)) return true;
+  for (const char* s : {"Port ", "SFP", "Internet"})
+    if (v.substr(0, strlen(s)) == s && v.size() < 12) return true;
+  size_t i = 0;  // eth4, wifi0, ra1
+  while (i < v.size() && v[i] >= 'a' && v[i] <= 'z') i++;
+  return i > 1 && i < 6 && i < v.size() && v.size() - i < 3 && digit(v[i]) && digit(v.back());
+}
+
+class Masked : public Source {
+ public:
+  explicit Masked(std::unique_ptr<Source> inner) : inner_(std::move(inner)) {
+    std::random_device r;
+    seed_ = (static_cast<uint64_t>(r()) << 32) | r();
+    third_ = 1 + static_cast<int>(seed_ % 62);
+  }
+  void cancel() override { inner_->cancel(); }
+
+  fc::HttpReply get(const std::string& path, int ms) override {
+    std::string real = path;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (size_t p = 0; p < real.size(); p++)
+        if (macAt(real, p))
+          if (auto it = realMac_.find(real.substr(p, 17)); it != realMac_.end()) real.replace(p, 17, it->second);
+    }
+    fc::HttpReply r = inner_->get(real, ms);
+    if (!r.ok()) {
+      r.body.clear();
+      return r;
+    }
+    fc::JsonDoc d(std::move(r.body));
+    if (!d.ok()) {
+      r.body = "?";
+      return r;
+    }
+    fc::JsonOut out;
+    std::lock_guard<std::mutex> lk(mu_);
+    write(out, {}, d.root(), path.find("/models") != std::string::npos ? Same : Change);
+    r.body = out.text();
+    return r;
+  }
+
+ private:
+  enum Mode { Change, Same, Rule };  // Rule: a built-in policy, whose name may end in one of the owner's words
+  void write(fc::JsonOut& o, std::string_view key, fc::Json v, Mode mode) {
+    if (v.isObj()) {
+      // What came with the gateway is called the same everywhere.
+      const Mode inside = mode != Change ? mode : v["predefined"].flag() ? Rule : !v["zone_key"].view().empty() || key == "temperatures" ? Same : Change;
+      o.obj(key);
+      for (fc::Json c : v)
+        if (!fc::startsWith(c.key(), "x_")) write(o, addresses(c.key()), c, !c.isObj() && !c.isArr() ? inside : mode == Same ? Same : Change);
+      o.end();
+    } else if (v.isArr()) {
+      o.arr(key);
+      for (fc::Json c : v) write(o, {}, c, mode == Same || key == "temperatures" ? Same : Change);
+      o.end();
+    } else if (v.isStr()) {
+      o.s(key, mode == Same ? std::string(v.view()) : mode == Rule && key == "name" ? rule(v.view()) : word(key, v.view()));
+    } else if (v.isNum()) {
+      o.raw(key, v.str());
+    } else {
+      o.raw(key, !v ? "null" : v.flag() ? "true" : "false");
+    }
+  }
+
+  /** "Allow Port Forward Holiday photos": the first words are the console's, the rest is the owner's. */
+  std::string rule(std::string_view v) {
+    static const std::unordered_set<std::string> known = {"allow", "block", "reject", "all", "any", "traffic", "return", "invalid", "unauthorized", "authorized", "post-authorization", "restrictions", "port", "forward", "forwards", "neighbor", "neighbour", "router", "solicitations", "advertisements", "link-local", "public", "private", "dhcp", "dhcpv6", "dns", "mdns", "icmp", "icmpv6", "igmp", "ntp", "hotspot", "portal", "guest", "gateway", "internal", "external", "internet", "vpn", "dmz", "server", "client", "access", "to", "from", "the", "and", "for", "isolated", "networks", "network"};
+    size_t at = 0;
+    while (at < v.size()) {
+      const size_t end = std::min(v.find(' ', at), v.size());
+      if (!known.count(fc::lower(v.substr(at, end - at)))) break;
+      at = std::min(end + 1, v.size());
+    }
+    return std::string(v.substr(0, at)) + (at < v.size() ? standIn(std::string(v.substr(at))) : "");
+  }
+
+  std::string word(std::string_view key, std::string_view v) {
+    static const std::unordered_set<std::string_view> names = {"name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "wan_username"};
+    if (key == "message") return "";
+    std::string s = addresses(v);
+    return names.count(key) && s == v && !generic(v) ? standIn(s) : s;
+  }
+
+  std::string addresses(std::string_view v) {
+    std::string out;
+    if (looksLikeIp6(v) && !macAt(v, 0)) {
+      auto [it, fresh] = ip6_.try_emplace(std::string(v), static_cast<int>(ip6_.size()) + 1);
+      const size_t slash = v.find('/');
+      return fc::fmt("2001:db8::%x", it->second) + (slash == std::string_view::npos ? "" : std::string(v.substr(slash)));
+    }
+    for (size_t p = 0; p < v.size();) {
+      int o[4];
+      if (const size_t n = macAt(v, p)) {
+        out += mac(fc::lower(v.substr(p, n))), p += n;
+      } else if (const size_t m = digit(v[p]) ? ip4At(v, p, o) : 0) {
+        if (o[0] == 0 || o[0] == 127 || o[0] >= 224) out += v.substr(p, m);
+        else if (o[0] == 10) out += fc::fmt("10.20.%d.%d", o[2] ^ third_, o[3]);
+        else if (o[0] == 172 && o[1] >= 16 && o[1] < 32) out += fc::fmt("172.20.%d.%d", o[2] ^ third_, o[3]);
+        else if (o[0] == 192 && o[1] == 168) out += fc::fmt("192.168.%d.%d", o[2] ^ third_, o[3]);
+        else out += fc::fmt("203.0.113.%d", o[3]);
+        p += m;
+      } else {
+        out += v[p++];
+      }
+    }
+    return out;
+  }
+  std::string mac(const std::string& real) {
+    auto it = mac_.find(real);
+    if (it != mac_.end()) return it->second;
+    const uint64_t h = fc::fnv64(real, seed_);
+    std::string s = fc::fmt("02:00:5e:%02x:%02x:%02x", static_cast<int>(h >> 40 & 255), static_cast<int>(h >> 24 & 255), static_cast<int>(h >> 8 & 255));
+    while (realMac_.count(s)) s = fc::fmt("02:00:5e:%02x:%02x:%02x", static_cast<int>(mac_.size() >> 8 & 255), static_cast<int>(mac_.size() & 255), static_cast<int>(realMac_.size() * 7 & 255));
+    realMac_[s] = real;
+    return mac_[real] = s;
+  }
+  /** Other words, about as long. */
+  std::string standIn(const std::string& real) {
+    if (auto it = word_.find(real); it != word_.end()) return it->second;
+    static const char* const words[] = {"Elm", "Oak", "Ash", "Fern", "Moss", "Dune", "Reed", "Lake", "Birch", "Cedar", "Maple", "Heron", "Otter", "Finch", "Amber", "Slate", "Willow", "Meadow", "Harbor", "Pebble", "Linden", "Quartz", "Juniper", "Lantern", "Thistle", "Orchard", "Magnolia", "Sandpiper"};
+    size_t want = 0;
+    for (char c : real) want += (c & 0xC0) != 0x80;
+    uint64_t h = fc::fnv64(real, seed_);
+    std::string s;
+    for (int guard = 0; guard < 40 && s.size() + 4 <= std::max<size_t>(want, 4); guard++) {
+      const std::string_view w = words[h % std::size(words)];
+      h = h * 6364136223846793005ull + 1442695040888963407ull;
+      h ^= h >> 29;
+      if (s.size() + w.size() + !s.empty() <= std::max<size_t>(want, 4)) s += (s.empty() ? "" : " ") + std::string(w);
+    }
+    if (s.empty()) s = "Elm";
+    for (int n = 2; !used_.insert(s).second; n++) s = s.substr(0, s.find_last_not_of("0123456789 ") + 1) + " " + std::to_string(n);
+    return word_[real] = s;
+  }
+
+  std::unique_ptr<Source> inner_;
+  std::mutex mu_;
+  uint64_t seed_ = 0;
+  int third_ = 0;
+  std::unordered_map<std::string, std::string> mac_, realMac_, word_;
+  std::unordered_map<std::string, int> ip6_;
+  std::unordered_set<std::string> used_;
+};
+}  // namespace
+
+std::unique_ptr<Source> maskedSource(std::unique_ptr<Source> inner) { return std::make_unique<Masked>(std::move(inner)); }
+
+}  // namespace net

@@ -1,0 +1,859 @@
+// From the console's answers to the model. Field names are UniFi Network's own; anything missing keeps the
+// model's default, so an older or newer console gives a thinner picture rather than a wrong one. Passwords and
+// keys that come along in the same answers (x_passphrase, x_authkey and the like) are never read.
+#include "model.h"
+
+namespace net {
+
+using fc::Json;
+
+const char* bandName(Band b) {
+  static const char* n[] = {"", "2.4 GHz", "5 GHz", "6 GHz"};
+  return n[static_cast<int>(b)];
+}
+const char* bandShort(Band b) {
+  static const char* n[] = {"", "2.4", "5", "6"};
+  return n[static_cast<int>(b)];
+}
+std::string speedName(int mbps) {
+  if (mbps <= 0) return "";
+  if (mbps < 1000) return fc::fmt("%d Mbps", mbps);
+  return mbps % 1000 ? fc::fmt("%.1f Gbps", mbps / 1000.0) : fc::fmt("%d Gbps", mbps / 1000);
+}
+std::string stateName(const Device& d) {
+  switch (d.state) {
+    case 0: return "Offline";
+    case 1: return "Online";
+    case 2: return "Waiting to be adopted";
+    case 4: return "Updating";
+    case 5: return "Applying settings";
+    case 6: return "Not answering";
+    case 7: return "Being adopted";
+    case 9:
+    case 10: return "Adoption failed";
+    case 11: return "Cut off";
+    default: return fc::fmt("State %d", d.state);
+  }
+}
+std::string brandOf(const std::string& maker) {
+  std::string s = maker;
+  for (bool again = true; again;) {
+    again = false;
+    while (!s.empty() && strchr(" ,.", s.back())) s.pop_back();
+    const size_t at = s.find_last_of(" ,");
+    if (at == std::string::npos) break;
+    const std::string last = fc::lower(s.substr(at + 1));
+    for (const char* x : {"inc", "ltd", "co", "co.,ltd", "llc", "corp", "corporation", "gmbh", "ag", "ab", "sa", "s.a", "bv", "b.v", "kg", "limited", "company"})
+      if (last == x) s.resize(at), again = true;
+  }
+  return s.empty() ? maker : s;
+}
+namespace {
+/** The console gives a client without a name its hardware address for one. */
+bool isMac(const std::string& s) {
+  if (s.size() != 17) return false;
+  for (size_t i = 0; i < 17; i++)
+    if (i % 3 == 2 ? s[i] != ':' && s[i] != '-' : !isxdigit(static_cast<unsigned char>(s[i]))) return false;
+  return true;
+}
+}  // namespace
+std::string nameless(const std::string& maker, const std::string& mac) {
+  return (maker.empty() ? "Unnamed" : brandOf(maker)) + " " + (mac.size() >= 5 ? mac.substr(mac.size() - 5) : mac);
+}
+std::string nameOf(const Client& c) {
+  for (const std::string* s : {&c.name, &c.host})
+    if (!s->empty() && !isMac(*s)) return *s;
+  return nameless(c.maker, c.mac);
+}
+std::string nameOf(const JoinTrouble& t) { return t.who.empty() || isMac(t.who) ? nameless("", t.mac) : t.who; }
+std::string titleOf(const Net& n, const Alert& a) {
+  std::string who = a.called;
+  for (const Wan& w : n.wans)
+    if (w.key == a.wan) who = w.name;
+  return who.empty() ? a.title : who + ": " + a.title;
+}
+std::string placeOf(const Net& n, const Client& c) {
+  const Device* d = n.device(c.at);
+  if (!d) return "";
+  return c.wired && c.port ? d->name + ", port " + std::to_string(c.port) : d->name;
+}
+
+void Net::index() {
+  deviceAt.clear(), clientAt.clear(), networkAt.clear(), wlanAt.clear(), zoneAt.clear(), onPort.clear(), onDevice.clear();
+  online = wireless = 0;
+  for (size_t i = 0; i < devices.size(); i++) deviceAt[devices[i].mac] = static_cast<int>(i);
+  for (size_t i = 0; i < networks.size(); i++) networkAt[networks[i].id] = static_cast<int>(i);
+  for (size_t i = 0; i < wlans.size(); i++) wlanAt[wlans[i].id] = static_cast<int>(i);
+  for (size_t i = 0; i < zones.size(); i++) zoneAt[zones[i].id] = static_cast<int>(i);
+  for (Network& w : networks) w.clients = 0;
+  for (Wlan& w : wlans) w.clients = 0;
+  for (size_t i = 0; i < clients.size(); i++) {
+    Client& c = clients[i];
+    clientAt[c.mac] = static_cast<int>(i);
+    if (!c.online) continue;
+    online++;
+    wireless += !c.wired;
+    onDevice[c.at].push_back(static_cast<int>(i));
+    if (c.wired && c.port) onPort[{c.at, c.port}].push_back(static_cast<int>(i));
+    if (auto it = networkAt.find(c.networkId); it != networkAt.end()) networks[it->second].clients++;
+    if (!c.wired)
+      for (Wlan& w : wlans)
+        if (w.name == c.ssid) w.clients++;
+  }
+  // What a device moves over its uplink is what the sockets at the two ends of the cable count. The console's own
+  // figure for it is something else: it is the same for a whole row of switches.
+  auto through = [](const Device& d, const Port& p, bool down) {
+    double sum = 0;  // of the whole bundle, if it is one
+    for (const Port& q : d.ports)
+      if (q.idx == p.idx || (q.bundle && q.bundle == (p.bundle ? p.bundle : p.idx))) sum += down ? q.rx : q.tx;
+    return sum;
+  };
+  for (Device& d : devices) {
+    d.rated = d.seen;
+    if (d.kind == Kind::Gateway) d.quick = true;
+    if (d.kind == Kind::Gateway || !d.upWired) continue;
+    const Device* up = device(d.upMac);
+    const Port *there = up ? up->port(d.upPort) : nullptr, *own = d.port(d.ownPort);
+    const bool mine = own && own->up && own->uplink;
+    if (there && there->up && (up->kind == Kind::Gateway || !mine)) {
+      d.rx = through(*up, *there, false), d.tx = through(*up, *there, true);
+      d.rated = up->seen, d.quick = up->kind == Kind::Gateway;
+    } else if (mine) {
+      d.rx = through(d, *own, true), d.tx = through(d, *own, false);
+    }
+  }
+}
+
+namespace read {
+namespace {
+
+double when(Json j) {  // the console writes some times in seconds and some in milliseconds
+  double t = j.num();
+  return t > 1e11 ? t / 1000 : t;
+}
+Band bandOf(std::string_view r) {
+  return r == "ng" || r == "2g" ? Band::G2 : r == "na" || r == "5g" ? Band::G5 : r == "6e" || r == "6g" ? Band::G6 : Band::None;
+}
+
+Media mediaOf(std::string_view m) {
+  if (m == "SFP") return Media::Sfp;
+  if (m == "SFP+") return Media::SfpPlus;
+  if (m == "SFP28") return Media::Sfp28;
+  if (fc::startsWith(m, "QSFP")) return Media::Qsfp;
+  return Media::Copper;
+}
+int topOf(std::string_view m, int speed) {
+  const int top = m == "FE" ? 100 : m == "2P5GE" ? 2500 : m == "5GE" ? 5000 : m == "SFP+" || m == "XG" || m == "10GE" ? 10000 : m == "SFP28" ? 25000 : fc::startsWith(m, "QSFP") ? 100000 : 1000;
+  return std::max(top, speed);
+}
+/** "Port 7" and "SFP+ 2" are what a port is called when nobody has named it. */
+bool givenName(const std::string& s) {
+  const std::string l = fc::lower(s);
+  size_t i = 0;
+  for (const char* head : {"port", "sfp28", "sfp+", "sfp", "qsfp28", "eth"})
+    if (fc::startsWith(l, head)) {
+      i = strlen(head);
+      break;
+    }
+  if (!i) return !s.empty();
+  while (i < l.size() && (l[i] == ' ' || l[i] == '-')) i++;
+  while (i < l.size() && isdigit(static_cast<unsigned char>(l[i]))) i++;
+  return i < l.size();
+}
+
+Port port(Json p) {
+  Port o;
+  o.idx = p["port_idx"].i();
+  o.name = p["name"].str();
+  if (!givenName(o.name)) o.name.clear();
+  const std::string media = p["media"].str("GE");
+  o.media = mediaOf(media);
+  o.up = p["up"].flag();
+  o.on = p["enable"].flag(true);
+  o.speed = o.up ? p["speed"].i() : 0;  // an empty port still names a speed
+  o.top = topOf(media, o.speed);
+  o.uplink = p["is_uplink"].flag();
+  o.full = p["full_duplex"].flag(true);
+  o.poe = p["port_poe"].flag();
+  o.watts = p["poe_power"].num();
+  o.feeding = o.poe && p["poe_enable"].flag() && o.watts > 0;
+  o.poeClass = p["poe_class"].str();
+  if (o.poeClass == "Unknown") o.poeClass.clear();
+  o.rx = o.up ? p["rx_bytes-r"].num() : 0;
+  o.tx = o.up ? p["tx_bytes-r"].num() : 0;
+  o.rxBytes = p["rx_bytes"].num();
+  o.txBytes = p["tx_bytes"].num();
+  o.errors = p["rx_errors"].i64() + p["tx_errors"].i64();
+  o.drops = p["rx_dropped"].i64() + p["tx_dropped"].i64();
+  o.linkDowns = p["link_down_count"].i();
+  o.addresses = p["mac_table_count"].i();
+  o.networkId = p["native_networkconf_id"].str();
+  const std::string_view tag = p["tagged_vlan_mgmt"].view(), fwd = p["forward"].view();
+  o.tagged = tag == "block_all" || fwd == "native" ? Port::NoneOf : tag == "custom" ? Port::Some : Port::All;
+  o.excluded = p["excluded_networkconf_ids"].strings();
+  o.isolated = p["isolation"].flag();
+  o.stp = p["stp_state"].str();
+  o.role = p["network_name"].str();
+  Json last = p["last_connection"];
+  o.seenMac = fc::lower(last["mac"].view());
+  o.seenIp = last["ip"].str();
+  o.seenNow = last["connected"].flag();
+  o.seenAt = when(last["last_seen"]);
+  o.module = p["sfp_found"].flag();
+  o.moduleName = fc::trim(p["sfp_vendor"].str() + " " + p["sfp_part"].str());
+  o.moduleTemp = p["sfp_temperature"].num();
+  o.moduleRx = p["sfp_rxpower"].num();
+  o.moduleTx = p["sfp_txpower"].num();
+  o.bundle = p["aggregated_by"].isNum() ? p["aggregated_by"].i() : 0;
+  return o;
+}
+
+void radios(Json d, Device& o) {
+  for (Json r : d["radio_table"]) {
+    Radio a;
+    a.band = bandOf(r["radio"].view());
+    a.channel = r["channel"].i();
+    a.width = r["ht"].i();
+    a.streams = r["nss"].i();
+    a.power = r["tx_power"].num();
+    a.autoPower = r["tx_power_mode"].view() == "auto";
+    a.standard = r["is_11be"].flag() ? "Wi-Fi 7" : r["is_11ax"].flag() ? "Wi-Fi 6" : r["is_11ac"].flag() ? "Wi-Fi 5" : "Wi-Fi 4";
+    for (Json s : d["radio_table_stats"]) {
+      if (s["radio"].view() != r["radio"].view() || s["name"].view() != r["name"].view()) continue;
+      if (s["channel"].i()) a.channel = s["channel"].i();
+      if (s["bw"].i()) a.width = s["bw"].i();
+      if (s["tx_power"].num()) a.power = s["tx_power"].num();
+      a.clients = s["num_sta"].i();
+      a.busy = std::clamp(s["cu_total"].i(), 0, 100);
+      a.sending = std::clamp(s["cu_self_tx"].i(), 0, a.busy);
+      a.receiving = std::clamp(s["cu_self_rx"].i(), 0, a.busy - a.sending);
+      a.others = a.busy - a.sending - a.receiving;
+      a.retries = s["tx_retries_pct"].num();
+      a.experience = s["satisfaction"].i(-1);
+    }
+    if (a.band != Band::None) o.radios.push_back(a);
+  }
+  std::sort(o.radios.begin(), o.radios.end(), [](const Radio& a, const Radio& b) { return a.band > b.band; });
+  for (Json v : d["vap_table"]) {
+    Vap a;
+    a.ssid = v["essid"].str();
+    a.wlanId = v["wlanconf_id"].str();
+    a.bssid = fc::lower(v["bssid"].view());
+    a.band = bandOf(v["radio"].view());
+    a.channel = v["channel"].i();
+    a.clients = v["num_sta"].i();
+    a.experience = v["satisfaction"].i(-1);
+    a.rxBytes = v["rx_bytes"].num();
+    a.txBytes = v["tx_bytes"].num();
+    a.guest = v["is_guest"].flag();
+    a.up = v["up"].flag(true);
+    if (!a.ssid.empty()) o.vaps.push_back(a);
+  }
+}
+
+Device device(Json d, const Net& n) {
+  Device o;
+  o.id = d["_id"].str();
+  o.mac = fc::lower(d["mac"].view());
+  o.name = d["name"].str();
+  o.code = d["model"].str();
+  auto m = n.models.find(o.code);
+  if (m == n.models.end()) m = n.models.find(d["shortname"].str());
+  o.model = m != n.models.end() ? m->second : d["shortname"].str(o.code);
+  o.ip = d["ip"].str();
+  o.version = d["displayable_version"].str(d["version"].view());
+  o.nextVersion = d["upgrade_to_firmware"].str();
+  const std::string type = d["type"].str();
+  o.kind = d["is_gateway"].flag() || type == "udm" || type == "ugw" || type == "uxg" ? Kind::Gateway : type == "usw" ? Kind::Switch : type == "uap" ? Kind::Ap : Kind::Other;
+  if (o.name.empty()) o.name = o.model;
+  o.state = d["state"].i(1);
+  o.upgradable = d["upgradable"].flag();
+  o.uptime = d["uptime"].num();
+  o.seen = when(d["last_seen"]);
+  o.connected = when(d["connected_at"]);
+  o.cpu = d["system-stats"]["cpu"].num(-1);
+  o.mem = d["system-stats"]["mem"].num(-1);
+  o.hot = d["overheating"].flag();
+  if (d["has_temperature"].flag() && d["general_temperature"].isNum()) o.temp = d["general_temperature"].num();
+  for (Json t : d["temperatures"]) {
+    o.temps.emplace_back(t["name"].str(), t["value"].num());
+    if (fc::lower(t["type"].view()) == "cpu" || fc::lower(t["name"].view()) == "cpu") o.temp = t["value"].num();
+  }
+  if (o.temp < -200 && !o.temps.empty()) o.temp = o.temps[0].second;
+  for (Json s : d["storage"]) o.disks.push_back({s["name"].str(), s["size"].num(), s["used"].num()});
+  o.poeBudget = d["total_max_effective_power"].num(d["total_max_power"].num());
+  o.poeUsed = d["total_used_power"].num();
+  Json up = d["uplink"];
+  o.upMac = fc::lower(up["uplink_mac"].view());
+  o.upPort = up["uplink_remote_port"].i();
+  o.ownPort = up["port_idx"].i();
+  o.upSpeed = up["up"].flag(true) ? up["speed"].i() : 0;
+  o.upWired = up["type"].view() != "wireless";
+  o.rx = up["rx_bytes-r"].num();
+  o.tx = up["tx_bytes-r"].num();
+  o.clients = d["num_sta"].i();
+  o.experience = d["satisfaction"].i(-1);
+  for (Json p : d["port_table"])
+    if (p["port_idx"].i() > 0) o.ports.push_back(port(p));
+  std::sort(o.ports.begin(), o.ports.end(), [](const Port& a, const Port& b) { return a.idx < b.idx; });
+  double drawn = 0;
+  for (const Port& p : o.ports) drawn += p.feeding ? p.watts : 0;
+  if (o.poeUsed <= 0) o.poeUsed = drawn;
+  radios(d, o);
+  return o;
+}
+
+/** The settings of the internet connections may come in before the connections themselves. */
+void sold(Net& n, const std::string& key, Json c) {
+  Wan& s = n.sold[key];
+  s.name = c["name"].str(s.name);
+  s.type = c["wan_type"].str(s.type);
+  s.capDown = c["wan_provider_capabilities"]["download_kilobits_per_second"].num(s.capDown * 1000) / 1000;
+  s.capUp = c["wan_provider_capabilities"]["upload_kilobits_per_second"].num(s.capUp * 1000) / 1000;
+}
+void dress(Net& n) {
+  for (Wan& x : n.wans) {
+    const auto it = n.sold.find(x.key);
+    if (it == n.sold.end()) continue;
+    const Wan& s = it->second;
+    if (!s.name.empty()) x.name = s.name;
+    if (!s.isp.empty()) x.isp = s.isp;
+    x.type = s.type, x.capDown = s.capDown, x.capUp = s.capUp, x.uptime = s.uptime;
+  }
+}
+
+// The gateway's record also carries the internet connections, and what each network is doing right now.
+void internet(Json d, Net& n) {
+  for (int i = 1; i <= 4; i++) {
+    Json w = d["wan" + std::to_string(i)];
+    if (!w.isObj()) continue;
+    const std::string key = i == 1 ? "WAN" : "WAN" + std::to_string(i);
+    auto it = std::find_if(n.wans.begin(), n.wans.end(), [&](const Wan& x) { return x.key == key; });
+    if (it == n.wans.end()) {
+      Wan fresh;
+      fresh.key = key;
+      fresh.name = i == 1 ? "Internet" : "Internet " + std::to_string(i);
+      it = n.wans.insert(n.wans.end(), std::move(fresh));
+    }
+    Wan& o = *it;
+    const std::string status = d["last_wan_status"][key].str();
+    o.ifname = w["uplink_ifname"].str(w["ifname"].view());
+    o.port = w["port_idx"].i();
+    o.speed = w["up"].flag() ? w["speed"].i() : 0;
+    o.ip = w["ip"].str();
+    o.up = w["up"].flag() && !o.ip.empty() && status != "offline";
+    o.active = o.up && (w["is_uplink"].flag() || (w["ifname"].isStr() && w["ifname"].view() == d["uplink"]["name"].view()));
+    o.down = o.up ? w["rx_bytes-r"].num() : 0;
+    o.upl = o.up ? w["tx_bytes-r"].num() : 0;
+    o.latency = w["latency"].num();
+    o.availability = w["availability"].num(-1);
+    if (std::string isp = d["geo_info"][key]["isp_name"].str(d["last_geo_info"][key]["isp_name"].view()); !isp.empty()) o.isp = isp;
+    Json s = d["uptime_stats"][key];
+    o.monitors.clear();
+    for (const char* list : {"monitors", "alerting_monitors"})
+      for (Json m : s[list]) {  // the two lists overlap
+        Wan::Monitor x{m["target"].str(), m["type"].str(), m["latency_average"].num(), m["availability"].num()};
+        if (std::none_of(o.monitors.begin(), o.monitors.end(), [&](const Wan::Monitor& y) { return y.target == x.target && y.type == x.type; })) o.monitors.push_back(std::move(x));
+      }
+    if (o.latency <= 0) o.latency = s["latency_average"].num();
+  }
+  bool any = false;
+  for (Wan& w : n.wans) {
+    if (w.active && any) w.active = false;  // one is in use at a time as far as the picture goes
+    any |= w.active;
+  }
+  dress(n);
+  for (Json t : d["network_table"]) {
+    const std::string id = t["_id"].str();
+    for (Network& w : n.networks) {
+      if (w.id != id) continue;
+      w.leases = t["active_dhcp_lease_count"].i(-1);
+      w.down = t["tx_bytes-r"].num();  // the gateway sends what a network downloads
+      w.up = t["rx_bytes-r"].num();
+      if (t["ip"].isStr()) w.address = t["ip"].str();
+    }
+  }
+}
+
+uint32_t ipv4(std::string_view s) {
+  uint32_t v = 0;
+  for (const std::string& p : fc::split(s, '.')) v = v << 8 | (atoi(p.c_str()) & 255);
+  return v;
+}
+
+std::string wifiName(std::string_view proto) {
+  if (proto == "be") return "Wi-Fi 7";
+  if (proto == "ax" || proto == "ax-6e") return "Wi-Fi 6";
+  if (proto == "ac") return "Wi-Fi 5";
+  if (proto == "ng" || proto == "na" || proto == "n") return "Wi-Fi 4";
+  return proto.empty() ? "" : "802.11" + std::string(proto);
+}
+}  // namespace
+
+void devices(Json data, Net& n) {
+  std::vector<Device> all;
+  for (Json d : data) {
+    if (!d["adopted"].flag(true) || d["mac"].view().empty()) continue;
+    all.push_back(device(d, n));
+    if (all.back().kind == Kind::Gateway) internet(d, n);
+  }
+  // A gateway first, then switches from the middle of the network outwards, then access points.
+  auto depth = [&](const Device& d) {
+    int k = 0;
+    for (const Device* at = &d; k < 12 && !at->upMac.empty(); k++) {
+      auto it = std::find_if(all.begin(), all.end(), [&](const Device& x) { return x.mac == at->upMac; });
+      if (it == all.end() || &*it == at) break;
+      at = &*it;
+    }
+    return k;
+  };
+  std::vector<std::pair<int, size_t>> order;
+  for (size_t i = 0; i < all.size(); i++) order.push_back({depth(all[i]), i});
+  std::sort(order.begin(), order.end(), [&](auto& a, auto& b) {
+    const Device &x = all[a.second], &y = all[b.second];
+    if (x.kind != y.kind) return x.kind < y.kind;
+    if (a.first != b.first) return a.first < b.first;
+    return fc::compareNatural(x.name, y.name) < 0;
+  });
+  std::vector<Device> sorted;
+  for (auto& o : order) sorted.push_back(std::move(all[o.second]));
+  n.devices = std::move(sorted);
+}
+
+void gateway(Json data, Net& n) {
+  for (Json d : data) {
+    Device g = device(d, n);
+    if (g.mac.empty()) continue;
+    for (Device& x : n.devices)
+      if (x.mac == g.mac) x = g;
+    internet(d, n);
+  }
+}
+
+void clients(Json data, Net& n) {
+  std::vector<Client> all;
+  const double now = fc::unixNow();
+  for (Json s : data) {
+    Client c;
+    c.mac = fc::lower(s["mac"].view());
+    if (c.mac.empty() || s["unifi_device"].flag()) continue;
+    c.id = s["_id"].str();
+    c.name = s["name"].str();
+    c.host = s["hostname"].str();
+    c.maker = s["oui"].str();
+    c.ip = s["ip"].str(s["last_ip"].view());
+    if (s["use_fixedip"].flag()) c.fixedIp = s["fixed_ip"].str();
+    if (s["local_dns_record_enabled"].flag()) c.dns = s["local_dns_record"].str();
+    c.networkId = s["network_id"].str(s["last_connection_network_id"].view());
+    if (s["virtual_network_override_enabled"].flag() && s["virtual_network_override_id"].isStr()) c.networkId = s["virtual_network_override_id"].str();
+    c.network = s["network"].str(s["last_connection_network_name"].view());
+    c.vlan = s["gw_vlan"].i(s["vlan"].i());
+    c.wired = s["is_wired"].flag();
+    c.guest = s["is_guest"].flag();
+    c.blocked = s["blocked"].flag();
+    c.first = when(s["first_seen"]);
+    c.seen = when(s["last_seen"]);
+    const double up = s["uptime"].num();
+    c.since = up > 0 ? now - up : when(s["assoc_time"]);
+    if (c.wired) {
+      c.at = fc::lower(s["sw_mac"].str(s["last_uplink_mac"].str(s["gw_mac"].view())));
+      c.port = s["sw_port"].i(s["last_uplink_remote_port"].i());
+      c.linkMbps = s["wired_rate_mbps"].i();
+      c.down = s["wired-tx_bytes-r"].num(s["tx_bytes-r"].num());  // the network sends what a client downloads
+      c.up = s["wired-rx_bytes-r"].num(s["rx_bytes-r"].num());
+      c.downBytes = s["wired-tx_bytes"].num(s["tx_bytes"].num());
+      c.upBytes = s["wired-rx_bytes"].num(s["rx_bytes"].num());
+    } else {
+      c.at = fc::lower(s["ap_mac"].str(s["last_uplink_mac"].view()));
+      c.ssid = s["essid"].str();
+      c.band = bandOf(s["radio"].view());
+      c.channel = s["channel"].i();
+      c.width = s["channel_width"].i(s["channelWidth"].i());
+      c.streams = s["nss"].i();
+      c.signal = s["signal"].i();
+      c.noise = s["noise"].i();
+      c.standard = wifiName(s["radio_proto"].view());
+      c.toMbps = s["tx_rate"].num() / 1000;
+      c.fromMbps = s["rx_rate"].num() / 1000;
+      c.retries = s["wifi_tx_retries_percentage"].num();
+      c.roams = s["roam_count"].i();
+      c.moved = when(s["latest_assoc_time"]);
+      c.down = s["tx_bytes-r"].num();
+      c.up = s["rx_bytes-r"].num();
+      c.downBytes = s["tx_bytes"].num();
+      c.upBytes = s["rx_bytes"].num();
+    }
+    c.experience = s["satisfaction"].i(-1);
+    if (auto it = n.facts.find(c.mac); it != n.facts.end()) {
+      const Fact& f = it->second;
+      if (c.name.empty()) c.name = f.name;
+      c.model = f.model;
+      if (!f.maker.empty()) c.maker = f.maker;
+      c.dayBytes = f.dayBytes;
+    }
+    all.push_back(std::move(c));
+  }
+  std::unordered_map<std::string, bool> here;
+  for (const Client& c : all) here[c.mac] = true;
+  for (Client& c : n.clients)
+    if (!c.online && !here.count(c.mac)) all.push_back(std::move(c));
+  n.clients = std::move(all);
+}
+
+void clientFacts(Json data, Net& n) {
+  for (Json s : data) {
+    const std::string mac = fc::lower(s["mac"].view());
+    if (mac.empty()) continue;
+    Fact& f = n.facts[mac];
+    f.name = s["display_name"].str();
+    f.model = s["model_name"].str();
+    f.maker = s["oui"].str();
+    f.network = s["network_name"].str();
+    f.dayBytes = s["usage_bytes"].num();
+    const auto at = n.clientAt.find(mac);
+    if (at == n.clientAt.end() || at->second >= static_cast<int>(n.clients.size())) continue;
+    Client& c = n.clients[at->second];
+    if (c.mac != mac) continue;
+    if (c.name.empty()) c.name = f.name;
+    c.model = f.model;
+    if (!f.maker.empty()) c.maker = f.maker;
+    c.dayBytes = f.dayBytes;
+  }
+}
+
+void past(Json data, Net& n) {
+  std::erase_if(n.clients, [](const Client& c) { return !c.online; });
+  std::unordered_map<std::string, bool> here;
+  for (const Client& c : n.clients) here[c.mac] = true;
+  for (Json s : data) {
+    Client c;
+    c.mac = fc::lower(s["mac"].view());
+    if (c.mac.empty() || here.count(c.mac) || s["unifi_device"].flag()) continue;
+    c.online = false;
+    c.name = s["display_name"].str();
+    c.host = s["hostname"].str();
+    c.model = s["model_name"].str();
+    c.maker = s["oui"].str();
+    c.ip = s["last_ip"].str();
+    c.networkId = s["last_connection_network_id"].str();
+    c.network = s["last_connection_network_name"].str();
+    c.wired = s["is_wired"].flag();
+    c.guest = s["is_guest"].flag();
+    c.blocked = s["blocked"].flag();
+    c.at = fc::lower(s["last_uplink_mac"].view());
+    c.port = c.wired ? s["last_uplink_remote_port"].i() : 0;
+    c.first = when(s["first_seen"]);
+    c.seen = when(s["last_seen"]);
+    n.clients.push_back(std::move(c));
+  }
+}
+
+void networks(Json data, Net& n) {
+  std::vector<Network> all;
+  for (Json w : data) {
+    const std::string purpose = w["purpose"].str();
+    if (purpose == "wan") {
+      sold(n, w["wan_networkgroup"].str("WAN"), w);
+      dress(n);
+      continue;
+    }
+    if (purpose == "remote-user-vpn" || purpose == "vpn-client" || purpose == "site-vpn") continue;
+    Network o;
+    o.id = w["_id"].str();
+    o.name = w["name"].str();
+    o.purpose = purpose;
+    o.vlan = w["vlan_enabled"].flag() ? w["vlan"].i(1) : 1;
+    o.subnet = w["ip_subnet"].str();
+    o.address = o.subnet.substr(0, o.subnet.find('/'));
+    o.on = w["enabled"].flag(true);
+    o.dhcp = w["dhcpd_enabled"].flag();
+    o.dhcpFrom = w["dhcpd_start"].str();
+    o.dhcpTo = w["dhcpd_stop"].str();
+    o.leaseTime = w["dhcpd_leasetime"].num();
+    if (o.dhcp && !o.dhcpFrom.empty() && !o.dhcpTo.empty()) o.pool = static_cast<int>(std::clamp<int64_t>(int64_t{ipv4(o.dhcpTo)} - ipv4(o.dhcpFrom) + 1, 0, 1 << 24));
+    o.internet = w["internet_access_enabled"].flag(true);
+    o.isolated = w["network_isolation_enabled"].flag();
+    o.mdns = w["mdns_enabled"].flag();
+    o.igmp = w["igmp_snooping"].flag();
+    o.ipv6 = w["ipv6_enabled"].flag() || (w["ipv6_interface_type"].isStr() && w["ipv6_interface_type"].view() != "none");
+    o.guest = purpose == "guest";
+    o.domain = w["domain_name"].str();
+    o.zoneId = w["firewall_zone_id"].str();
+    for (const Network& old : n.networks)
+      if (old.id == o.id) o.leases = old.leases, o.down = old.down, o.up = old.up;
+    all.push_back(std::move(o));
+  }
+  std::sort(all.begin(), all.end(), [](const Network& a, const Network& b) { return a.vlan < b.vlan; });
+  for (size_t i = 0; i < all.size(); i++) all[i].hue = static_cast<int>(i);
+  n.networks = std::move(all);
+}
+
+void wlans(Json data, Net& n) {
+  n.wlans.clear();
+  for (Json w : data) {
+    Wlan o;
+    o.id = w["_id"].str();
+    o.name = w["name"].str();
+    o.networkId = w["networkconf_id"].str();
+    o.on = w["enabled"].flag(true);
+    o.hidden = w["hide_ssid"].flag();
+    o.guest = w["is_guest"].flag();
+    o.isolated = w["l2_isolation"].flag();
+    o.fastRoaming = w["fast_roaming_enabled"].flag();
+    const std::string_view sec = w["security"].view();
+    o.open = sec == "open";
+    const bool wpa3 = w["wpa3_support"].flag(), both = w["wpa3_transition"].flag();
+    o.security = o.open ? "Open" : sec == "wpaeap" ? (wpa3 && !both ? "WPA3 Enterprise" : "WPA2 Enterprise") : wpa3 ? (both ? "WPA2 and WPA3" : "WPA3") : "WPA2";
+    for (Json b : w["wlan_bands"])
+      if (Band x = bandOf(b.view()); x != Band::None) o.bands.push_back(x);
+    if (o.bands.empty()) {
+      const std::string_view b = w["wlan_band"].view();
+      if (b != "5g") o.bands.push_back(Band::G2);
+      if (b != "2g") o.bands.push_back(Band::G5);
+    }
+    std::sort(o.bands.begin(), o.bands.end());
+    n.wlans.push_back(std::move(o));
+  }
+}
+
+void zones(Json data, Net& n) {
+  n.zones.clear();
+  for (Json z : data) {
+    Zone o{z["_id"].str(), z["name"].str(), z["zone_key"].str(), z["network_ids"].strings()};
+    if ((o.key == "vpn" || o.key == "dmz") && fc::lower(o.name) == o.key) o.name = fc::upper(o.name);  // it writes "Vpn"
+    n.zones.push_back(std::move(o));
+  }
+}
+
+void grid(Json data, Net& n) {
+  n.grid.clear();
+  for (Json row : data)
+    for (Json c : row["data"]) n.grid[{row["_id"].str(), c["_id"].str()}] = {c["action"].str(), c["policy_count"].i()};
+}
+
+void policies(Json data, Net& n) {
+  n.policies.clear();
+  auto side = [](Json s) {
+    Match m;
+    m.zoneId = s["zone_id"].str();
+    const std::string what = s["matching_target"].str("ANY");
+    static const struct {
+      const char* name;
+      Match::What what;
+      const char* list;
+    } kinds[] = {{"IP", Match::Ips, "ips"}, {"NETWORK", Match::Networks, "network_ids"}, {"CLIENT", Match::Clients, "client_macs"}, {"MAC", Match::Macs, "mac_addresses"},
+                 {"WEB", Match::Domains, "web_domains"}, {"DOMAIN", Match::Domains, "domains"}, {"APP", Match::Apps, "app_ids"}, {"APP_CATEGORY", Match::Apps, "app_category_ids"},
+                 {"REGION", Match::Regions, "regions"}};
+    if (what != "ANY") {
+      m.what = Match::Other;
+      for (auto& k : kinds)
+        if (what == k.name) m.what = k.what, m.values = s[k.list].strings();
+      if (m.what == Match::Macs && m.values.empty() && s["mac"].isStr()) m.values = {s["mac"].str()};
+      if (s["matching_target_type"].view() == "OBJECT") m.what = Match::Other;  // a named list kept elsewhere
+    }
+    m.not_ = s["match_opposite_ips"].flag() || s["match_opposite_networks"].flag();
+    if (s["port_matching_type"].view() == "SPECIFIC") m.ports = s["port"].str();
+    else if (s["port_matching_type"].view() == "OBJECT") m.ports = "a port list";
+    m.portsNot = s["match_opposite_ports"].flag();
+    return m;
+  };
+  for (Json p : data) {
+    Policy o;
+    o.id = p["_id"].str();
+    o.name = p["name"].str();
+    o.action = p["action"].str();
+    o.protocol = p["protocol"].str("all");
+    o.protocolNot = p["match_opposite_protocol"].flag();
+    o.ip = p["ip_version"].str("BOTH");
+    o.index = p["index"].i();
+    o.on = p["enabled"].flag(true);
+    o.builtin = p["predefined"].flag();
+    o.log = p["logging"].flag();
+    o.ipsec = p["match_ip_sec"].flag();
+    const std::string st = p["connection_state_type"].str("ALL");
+    if (st == "RESPOND_ONLY") o.states = "RELATED,ESTABLISHED";
+    else if (st == "CUSTOM") o.states = fc::join(p["connection_states"].strings(), ",");
+    o.answers = p["create_allow_respond"].flag();
+    if (p["icmp_typename"].isStr() && p["icmp_typename"].view() != "ANY") o.icmp = p["icmp_typename"].str();
+    o.schedule = p["schedule"]["mode"].str("ALWAYS");
+    if (o.schedule == "ALWAYS") o.schedule.clear();
+    o.from = side(p["source"]);
+    o.to = side(p["destination"]);
+    o.hits = p["hits"].i64(-1);
+    o.lastHit = when(p["last_hit"]);
+    n.policies.push_back(std::move(o));
+  }
+  std::stable_sort(n.policies.begin(), n.policies.end(), [](const Policy& a, const Policy& b) { return a.index < b.index; });
+}
+
+void forwards(Json data, Net& n) {
+  n.forwards.clear();
+  for (Json f : data) {
+    Forward o;
+    o.name = f["name"].str();
+    o.proto = f["proto"].str();
+    o.port = f["dst_port"].str();
+    o.to = f["fwd"].str();
+    o.toPort = f["fwd_port"].str();
+    o.from = f["src"].str("any");
+    o.wan = f["pfwd_interface"].str();
+    o.upnp = f["is_upnp"].i() != 0 || f["is_upnp"].flag();
+    o.on = o.upnp || f["enabled"].flag(true);
+    o.log = f["log"].flag();
+    o.bytes = f["rx_bytes"].num();
+    o.packets = f["rx_packets"].num();
+    o.lease = f["lease_duration"].num();
+    n.forwards.push_back(std::move(o));
+  }
+  std::stable_sort(n.forwards.begin(), n.forwards.end(), [](const Forward& a, const Forward& b) { return a.upnp < b.upnp; });
+}
+
+void neighbours(Json data, Net& n) {
+  std::unordered_map<std::string, Neighbour> best;
+  std::unordered_map<std::string, bool> ours;
+  for (const Device& d : n.devices)
+    for (const Vap& v : d.vaps) ours[v.bssid] = true;
+  for (Json r : data) {
+    Neighbour o;
+    o.bssid = fc::lower(r["bssid"].view());
+    if (o.bssid.empty() || ours.count(o.bssid)) continue;
+    o.ssid = r["essid"].str();
+    o.security = r["security"].str();
+    o.maker = r["oui"].str();
+    o.by = fc::lower(r["ap_mac"].view());
+    o.channel = r["channel"].i();
+    o.band = bandOf(r["band"].str(r["radio"].view()));
+    if (o.band == Band::None) o.band = o.channel > 14 ? Band::G5 : Band::G2;
+    o.width = std::max(20, r["bw"].i(20));
+    o.signal = r["signal"].i(-100);
+    o.seen = when(r["last_seen"]);
+    o.unifi = r["is_ubnt"].flag() || r["is_unifi"].flag();
+    auto [it, fresh] = best.try_emplace(o.bssid, o);
+    if (!fresh && o.signal > it->second.signal) it->second = o;
+  }
+  n.neighbours.clear();
+  for (auto& [k, v] : best) n.neighbours.push_back(std::move(v));
+  std::sort(n.neighbours.begin(), n.neighbours.end(), [](const Neighbour& a, const Neighbour& b) { return a.signal != b.signal ? a.signal > b.signal : a.bssid < b.bssid; });
+}
+
+void scans(Json data, Net& n) {
+  n.scans.clear();
+  for (Json d : data)
+    for (Json s : d["scans"]) {
+      Scan o;
+      o.ap = fc::lower(d["mac"].view());
+      o.band = bandOf(s["radio"].view());
+      o.at = when(d["spectrum_scan_timestamp"]);
+      for (Json c : s["spectrum_table"]) o.channels.push_back({c["channel"].i(), c["width"].i(20), c["utilization"].i(), c["interference"].i(), c["other_bss_count"].i()});
+      if (!o.channels.empty()) n.scans.push_back(std::move(o));
+    }
+}
+
+void line(Json data, Net& n) {
+  n.line.clear();
+  for (Json s : data["wan_status"]["statistics"])
+    n.line.push_back({when(s["timestamp"]), s["received_bytes_rate_avg"].num(), s["transmitted_bytes_rate_avg"].num(), s["latency"].num(), s["latency_max"].num(), s["downtime"].flag()});
+  std::sort(n.line.begin(), n.line.end(), [](const LinePoint& a, const LinePoint& b) { return a.t < b.t; });
+  n.alerts.clear();
+  for (Json a : data["internet_alerts"]["data"]) {
+    // Titles come with holes in them, and In Headline Style: "{WAN_ID} Packet Loss Detected".
+    const std::string title = a["title_raw"].str();
+    Alert o{when(a["timestamp"]), "", a["message"].str(), a["severity"].str()};
+    for (size_t i = 0; i < title.size();) {
+      if (const size_t end = title[i] == '{' ? title.find('}', i) : std::string::npos; end != std::string::npos) {
+        const std::string key = title.substr(i + 1, end - i - 1);
+        Json v = a["parameters"][key];
+        const std::string what = v["name"].str(v["value"].str(v["id"].view()));
+        if (i == 0 && key == "WAN_ID") o.wan = v["id"].str("WAN"), o.called = what.empty() ? "Internet" : what;
+        else o.title += what;
+        i = end + 1;
+        continue;
+      }
+      size_t end = std::min(title.find_first_of(" {", i), title.size());
+      if (end == i) end++;
+      std::string word = title.substr(i, end - i);
+      const bool headline = std::none_of(word.begin() + 1, word.end(), [](unsigned char c) { return isupper(c) || isdigit(c); });
+      if (headline && word.size() > 1 && (!o.title.empty() || !o.called.empty())) word[0] = static_cast<char>(tolower(static_cast<unsigned char>(word[0])));
+      o.title += word;
+      i = end;
+    }
+    o.title = fc::trim(o.title);
+    n.alerts.push_back(std::move(o));
+  }
+  std::sort(n.alerts.begin(), n.alerts.end(), [](const Alert& a, const Alert& b) { return a.t > b.t; });
+}
+
+void speeds(Json data, Net& n) {
+  n.speeds.clear();
+  for (Json s : data) n.speeds.push_back({when(s["time"]), s["download_mbps"].num(), s["upload_mbps"].num(), s["latency_ms"].num(), s["wan_networkgroup"].str("WAN")});
+  std::sort(n.speeds.begin(), n.speeds.end(), [](const SpeedTest& a, const SpeedTest& b) { return a.t < b.t; });
+}
+
+void joins(Json data, Net& n) {
+  Joins o;
+  Json a = data["attempts"];
+  o.tried = a["total_attempts"].i();
+  o.failed = a["failed_client_connections"].i();
+  o.success = a["success_ratio"].num(-1);
+  o.association = a["association_ratio"].num(-1);
+  o.authentication = a["authentication_ratio"].num(-1);
+  o.dhcp = a["dhcp_ratio"].num(-1);
+  o.dns = a["dns_ratio"].num(-1);
+  for (Json g : data["event_groups"]) {
+    const std::string stage = g["failure_stage"].str();
+    if (stage == "SUCCESS" || stage.empty()) continue;
+    JoinTrouble t;
+    t.stage = stage;
+    t.t = when(g["start_time"]);
+    t.mac = fc::lower(g["client"]["mac"].view());
+    t.who = g["client"]["name"].str(g["client"]["hostname"].view());
+    for (Json e : g["events"]) {
+      if (e["failure_reason"].view() == "SUCCESS") continue;
+      t.times++;
+      if (t.reason.empty()) t.reason = e["failure_reason"].str(), t.ap = fc::lower(e["ap_mac"].view());
+      t.t = std::max(t.t, when(e["start_time"]));
+    }
+    o.troubles.push_back(std::move(t));
+  }
+  std::sort(o.troubles.begin(), o.troubles.end(), [](const JoinTrouble& x, const JoinTrouble& y) { return x.t > y.t; });
+  n.joins = std::move(o);
+}
+
+void wans(Json data, Net& n) {
+  for (Json w : data) {
+    Json c = w["configuration"];
+    const std::string key = c["wan_networkgroup"].str("WAN");
+    sold(n, key, c);
+    n.sold[key].uptime = w["statistics"]["uptime_percentage"].num(-1);
+    n.sold[key].isp = w["details"]["service_provider"]["name"].str();
+  }
+  dress(n);
+}
+
+void models(Json data, Net& n) {
+  Json list = data["model_list"].isArr() ? data["model_list"] : data;
+  for (Json m : list) {
+    const std::string full = m["model_fullName"].str(m["model_abbreviation"].view());
+    if (full.empty()) continue;
+    for (const char* k : {"model_name", "sku", "model_abbreviation"})
+      if (std::string code = m[k].str(); !code.empty()) n.models.emplace(code, full);
+  }
+  for (Device& d : n.devices)
+    if (auto it = n.models.find(d.code); it != n.models.end()) d.model = it->second;
+}
+
+void system(Json data, Net& n) {
+  for (Json s : data) {
+    n.console = s["name"].str(s["hostname"].view());
+    n.app = s["version"].str();
+    n.os = s["console_display_version"].str();
+  }
+}
+
+void status(Json data, Net& n) {
+  n.healthWord = data["health"].str();
+  n.health = data["average_satisfaction"].i(-1);
+}
+
+}  // namespace read
+}  // namespace net
