@@ -14,25 +14,6 @@ Table g_table{5, true, {}, {}, {}};
 Scroll g_appScroll;
 std::shared_ptr<const Usage> g_all, g_one;
 
-/** The next round amount above, for the top of a graph. */
-double roundAmount(double v) {
-  double ten = 1000;
-  while (ten * 10 < v) ten *= 10;
-  for (double s : {1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0})
-    if (v <= s * ten) return s * ten;
-  return v;
-}
-std::string roundName(double v) {
-  static const char* const unit[] = {"bytes", "KB", "MB", "GB", "TB", "PB"};
-  int u = 0;
-  while (v >= 999 && u < 5) v /= 1000, u++;
-  return fc::fmt("%g %s", v, unit[u]);
-}
-std::string shortDay(double t) {
-  static const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  const fc::Wall w = fc::wallOf(t);
-  return fc::fmt("%d %s", w.day, months[std::clamp(w.month, 1, 12) - 1]);
-}
 /** What a bar covers. Its ends may lie a few hours beside midnight, where the console cuts its days. */
 std::string spanName(const Usage::Bar& b) {
   const double len = b.to - b.from;
@@ -40,22 +21,16 @@ std::string spanName(const Usage::Bar& b) {
   if (len < 40 * 3600) return fc::dayOf(b.from + len / 2);
   return shortDay(b.from + 43200) + " to " + shortDay(b.to - 43200);
 }
-std::string downUpText(double down, double up) { return "\xE2\x86\x93 " + amount(down) + "  \xE2\x86\x91 " + amount(up); }
 std::string whoName(const Usage::Who& w) {
   const net::Client* c = N->client(w.mac);
   const net::Device* d = N->device(w.mac);
   return c ? nameOf(*c) : d ? d->name : w.name.empty() ? net::nameless("", w.mac) : w.name;
 }
-void turning(const R& r) {
-  Dyn turns;
-  moving();
-  spinner(r.cx(), r.cy(), 9, acc(pal::cyan));
-}
 
 // ---- the list of clients ---------------------------------------------------------------------------------------
 void clients(const R& r) {
   const Usage& u = *g_all;
-  panel(r, "CLIENTS", pal::teal, u.told ? "Click to show one client" : "");
+  panel(r, "CLIENTS", pal::teal, u.told ? "Click to show one client" : "", 30);
   Table& t = g_table;
   const bool wide = r.w > 760;
   t.cols = {{"Client", 25}, {wide ? "Network" : "", wide ? 14.f : 0.f}, {"Top App", 19}, {"Download", 12, 2, true}, {"Upload", 12, 2, true}, {"Total", 18, 2, true}};
@@ -84,6 +59,14 @@ void clients(const R& r) {
   }
   const int count = static_cast<int>(v.size());
   if (!count) return empty(room, "No usage recorded", "The console has no traffic recorded for this period.");
+  exportButton(r.r() - 10, r.y + 18, "usage by client " + kRanges[g_range], [&] {
+    Rows o = {{"Client", "IP Address", "MAC Address", "Network", "Top App", "Download (bytes)", "Upload (bytes)", "Total (bytes)"}};
+    for (const Usage::Who* w : v) {
+      const net::Client* c = N->client(w->mac);
+      o.push_back({whoName(*w), c ? c->ip : "", w->mac, c ? c->network : "", w->apps.empty() ? "" : live->past->appName(w->apps[0].cat, w->apps[0].app), plain(std::floor(w->down)), plain(std::floor(w->up)), plain(std::floor(w->all()))});
+    }
+    return o;
+  });
   double most = 1;
   for (const Usage::Who* w : v) most = std::max(most, w->all());
   int cur = -1;
@@ -146,13 +129,18 @@ void graph(const R& r) {
 // ---- apps -------------------------------------------------------------------------------------------------------------
 void side(const R& r) {
   const Usage& u = g_who.empty() ? *g_all : *g_one;
-  panel(r, "APPS", pal::violet, u.told ? fc::plural(static_cast<long long>(u.apps.size()), "app", "apps") : "");
+  panel(r, "APPS", pal::violet, u.told ? fc::plural(static_cast<long long>(u.apps.size()), "app", "apps") : "", 30);
   const R room{r.x + 8, r.y + 34, r.w - 12, r.h - 40};
   if (!u.told) {
     if (!u.error.empty()) return empty(room, "Usage is not available", u.error + ".");
     return turning(room);
   }
   if (u.apps.empty()) return empty(room, "No usage recorded", "The console has no traffic recorded for this period.");
+  exportButton(r.r() - 10, r.y + 18, "usage by app " + kRanges[g_range], [&] {
+    Rows o = {{"App", "Category", "Download (bytes)", "Upload (bytes)", "Total (bytes)"}};
+    for (const Usage::App& a : u.apps) o.push_back({live->past->appName(a.cat, a.app), live->past->catName(a.cat), plain(std::floor(a.down)), plain(std::floor(a.up)), plain(std::floor(a.all()))});
+    return o;
+  });
   constexpr float kRow = 38;
   pushClip(room);
   const float off = scroll(g_appScroll, room, u.apps.size() * kRow);
@@ -244,9 +232,20 @@ void appRow(const R& row, const net::Usage& u, const net::Usage::App& a, bool ta
 
 void trafficPage(const R& page) {
   static View last;
+  static bool lines = false;  // the internet connections instead of the clients
+  static const std::vector<std::string> tabs = {"Clients and Apps", "Data Usage"};
   if (last != view()) {
     last = view();
-    if (!last.id.empty()) g_who = last.id, g_appScroll = {};
+    if (!last.id.empty()) lines = last.id == "usage";
+    if (!last.id.empty() && !lines) g_who = last.id, g_appScroll = {};
+  }
+  if (lines) {
+    const R a = header(page, "Traffic", {"Internet connections"}, [](float right, float cy) {
+      const float w = segmentedW(tabs);
+      if (segmented(right - w, cy - 13, tabs, 1) == 0) lines = false, dirty(2);
+      return right - w - 10;
+    });
+    return dataUsageView(a);
   }
   net::Past& past = *live->past;
   past.wantNames();
@@ -255,19 +254,21 @@ void trafficPage(const R& page) {
   else latest(g_one, past.usage(g_who, static_cast<Range>(g_range)));
 
   const Usage& u = *g_all;
-  const R a = header(page, "Traffic", u.told ? std::vector<std::string>{downUpText(u.down, u.up) + " in the last " + kRanges[g_range], fc::plural(static_cast<long long>(u.clients.size()), "client", "clients"), fc::plural(static_cast<long long>(u.apps.size()), "app", "apps")} : std::vector<std::string>{}, [](float right, float cy) {
+  const R a = header(page, "Traffic", u.told ? std::vector<std::string>{amounts(u.down, u.up) + " in the last " + kRanges[g_range], fc::plural(static_cast<long long>(u.clients.size()), "client", "clients"), fc::plural(static_cast<long long>(u.apps.size()), "app", "apps")} : std::vector<std::string>{}, [](float right, float cy) {
     const float w = segmentedW(kRanges);
     const int hit = segmented(right - w, cy - 13, kRanges, g_range);
     if (hit >= 0) g_range = hit, dirty(2);
-    return right - w - 10;
+    const float tw = segmentedW(tabs);
+    if (segmented(right - w - 10 - tw, cy - 13, tabs, 0) == 1) lines = true, dirty(2);
+    return right - w - tw - 20;
   });
   if (!g_who.empty() && !overlayOpen() && last.id.empty() && key(VK_ESCAPE)) g_who.clear(), g_appScroll = {}, dirty(2);
 
   R left = a;
   if (a.w < 900) {
-    const std::vector<std::string> tabs = {"Clients", "Apps"};
-    const float w = segmentedW(tabs);
-    const int hit = segmented(a.r() - w, a.y, tabs, g_side);
+    const std::vector<std::string> parts = {"Clients", "Apps"};
+    const float w = segmentedW(parts);
+    const int hit = segmented(a.r() - w, a.y, parts, g_side);
     if (hit >= 0) g_side = hit != 0;
     left = {a.x, a.y + 34, a.w, a.h - 34};
     if (g_side) return side(left);

@@ -11,6 +11,7 @@ TextField g_text;
 double g_typed = 0;  // when something was last typed, 0 once it has been searched for
 bool g_live = true;
 int g_period = 1;  // of the figures at the top
+bool g_whole = false;  // all of them are wanted, for a file
 std::shared_ptr<const net::Flows> g_flows;
 std::shared_ptr<const net::FlowStats> g_stats[4];
 std::shared_ptr<const Flow> g_picked;
@@ -45,7 +46,7 @@ std::optional<View> endView(const Flow::Side& s) {
 void filter(const net::FlowFilter& f) {
   if (f == g_filter) return;
   g_filter = f;
-  g_table.scroll = {}, g_picked.reset();
+  g_table.scroll = {}, g_picked.reset(), g_whole = false;
   dirty(2);
 }
 void filterBy(const std::function<void(net::FlowFilter&)>& change) {
@@ -154,13 +155,25 @@ void tops(const R& r, bool column) {
 }
 
 // ---- the list -----------------------------------------------------------------------------------------------------
+Rows flowRows(const std::vector<std::shared_ptr<const Flow>>& v) {
+  Rows o = {{"Time", "Action", "Direction", "Source", "Source IP", "Source MAC", "Source Port", "Source Network", "Source Country", "Destination", "Destination IP", "Destination Domain", "Destination Port", "Destination Network", "Destination Country", "Protocol", "Service", "App", "Policy", "Policy Type", "Signature", "Risk", "Connections", "Traffic (bytes)", "Packets"}};
+  auto port = [](const Flow::Side& s) { return s.port ? std::to_string(s.port) : ""; };
+  auto from = [](const Flow::Side& s) { return s.region.empty() ? "" : countryName(s.region); };
+  for (const auto& f : v)
+    o.push_back({stamp(f->t), f->blocked ? "Blocked" : "Allowed", wayName(f->way), endName(f->from), f->from.ip, f->from.mac, port(f->from), f->from.network, from(f->from), endName(f->to), f->to.ip, f->to.domain, port(f->to), f->to.network, from(f->to), f->protocol, f->service.empty() ? "" : serviceName(f->service), appOf(*f), f->policy, f->policyKind.empty() ? "" : kindName(f->policyKind), f->threat == f->policy ? "" : f->threat, f->risk > 1 ? "High" : f->risk ? "Medium" : "Low", std::to_string(f->count), plain(std::floor(f->bytes)), std::to_string(f->packets)});
+  return o;
+}
 void list(const R& r) {
   const net::Flows& s = *g_flows;
   const auto& v = s.list;
   std::string sub = v.empty() ? "" : fc::plural(static_cast<long long>(v.size()), "flow", "flows") + " since " + timeOf(s.end ? v.back()->t : std::max(s.back, v.back()->t), false);
   if (!s.error.empty() && !v.empty()) sub += ". " + s.error;
-  panel(r, "FLOWS", pal::cyan, sub);
-  if (!g_filter.none() && link(r.r() - 16 - textW(F_SMALL, "Clear Filters"), r.y + 10, F_SMALL, "Clear Filters", acc(pal::cyan))) g_text.clear(), g_typed = 0, filter({});
+  panel(r, "FLOWS", pal::cyan, sub, g_filter.none() ? 30.f : 110.f);
+  const float before_ = exportButton(r.r() - 10, r.y + 18, "flows", [&] { return flowRows(v); }, [&] {
+    g_whole = !s.end && s.error.empty() && v.size() < 10000;
+    return g_whole ? static_cast<float>(v.size()) / 10000 : 1.f;
+  });
+  if (!g_filter.none() && link(before_ - 8 - textW(F_SMALL, "Clear Filters"), r.y + 10, F_SMALL, "Clear Filters", acc(pal::cyan))) g_text.clear(), g_typed = 0, filter({});
   Table& t = g_table;
   const bool wide = r.w > 860, wider = r.w > 1100;
   t.cols = {{"", 2.2f}, {"Time", 9}, {"Source", 19}, {"Destination", 27}, {"Service", 10}, {wide ? "App" : "", wide ? 13.f : 0.f}, {"Action", 8}, {wider ? "Policy" : "", wider ? 16.f : 0.f}, {"Data", 8, 2}};
@@ -324,7 +337,7 @@ void flowsPage(const R& page) {
   net::Past& past = *live->past;
   past.wantNames();
   // Near the end of what is there, more is fetched.
-  const bool more = !g_flows || g_flows->list.size() * kRow < g_table.scroll.target + G.H + 1400;
+  const bool more = std::exchange(g_whole, false) || !g_flows || g_flows->list.size() * kRow < g_table.scroll.target + G.H + 1400;
   latest(g_flows, past.flows(g_filter, g_live, more));
   latest(g_stats[g_period], past.stats(g_period));
   const net::FlowStats& s = *g_stats[g_period];

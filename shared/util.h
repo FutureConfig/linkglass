@@ -37,6 +37,8 @@ std::string join(const std::vector<std::string>& v, std::string_view sep);
 /** "a, b and c" */
 std::string listOf(const std::vector<std::string>& v);
 std::string plural(long long n, const char* one, const char* many);
+/** Rows of cells as the text of a CSV file, so that a spreadsheet opens it as it is. */
+std::string csv(const std::vector<std::vector<std::string>>& rows);
 
 // ---- JSON: a parsed document, and views into it ----------------------------------------------
 class Json;
@@ -160,6 +162,8 @@ struct Wall {
   int year, month, day, hour, minute, second, weekday;
 };
 Wall wallOf(double unixTime);
+/** When the local day began that was `back` days before the one of this moment. */
+double midnight(double unixTime, int back = 0);
 /** "21:14" */
 std::string clockOf(double unixTime, bool seconds = false);
 /** "Today", "Yesterday", "Monday", "3 October" */

@@ -1,14 +1,14 @@
 #pragma once
-// What the console remembers: how much each client and app has used, and the list of flows. Pages say every frame
-// what they show, and only that is asked for, in small steps on threads of its own, so that a slow answer never
-// holds up the live picture.
+// What the console remembers: how much each client and app has used, the list of flows, its own log, and the
+// histories in record.h. Pages say every frame what they show, and only that is asked for, in small steps on
+// threads of its own, so that a slow answer never holds up the live picture.
 #include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
 
-#include "model.h"
+#include "record.h"
 
 namespace net {
 
@@ -122,6 +122,24 @@ class Past {
   std::shared_ptr<const Flows> flows(const FlowFilter& f, bool fresh, bool more);
   /** The last hour, day, week or month in figures. */
   std::shared_ptr<const FlowStats> stats(int period);
+  /** The console's own log. `fresh`: keep looking for new entries; `more`: go further back. */
+  std::shared_ptr<const ConsoleLog> log(const LogFilter& f, bool fresh, bool more);
+  /** What is in it, over as long as it reaches back. */
+  std::shared_ptr<const LogCounts> counts();
+  /** The values before and after a change, by the id its entry gives. */
+  std::shared_ptr<const AuditValues> audit(const std::string& id);
+  // Up to 90 days of how something was. The console keeps Wi-Fi figures of an access point for about 80.
+  std::shared_ptr<const AirHistory> air(const std::string& ap, int days);
+  std::shared_ptr<const ClientHistory> client(const std::string& mac, int days);
+  std::shared_ptr<const Sessions> sessions(const std::string& mac, int days);
+  std::shared_ptr<const WifiClients> wifiClients(int days);
+  std::shared_ptr<const ChannelChanges> channels();
+  std::shared_ptr<const LineUsage> lines();
+  std::shared_ptr<const PortHistory> plugs();
+  // How it is right now.
+  std::shared_ptr<const PathTimes> path(const std::string& client);
+  std::shared_ptr<const Ears> ears(const std::vector<std::string>& aps);
+  std::shared_ptr<const MacTable> macs(const std::string& device, const std::vector<int>& ports);
   /** "Netflix"; until the console has told its names, nothing. */
   std::string appName(int cat, int app) const;
   std::string catName(int cat) const;
@@ -166,14 +184,50 @@ class Past {
   struct StatsJob : Want {
     std::shared_ptr<const FlowStats> shown;
   };
+  struct LogJob : Want {
+    LogFilter filter;
+    std::vector<std::shared_ptr<const LogEntry>> list;
+    std::unordered_map<std::string, bool> ids;
+    double top = 0, back = 0;  // looked through from there down to here
+    bool fresh = false, more = false, end = false, begun = false;
+    double newer = 0;          // when to look for new ones
+    std::string error;
+    std::shared_ptr<const ConsoleLog> shown;
+  };
+  static constexpr double kForever = 1e12;  // for what never changes
+  struct KeptJob : Want {
+    double again = 60;
+    std::function<std::shared_ptr<const Kept>(Source&, const Kept&)> ask;
+    std::shared_ptr<const Kept> shown;
+  };
+  /** The history of that name, asked for again after so many seconds. `ask` gets what was known before, and runs on a thread. */
+  template <typename T>
+  std::shared_ptr<const T> keep(const std::string& name, double again, std::function<void(Source&, T&)> ask) {
+    std::lock_guard<std::mutex> lk(mu_);
+    KeptJob& j = kept_[name];
+    if (!j.shown) {
+      j.again = again, j.shown = std::make_shared<const T>();
+      j.ask = [ask = std::move(ask)](Source& s, const Kept& old) {
+        auto next = std::make_shared<T>(static_cast<const T&>(old));
+        ask(s, *next);
+        return std::shared_ptr<const Kept>(std::move(next));
+      };
+    }
+    seen(j);
+    return std::static_pointer_cast<const T>(j.shown);
+  }
+  void seen(KeptJob& j);
   void work();
   bool askUsage(std::unique_lock<std::mutex>& lk, double now);
   bool askFlows(std::unique_lock<std::mutex>& lk, double now);
   bool askStats(std::unique_lock<std::mutex>& lk, double now);
   bool askNames(std::unique_lock<std::mutex>& lk, double now);
+  bool askLog(std::unique_lock<std::mutex>& lk, double now);
+  bool askKept(std::unique_lock<std::mutex>& lk, double now);
   void plan(UsageJob& j);
   void show(UsageJob& j);
   void show(FlowJob& j);
+  void show(LogJob& j);
 
   Source& source_;
   std::function<void()> changed_;
@@ -184,6 +238,8 @@ class Past {
   bool coarse_[4] = {};  // for each range: this console stores even recent traffic in larger steps
   std::shared_ptr<FlowJob> flows_;
   StatsJob stats_[4];
+  std::vector<std::shared_ptr<LogJob>> logs_;  // the last few that were looked at
+  std::map<std::string, KeptJob> kept_;
   std::unordered_map<int, std::string> apps_, cats_;
   bool named_ = false;
   double namesWanted_ = 0, namesDue_ = 0;

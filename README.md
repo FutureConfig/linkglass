@@ -14,7 +14,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows11&logoColor=white" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/C%2B%2B23-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++23, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-about%203%20MB-00D5FF" alt="Single exe of about 3 MB">
+  <img src="https://img.shields.io/badge/single%20exe-about%204%20MB-00D5FF" alt="Single exe of about 4 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
@@ -46,7 +46,12 @@ open next to your work all day.
   sharing a channel, a client at the edge of the Wi-Fi.
 - **It remembers.** Which client connected, left or roamed, which device
   restarted, when the internet was down. What it can still find out about the time
-  it was closed is filled in when it opens.
+  it was closed is filled in when it opens. For anything older it asks the console,
+  which knows where a client was connected in the last 90 days, how busy the Wi-Fi was
+  in the last 60, and who changed which setting.
+- **It tells you when something breaks.** While it runs, Windows shows a notification
+  when the internet or a device goes down, a link gets slower or a threat was blocked.
+  You choose which.
 - **It shows where the traffic went.** Usage by client and app for as long as the
   console keeps it, up to 90 days, and the console's log of connections: who opened
   them, where they went, and which policy allowed or blocked them.
@@ -87,6 +92,14 @@ the way it was.
     <td align="center"><sub>Traffic history by client and app</sub></td>
   </tr>
   <tr>
+    <td width="50%"><img src="docs/screenshot-history.png" alt="The connection history of a phone: its signal over the last seven days, the access point it was connected to at each time, a list of its sessions, and on the right how it roamed during one of them"></td>
+    <td width="50%"><img src="docs/screenshot-wifi-history.png" alt="Wi-Fi history: the channel utilisation of every radio over the last seven days with the channel it was on, a list of clients with their retries, the signal between the access points, and the channel changes"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Connection and roaming history of a client</sub></td>
+    <td align="center"><sub>Wi-Fi history of every radio</sub></td>
+  </tr>
+  <tr>
     <td width="50%"><img src="docs/screenshot-blocked.png" alt="The Blocked page: how much was blocked for which reason, a list of the attempts, and on the right the details of one of them with buttons to exclude the address, suppress the signature or block the source"></td>
     <td width="50%"><img src="docs/screenshot-neighbours.png" alt="A table of the Wi-Fi networks nearby with their channel, width, manufacturer, security and signal, and the details of one of them on the right"></td>
   </tr>
@@ -101,6 +114,14 @@ the way it was.
   <tr>
     <td align="center"><sub>Zone matrix, policies and connection test</sub></td>
     <td align="center"><sub>Networks and their IP addresses</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshot-ports.png" alt="The Ports page: a table of the active ports of the gateway and all switches with the connected device, network, link speed, PoE power, traffic and errors"></td>
+    <td width="50%"><img src="docs/screenshot-audit.png" alt="The audit: a list of who changed which setting, with the values before and after, and on the right how often each admin and setting appears"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>The ports of all devices in one table</sub></td>
+    <td align="center"><sub>Audit: who changed what, before and after</sub></td>
   </tr>
 </table>
 
@@ -145,15 +166,18 @@ panels left empty.
   look.
 - **A device**: a gateway or switch with its front panel, coloured by speed,
   network, PoE or traffic. Pick one port or hold Ctrl for several, and the graph
-  and the details follow. SFP modules have a list of their own, with the type and, for
+  and the details follow, with the MAC addresses behind the port and what was plugged
+  in there before. SFP modules have a list of their own, with the type and, for
   optical ones, transmit and receive power, temperature, bias current and voltage. An
   access point shows its radios, their channel utilisation and its clients. You can
   restart the device or power-cycle a PoE port from here.
 - **Clients**: everything that is connected, what left in the last day, and what is
   blocked. Filter by any part of a name, address, manufacturer or location. Each
-  client has its traffic, live or for up to 30 days, its top apps, its network path,
-  its signal and its events. You can rename it, give it a fixed IP, reconnect it if it
-  is on Wi-Fi, and block it from the network or only from the internet.
+  client has its traffic, live or for up to 30 days, its top apps, how long it was on
+  each access point, its network path with the latency of every hop, and its events.
+  Its connection history goes back up to 90 days: every session with signal, roaming
+  and traffic. You can rename it, give it a fixed IP, reconnect it if it is on Wi-Fi,
+  and block it from the network or only from the internet.
 - **Wi-Fi**: your channels and the neighbouring ones in one picture, with advice on
   where there is more room; channel utilisation for every radio; the weakest
   signals; failed connection attempts; and a switch for each Wi-Fi network. A second
@@ -161,9 +185,16 @@ panels left empty.
   channel, manufacturer, security and signal. Mark the ones you know, and new ones
   stand out. The third tab has the utilisation and interference measured on every
   channel, and starts a new scan: a quick one of one band, or a full one, which
-  disconnects the access point's clients for 5 to 10 minutes.
+  disconnects the access point's clients for 5 to 10 minutes. The History tab shows
+  utilisation, retries, signal and traffic of every radio for up to 60 days together
+  with the channels it was on, how well the access points hear each other, and every
+  channel change.
+- **Ports**: the ports of all switches in one table, the spanning tree with its root
+  bridge and a warning when every switch has the same priority, and a list of what was
+  plugged in and unplugged.
 - **Networks**: VLANs, address ranges and a map of every IP address: in use,
-  offline, free or reserved.
+  offline, free or reserved. The other two tabs have the DHCP leases, with the time
+  each one expires, and the gateway's routing table.
 - **Firewall**: which zone can reach which, every policy in the order it is
   evaluated, policies that can never match, and a connection test that says which
   policy would decide. No traffic is sent for that; it goes by the policies. Custom
@@ -175,8 +206,10 @@ panels left empty.
   block without flow logging are listed as well, because their traffic is missing from
   the log. The Rules tab has everything that blocks in one table: policies, blocked
   clients, intrusion prevention, region blocking and content filters.
-- **Events**: everything that happened, by day, including the changes you made from
-  here, with filters.
+- **Logs**: Events has everything Linkglass noticed itself, by day, including the
+  changes you made from here. System Log is the console's own log, which you can search
+  and filter by severity, type and client. Audit lists who changed a setting, when and
+  from which address, with the value before and after.
 - **Flows**: the connections the console has logged, new ones as they come in. Each
   has its source and destination, the app, the policy that allowed or blocked it,
   its risk and the amount of data. Filter by name, address, domain, client, country,
@@ -184,18 +217,22 @@ panels left empty.
   month. You can block the address, domain, app or country of a flow, for one client
   or all of them, at any time or only at certain hours.
 - **Traffic**: usage over 24 hours, 7, 30 or 90 days, for everybody or one client,
-  with the share of each app.
+  with the share of each app. Data Usage adds up each internet connection by day and
+  month.
+
+Every table can be saved as a CSV file, with the button at its top right.
 
 **Ctrl+K** finds any device, client, port, network or address from anywhere.
-**Ctrl+F** goes to the filter on a page that has one, **Ctrl+1** to **Ctrl+9** open
+**Ctrl+F** goes to the filter on a page that has one, **Ctrl+1** to **Ctrl+0** open
 the pages, and **Esc** goes back.
 
 ## How it talks to your console
 
 - **Reading and changing are kept apart.** Everything you see comes through
   `HttpsReader` in [`shared/http.cpp`](shared/http.cpp). It sends `GET`, and a `POST`
-  to one address: the search in the log of flows, whose filter has to go in the
-  body. Changes go through `HttpsWriter`, and only
+  to four addresses that only look something up but want the filter in the body: the
+  log of flows, the system log, its totals, and the MAC addresses behind a port.
+  Changes go through `HttpsWriter`, and only
   [`src/change.cpp`](src/change.cpp) sends any.
 - **You confirm every change.** The app is read-only until you allow changes, which
   you can do in Settings or when you make the first one. Another console starts out
@@ -236,7 +273,8 @@ the pages, and **Esc** goes back.
   only sent to the console with the remembered certificate.
 - **Secrets are left alone.** Some of the console's answers have Wi-Fi passwords and
   device keys in them. The app skips those fields and never stores an answer, so it
-  can't show, keep or log them.
+  can't show, keep or log them. When a password was changed, the audit says so and
+  leaves out both values.
 - **What it reads is the same data the web interface uses**, which goes further than
   UniFi's published API. That part is undocumented and can change with a UniFi
   update. If something is missing after one, the panel concerned says so and the
@@ -244,11 +282,15 @@ the pages, and **Esc** goes back.
 
 What it keeps, in `%LOCALAPPDATA%\Linkglass`: `settings.json` with the console's
 name and address, its certificate's fingerprint, the encrypted key, whether changes
-are allowed and how you left the window; one `events-….jsonl` for each console with
+are allowed, which notifications you want and how you left the window; one `events-….jsonl` for each console with
 what happened in the last 30 days and how fast each cable ran, as text; one
 `around-….json` for each console with the hardware addresses of the neighbouring
 Wi-Fi networks, when each was first heard and which ones you marked as known; and a
 small log of the app's own errors. Delete any of them to start that one afresh.
+
+Windows only shows notifications from an app it can name. So the first one also puts an
+`icon.png` in that folder, and the app's name and icon in the registry under
+`HKEY_CURRENT_USER\Software\Classes\AppUserModelId\FutureConfig.Linkglass`.
 
 ## Pictures you can share
 
@@ -289,6 +331,7 @@ No third-party code: only what comes with Windows and its SDK.
 | `src/read.cpp`, `src/model.h` | From the console's answers to a picture of the network |
 | `src/live.*` | Asks the console, each part as often as it changes; keeps the last hours; notices what happened |
 | `src/past.*` | Usage by client and app, and the log of flows, fetched as far back as a page needs them |
+| `src/record.*` | The other histories the console keeps: Wi-Fi, connections, ports, data usage, its log and the audit |
 | `src/change.*` | Everything that changes something: what it is called, what it affects, what is sent, and whether it worked |
 | `src/rules.*` | Reads the firewall the way the gateway does, for the connection test |
 | `src/blocks.*` | What was blocked and by what, and the policy or exclusion that would change that |
@@ -296,7 +339,7 @@ No third-party code: only what comes with Windows and its SDK.
 | `src/health.*` | What is worth a look |
 | `src/mask.cpp` | The stand-ins behind `--mask` |
 | `src/demo.cpp` | The invented house behind `--demo`: it answers like a console, so all the rest runs as usual |
-| `src/pages/` | One file for each page, plus the frame around them (`chrome`), the first connection (`connect`) and shared pieces (`parts`) |
+| `src/pages/` | One file for each page or tab, plus the frame around them (`chrome`), the first connection (`connect`), shared pieces (`parts`, `trends`), notifications (`notify`) and CSV files (`export`) |
 | `src/main.cpp` | The window, the drawing thread and the settings |
 | `src/version.h` | The app's name and version |
 | `tests/tests.cpp` | Everything that works without a window |

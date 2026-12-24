@@ -44,6 +44,20 @@ bool secret(std::string_view key) {
     if (key.find(s) != std::string_view::npos) return true;
   return false;
 }
+/** The parts of a log entry that are figures and fixed words, though they come as names. */
+bool plain(std::string_view parameter) {
+  static const std::unordered_set<std::string_view> known = {"CHANNEL", "PREVIOUS_CHANNEL", "CHANNEL_WIDTH", "PREVIOUS_CHANNEL_WIDTH", "RADIO_BAND", "PREVIOUS_RADIO_BAND", "SIGNAL_STRENGTH", "PREVIOUS_SIGNAL_STRENGTH", "AVG_UTILIZATION", "AVG_INTERFERENCE", "WIFI_STATS", "DURATION", "DATA_UP", "DATA_DOWN", "CONNECTION_SPEED", "COUNT", "PLATFORM", "VERSION", "PREVIOUS_VERSION", "WAN_ID", "FAILOVER_WAN_ID"};
+  return known.count(parameter) != 0;
+}
+/** "192.168.4.0/24" and nothing else. */
+bool onlyAddress(std::string_view v) {
+  int o[4];
+  size_t n = v.empty() || !digit(v[0]) ? 0 : ip4At(v, 0, o);
+  if (!n) return v == "::/0";
+  if (n < v.size() && v[n] == '/')
+    for (n++; n < v.size() && digit(v[n]);) n++;
+  return n == v.size();
+}
 /** Names that say nothing about anybody: they come with the equipment. */
 bool generic(std::string_view v) {
   static const std::unordered_set<std::string_view> known = {"", "Default", "Internal", "External", "Gateway", "Vpn", "Hotspot", "Dmz", "WAN", "WAN2", "LAN", "wan", "wan2", "lan", "CPU", "Local", "PHY"};
@@ -67,7 +81,7 @@ class Masked : public Source {
   fc::HttpReply get(const std::string& path, int ms) override {
     return rewritten(inner_->get(unmasked(path), ms), path.find("/models") != std::string::npos || path.find("/dpi/") != std::string::npos ? Same : Change);
   }
-  fc::HttpReply ask(const std::string& path, const std::string& body, int ms) override { return rewritten(inner_->ask(path, unmasked(body), ms), Change); }
+  fc::HttpReply ask(const std::string& path, const std::string& body, int ms) override { return rewritten(inner_->ask(path, unmasked(body), ms), path.ends_with("system-log/count") ? Same : Change); }  // kinds of events, and how many
   /** The names in it would be the stand-ins, so nothing goes through. */
   fc::HttpReply send(fc::HttpsWriter::Method, const std::string&, const std::string&) override {
     fc::HttpReply no;
@@ -81,7 +95,7 @@ class Masked : public Source {
   std::string unmasked(std::string real) {
     std::lock_guard<std::mutex> lk(mu_);
     for (size_t p = 0; p < real.size(); p++)
-      if (macAt(real, p))
+      if (macAt(real, p) || (p > 2 && real.compare(p - 3, 3, "%27") == 0 && macAt(std::string_view(real).substr(p), 0)))  // the 7 of a quotation mark isn't part of it
         if (auto it = realMac_.find(real.substr(p, 17)); it != realMac_.end()) real.replace(p, 17, it->second);
     if (const size_t p = real.find("_region\":[\""); p != std::string::npos)
       for (auto& [is, stand] : region_)
@@ -113,9 +127,23 @@ class Masked : public Source {
       const bool threat = (mode == Rule && v["type"].view() == "INTRUSION_PREVENTION") || v["policy_type"].view() == "INTRUSION_PREVENTION";
       const Mode inside = threat ? Same : mode != Change ? mode : v["predefined"].flag() ? Rule : !v["zone_key"].view().empty() || key == "temperatures" ? Same : Change;
       const bool end = key == "source" || key == "destination";  // of a flow: its id can be the domain
+      const bool entry = !v["message_raw"].view().empty();  // of the console's log: the same with the names left out, which come after it
       o.obj(key);
+      if (key == "parameters") {
+        for (fc::Json c : v) {
+          const std::string_view n = c["name"].view();
+          if (!plain(c.key()) && !(c.key() == "PORT" && n.size() < 4 && std::all_of(n.begin(), n.end(), digit))) {
+            write(o, c.key(), c, Change);
+            continue;
+          }
+          o.obj(c.key());
+          for (fc::Json x : c) write(o, x.key(), x, x.key() == "name" ? Same : Change);  // next to a speed is the address of whom it is about
+          o.end();
+        }
+        return void(o.end());
+      }
       for (fc::Json c : v)
-        if (!secret(c.key()) && !(end && c.key() == "id")) write(o, key.find("_by_region") != std::string_view::npos ? region(c.key()) : addresses(c.key()), c, !c.isObj() && !c.isArr() ? inside : mode == Same ? Same : Change);
+        if (!secret(c.key()) && !(end && c.key() == "id") && !(entry && (c.key() == "title" || c.key() == "message"))) write(o, key.find("_by_region") != std::string_view::npos ? region(c.key()) : addresses(c.key()), c, !c.isObj() && !c.isArr() ? inside : mode == Same ? Same : Change);
       o.end();
     } else if (v.isArr()) {
       o.arr(key);
@@ -147,7 +175,7 @@ class Masked : public Source {
   }
 
   std::string word(std::string_view key, std::string_view v) {
-    static const std::unordered_set<std::string_view> names = {"name", "client_name", "device_name", "host_name", "domains", "web_domains", "allow_list", "block_list", "allowed_sites", "blocked_sites", "destination", "zone_name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "connection_network_name", "last_uplink_name", "uplink_device_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "note", "last_1x_identity", "wan_username"};
+    static const std::unordered_set<std::string_view> names = {"name", "client_name", "device_name", "host_name", "domains", "web_domains", "allow_list", "block_list", "allowed_sites", "blocked_sites", "destination", "zone_name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "connection_network_name", "last_uplink_name", "uplink_device_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "note", "last_1x_identity", "wan_username", "mostCommonIspName", "source_name", "display_property_value", "old_value", "new_value", "collection_key_value", "collection_key_value_reference_name", "old_value_reference_name", "new_value_reference_name"};
     if (key == "message") return "";
     if (key == "region" || key == "regions" || key == "mostFrequentRegion") return region(v);
     if (key == "countries") {  // "NL,PT"
@@ -156,9 +184,11 @@ class Masked : public Source {
       return all;
     }
     if (key == "policy_name") return rule(v);
-    if (key == "description" && v == kMade) return std::string(v);
+    if (key == "description" && (v == kMade || fc::startsWith(v, "WAN_DEFAULT_GATEWAY"))) return std::string(v);
+    if (v == "::/0") return "::/0";
+    if ((key == "old_value" || key == "new_value") && !v.empty() && std::all_of(v.begin(), v.end(), digit)) return std::string(v);
     const std::string s = addresses(v);
-    if (!names.count(key) || generic(v)) return s;
+    if (!names.count(key) || generic(v) || onlyAddress(v) || v == bandName(Band::G2) || v == bandName(Band::G5) || v == bandName(Band::G6)) return s;
     if (const std::string own = ours(v); !own.empty()) return own;
     return s == v || wordy(v) ? standIn(std::string(v)) : s;
   }

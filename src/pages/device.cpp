@@ -193,8 +193,18 @@ bool faint(const net::Port& p) { return p.up && p.module->rx < (p.speed >= 10000
 constexpr double kHotModule = 75;
 /** Whether a module measures anything. Copper ones and DAC cables mostly don't. */
 bool measures(const net::Port& p) { return p.module && (p.module->tx || p.module->rx || p.module->temp || p.module->bias || p.module->volts); }
+Rows moduleRows(const net::Device& d, const std::vector<const net::Port*>& v) {
+  Rows o = {{"Device", "Port", "Connected Device", "Module", "Type", "Serial Number", "Link Speed (Mbps)", "TX Power (dBm)", "RX Power (dBm)", "Temperature (\xC2\xB0""C)", "Bias Current (mA)", "Voltage (V)", "Fault", "Signal Lost", "Errors (Last Hour)", "Link Drops"}};
+  auto figure = [](double x) { return x ? plain(x) : ""; };
+  for (const net::Port* p : v) {
+    const net::Module& m = *p->module;
+    const bool lit = p->up && d.online();
+    o.push_back({d.name, std::to_string(p->idx), lit ? plugged(d, p->idx).name : "", m.name, m.type, m.serial, lit ? std::to_string(p->speed) : "", figure(m.tx), figure(m.rx), figure(m.temp), figure(m.bias), figure(m.volts), m.fault ? "Yes" : "", m.lost ? "Yes" : "", std::to_string(p->risen), std::to_string(p->linkDowns)});
+  }
+  return o;
+}
 /** What is in the SFP ports, and what it reports. Where nothing does, the links they make have to tell how they are doing. */
-void moduleList(const R& r, const net::Device& d) {
+void moduleList(const R& r, const net::Device& d, float right, float cy) {
   enum { Idx, Who, Name, Type, Tx, Rx, Heat, Bias, Volts, Serial, Speed, Errors, Drops };
   static const Column all[] = {{"Port", 8}, {"Connected Device", 20}, {"Module", 25}, {"Type", 14}, {"TX Power", 12, 2, true}, {"RX Power", 12, 2, true}, {"Temperature", 13, 2, true}, {"Bias Current", 13, 2, true}, {"Voltage", 10, 2, true},
                                {"Serial Number", 18}, {"Speed", 13}, {"Errors", 10, 2, true}, {"Link Drops", 11, 2, true}};
@@ -222,6 +232,7 @@ void moduleList(const R& r, const net::Device& d) {
                    : by == Serial ? compareText(x.serial, y.serial) : by == Speed ? (a->up ? a->speed : 0) - (b->up ? b->speed : 0) : by == Errors ? static_cast<double>(a->risen - b->risen) : by == Drops ? a->linkDowns - b->linkDowns : a->idx - b->idx;
     return t.desc ? k > 0 : k < 0;
   });
+  exportButton(right, cy, "sfp modules " + d.name, [&] { return moduleRows(d, v); });
   bool more = false;
   for (const Click& c : in.clicks) more |= c.more;
   const int row = t.rows({r.x, r.y + 25, r.w, r.h - 25}, static_cast<int>(v.size()), 23, -1, [&](int i, const R& row0, bool hov) {
@@ -279,12 +290,12 @@ void portList(const R& r, const net::Device& d) {
   const auto modules = std::count_if(d.ports.begin(), d.ports.end(), [](const net::Port& p) { return p.module.has_value(); }), sensors = std::count_if(d.ports.begin(), d.ports.end(), measures);
   if (modules) names.push_back("SFP");
   const int which = g_list < static_cast<int>(names.size()) ? g_list : 0;
-  const float w0 = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::teal), which == 2 ? "SFP MODULES" : which ? "ALL PORTS" : "ACTIVE PORTS"), sw = segmentedW(names);
+  const float w0 = text(r.x + 16, r.y + 10, F_CAPS, acc(pal::teal), which == 2 ? "SFP MODULES" : which ? "ALL PORTS" : "ACTIVE PORTS"), sw = segmentedW(names) + 32;
   const char* const note = which < 2 ? "Live traffic. Errors are for the last hour." : !sensors ? "These modules have no optical readings. Errors are for the last hour." : sensors < modules ? "Copper modules and DAC cables have no optical readings." : "Readings from the modules' own sensors.";
   text(r.x + 25 + w0, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, note, r.w - w0 - sw - 50));
   const int hit = segmented(r.r() - 12 - sw, r.y + 5, names, which);
   if (hit >= 0) g_list = hit, dirty(2);
-  if (which == 2) return moduleList({r.x + 8, r.y + 34, r.w - 12, r.h - 41}, d);
+  if (which == 2) return moduleList({r.x + 8, r.y + 34, r.w - 12, r.h - 41}, d, r.r() - 10, r.y + 18);
 
   std::vector<const net::Port*> v;
   for (const net::Port& p : d.ports)
@@ -312,6 +323,11 @@ void portList(const R& r, const net::Device& d) {
     }
     return t.desc ? k > 0 : k < 0;
   });
+  exportButton(r.r() - 10, r.y + 18, "ports " + d.name, [&] {
+    std::vector<PortAt> at;
+    for (const net::Port* p : v) at.push_back({&d, p});
+    return portRows(at);
+  });
   const R list{r.x + 8, r.y + 59, r.w - 12, r.h - 66};
   if (v.empty()) return empty(list, "No active ports", "");
   bool more = false;
@@ -325,9 +341,9 @@ void portList(const R& r, const net::Device& d) {
     const Color ink = on ? acc(pal::cyan) : col(lit ? pal::text : pal::dim);
     t.put(w, 0, std::to_string(p.idx), ink);
     t.put(w, 1, !p.on ? "Disabled" : lit ? what.name : p.name, what.quiet && !on ? col(pal::dim) : ink);
-    const net::Network* net = N->network(p.networkId);
+    const net::Network* net = what.wan ? nullptr : N->network(p.networkId);
     const R nc = t.cell(w, 2);
-    if (what.gear && p.tagged != net::Port::NoneOf) textC(nc.x + 8, nc.cy(), F_BODY, col(pal::text3), "All networks");
+    if (what.gear && !what.wan && p.tagged != net::Port::NoneOf) textC(nc.x + 8, nc.cy(), F_BODY, col(pal::text3), "All networks");
     else if (net) networkTag(nc.x + 8, nc.cy(), net, nc.w - 12);
     if (lit) {
       const int was = speedBefore(d, p.idx);
@@ -683,6 +699,11 @@ void onAir(const R& r, const net::Device& d) {
   });
   const R list{r.x + 8, r.y + 59, r.w - 12, r.h - 66};
   if (v.empty()) return empty(list, "No clients connected", "");
+  exportButton(r.r() - 10, r.y + 18, "clients " + d.name, [&] {
+    std::vector<std::string> macs;
+    for (const net::Client* c : v) macs.push_back(c->mac);
+    return clientRows(macs);
+  });
   const int hit = t.rows(list, static_cast<int>(v.size()), 23, -1, [&](int i, const R& row0, bool) {
     const net::Client& c = *v[i];
     const R w{row0.x, row0.y, row0.w - 12, row0.h};
@@ -735,6 +756,9 @@ void side(const R& r, const net::Device& d) {
     if (!g_picked.empty()) {
       const std::string title = portsName(g_picked);
       y = factPanel({r.x, y, r.w, 0}, title, pal::cyan, g_picked.size() == 1 ? plugged(d, *g_picked.begin()).name : "", portFacts(d), draw) + kGap;
+      const std::vector<int> ports(g_picked.begin(), g_picked.end());
+      if (d.kind == net::Kind::Switch && d.online()) y = macPanel({r.x, y, r.w, 0}, d, ports, draw) + kGap;
+      y = plugPanel({r.x, y, r.w, 0}, d, ports, draw) + kGap;
     }
     if (gate)
       if (const std::vector<Fact> f = lineFacts(); !f.empty()) y = factPanel({r.x, y, r.w, 0}, "INTERNET", pal::down, "", f, draw) + kGap;
@@ -748,6 +772,7 @@ void side(const R& r, const net::Device& d) {
   const float off = scroll(g_sideScroll, room, need + rest), y = parts(r.y - off, true);
   const R last{r.x, y, r.w, rest};
   panel(last, "RECENT EVENTS", pal::blue);
+  if (link(last.r() - 16 - textW(F_SMALL, "System Log"), last.y + 10, F_SMALL, "System Log", acc(pal::cyan))) showLog({.mac = d.mac});
   happenings({last.x + 8, last.y + 32, last.w - 12, last.h - 38}, nullptr, "device " + d.mac, [&](const net::Happening& h) {
     if (h.mac == d.mac || (gate && h.kind == net::Happening::Line)) return true;
     const net::Client* c = h.mac.empty() ? nullptr : N->client(h.mac);

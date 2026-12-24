@@ -2,6 +2,10 @@
 // that open over a page (Find, Settings, the one that asks before a change).
 #include "../app.h"
 
+#include <shellapi.h>
+
+#include <mutex>
+
 namespace app {
 
 namespace {
@@ -28,6 +32,8 @@ struct {
   float top = 0, high = 0;  // while there is such a form the box keeps its place, in a window of this height
 } g_confirm;
 double g_told = 0;  // the change whose result that box has shown
+std::mutex g_newsMu;
+std::vector<std::pair<std::string, int>> g_news;  // what else is to be said for a moment
 TextField g_find;
 int g_findAt = 0;
 Scroll g_findScroll, g_navScroll;
@@ -77,7 +83,8 @@ void goTo(const net::Check& c) {
     case net::Check::OnClient: go(Page::Clients, c.id); break;
     case net::Check::OnWifi: go(Page::Wifi); break;
     case net::Check::OnNetworks: go(Page::Networks); break;
-    case net::Check::OnEvents: go(Page::Events); break;
+    case net::Check::OnEvents: go(Page::Logs); break;
+    case net::Check::OnTree: go(Page::Ports, "tree"); break;
     default: break;
   }
 }
@@ -101,7 +108,7 @@ void sidebar(const R& r) {
   for (const net::Policy& p : N->policies) mine += !p.builtin;
   const float x = r.x + 10, w = r.w - 21, foot = 46;
   const R room{r.x, r.y + brandH, r.w - 1, r.h - brandH - foot};
-  const float need = 30 + 34 + 30.f * N->devices.size() + 34 + 150 + 34 + 90;
+  const float need = 30 + 34 + 30.f * N->devices.size() + 34 + 180 + 34 + 90;
   pushClip(room);
   float y = room.y - scroll(g_navScroll, room, need);
   auto row = [&](bool on) -> std::pair<R, bool> {
@@ -118,7 +125,7 @@ void sidebar(const R& r) {
     return {b, hov};
   };
   auto page = [&](Page p, const char* ico, const char* name, const std::string& count) {
-    const bool on = view().page == p;
+    const bool on = view().page == p || (p == Page::Clients && view().page == Page::History);
     const auto [b, hov] = row(on);
     icon(ico, b.x + 12, b.y + 7, 16, on ? acc(pal::cyan) : col(hov ? pal::text2 : pal::soft));
     textC(b.x + 38, b.cy(), F_BODY, col(on || hov ? pal::text : pal::text3), name);
@@ -158,11 +165,12 @@ void sidebar(const R& r) {
   head("NETWORK");
   page(Page::Clients, I_CLIENTS, "Clients", count(N->online));
   page(Page::Wifi, I_WIFI, "Wi-Fi", count(N->wlans.size()));
+  page(Page::Ports, I_PORTS, "Ports", "");
   page(Page::Networks, I_NETWORKS, "Networks", count(N->networks.size()));
   page(Page::Firewall, I_FIREWALL, "Firewall", count(mine));
   page(Page::Blocked, I_BLOCKED, "Blocked", "");
   head("HISTORY");
-  page(Page::Events, I_EVENTS, "Events", "");
+  page(Page::Logs, I_EVENTS, "Logs", "");
   page(Page::Flows, I_FLOWS, "Flows", "");
   page(Page::Traffic, I_TRAFFIC, "Traffic", "");
   popClip();
@@ -269,7 +277,8 @@ struct Hit {
   Color tint;
   View to;
   int port = 0;
-  std::string flows;  // what to look for in the log of flows
+  std::string flows;  // what to look for in the flows
+  std::string log;    // or in the console's log
 };
 /** 0 if some word is nowhere in it; more for a better place. */
 int match(const std::vector<std::string>& words, const std::string& name, const std::vector<std::string>& also) {
@@ -317,13 +326,20 @@ std::vector<Hit> search(const std::string& q) {
   if (!words.empty())
     for (const net::Policy& p : N->policies)
       if (!p.builtin && !p.name.empty()) add(match(words, p.name, {"firewall policy"}) - 2, {0, p.name, zoneName(*N, p.from.zoneId) + " to " + zoneName(*N, p.to.zoneId), "Policy", I_FIREWALL, col(pal::soft), {Page::Firewall, p.id}});
-  static const std::tuple<const char*, const char*, Page> pages[] = {{"Overview", I_OVERVIEW, Page::Overview}, {"Clients", I_CLIENTS, Page::Clients}, {"Wi-Fi", I_WIFI, Page::Wifi}, {"Networks", I_NETWORKS, Page::Networks}, {"Firewall", I_FIREWALL, Page::Firewall}, {"Blocked", I_BLOCKED, Page::Blocked}, {"Events", I_EVENTS, Page::Events}, {"Flows", I_FLOWS, Page::Flows}, {"Traffic", I_TRAFFIC, Page::Traffic}};
-  for (auto& [name, ico, p] : pages)
-    if (!words.empty()) add(match(words, name, {}), {0, name, "", "Page", ico, col(pal::text2), {p}});
+  struct Place {
+    const char *name, *also, *ico;
+    View to;
+  };
+  static const Place pages[] = {{"Overview", "", I_OVERVIEW, {Page::Overview}}, {"Clients", "", I_CLIENTS, {Page::Clients}}, {"Wi-Fi", "channels", I_WIFI, {Page::Wifi}}, {"Wi-Fi History", "channel changes signal utilisation retries", I_WIFI, {Page::Wifi, "history"}}, {"Ports", "", I_PORTS, {Page::Ports, "ports"}}, {"Spanning Tree", "stp root bridge", I_PORTS, {Page::Ports, "tree"}}, {"Port History", "connected disconnected", I_PORTS, {Page::Ports, "history"}},
+                                {"Networks", "", I_NETWORKS, {Page::Networks}}, {"DHCP Leases", "ip addresses", I_NETWORKS, {Page::Networks, "leases"}}, {"Routes", "routing table", I_NETWORKS, {Page::Networks, "routes"}}, {"Firewall", "", I_FIREWALL, {Page::Firewall}}, {"Blocked", "", I_BLOCKED, {Page::Blocked}},
+                                {"Events", "logs", I_EVENTS, {Page::Logs, "events"}}, {"System Log", "", I_EVENTS, {Page::Logs, "system"}}, {"Audit", "logs admin changes settings", I_EVENTS, {Page::Logs, "audit"}}, {"Flows", "", I_FLOWS, {Page::Flows}}, {"Traffic", "", I_TRAFFIC, {Page::Traffic}}, {"Data Usage", "internet month traffic", I_TRAFFIC, {Page::Traffic, "usage"}}};
+  for (const Place& p : pages)
+    if (!words.empty()) add(match(words, p.name, {p.also}), {0, p.name, "", "Page", p.ico, col(pal::text2), p.to});
   std::stable_sort(v.begin(), v.end(), [](const Hit& a, const Hit& b) { return a.score > b.score; });
   if (v.size() > 60) v.resize(60);
   // An address or a domain out there is in no list here, but it may be in the log.
   if (const std::string s = fc::trim(q); s.size() > 2) v.push_back({0, "Flows matching \xE2\x80\x9C" + s + "\xE2\x80\x9D", "", "Flows", I_FLOWS, col(pal::text2), {Page::Flows}, 0, s});
+  if (const std::string s = fc::trim(q); s.size() > 2) v.push_back({0, "System log entries matching \xE2\x80\x9C" + s + "\xE2\x80\x9D", "", "System Log", I_EVENTS, col(pal::text2), {Page::Logs}, 0, "", s});
   return v;
 }
 
@@ -378,6 +394,7 @@ void findOver() {
     const Hit h = hits[g_findAt];
     g_over = Over::None;
     if (!h.flows.empty()) return showFlows({.text = h.flows});
+    if (!h.log.empty()) return showLog({.text = h.log});
     if (h.port) selectPort(h.to.id, h.port);
     go(h.to.page, h.to.id);
     return;
@@ -536,8 +553,13 @@ void notice() {
   static std::vector<Note> notes;
   static double last = 0;
   const auto c = live ? live->changing() : nullptr;
-  if (!c) return notes.clear();
-  if (c->at != last) {
+  {
+    static double count = 0;
+    std::lock_guard<std::mutex> lk(g_newsMu);
+    for (auto& [text, how] : g_news) notes.push_back({count -= 1, false, how, std::move(text), how ? 12. : 5.});
+    g_news.clear();
+  }
+  if (c && c->at != last) {
     last = c->at;
     std::erase_if(notes, [](const Note& x) { return x.under; });  // that one has come further
     // What was done, and what the console said about it: a warning can come with a change that was made.
@@ -569,7 +591,7 @@ void notice() {
 
 // ---- Settings --------------------------------------------------------------------------------------------------
 void settingsOver() {
-  const float w = 560, h = N->demo ? 420.f : 514.f;
+  const float w = 560, h = N->demo ? 378.f : 570.f;
   const R box{(G.W - w) / 2, std::max(20.f, (G.H - h) / 2 - 20), w, h};
   shadow(box, 14, 30, 0.9f);
   card(box, 14, col(pal::panel), col(0x2A3348));
@@ -615,14 +637,28 @@ void settingsOver() {
     if (checkbox(vx, y + 1, "Allow Changes", cfg.changes)) cfg.changes = !cfg.changes, saveSettings(), dirty(2);
     y += 39 + para({vx + 25, y + 22, rw - 25, 40}, F_SMALL, col(pal::dim), "Restart devices, scan channels, block or rename clients, set fixed IPs, allow or block traffic, and enable or disable Wi-Fi networks and firewall policies.", 17);
   }
-  line("Shortcuts");
-  static const std::pair<const char*, const char*> keys[] = {{"Ctrl K", "Search"}, {"Esc", "Back"}, {"F5", "Refresh"}, {"Ctrl 1 to 9", "Open a page"}};
-  for (auto& [k, what] : keys) {
-    text(vx, y, F_BODY, col(pal::text2), k);
-    text(vx + 90, y, F_BODY, col(pal::dim), what);
-    y += 21;
+  if (!N->demo) {
+    line("Notifications");
+    static constexpr std::pair<const char*, int> kinds[] = {{"Internet", TELL_INTERNET}, {"Devices", TELL_DEVICES}, {"Link Speed", TELL_LINKS}, {"Threats", TELL_THREATS}, {"New Clients", TELL_CLIENTS}};
+    for (int i = 0; i < 5; i++)
+      if (checkbox(vx + i % 3 * 128, y + 1 + i / 3 * 25, kinds[i].first, cfg.tell & kinds[i].second)) cfg.tell ^= kinds[i].second, saveSettings(), dirty(2);
+    y += 52;
+    const int off = cfg.tell ? notificationsOff() : 0;
+    const float tw = text(vx, y, F_SMALL, off ? acc(pal::warn) : col(pal::dim), off == 1 ? "Notifications for " APP_NAME " are turned off in Windows." : off ? "Notifications are turned off in Windows." : "Shown by Windows while " APP_NAME " is running.");
+    if (off ? link(vx + tw + 12, y, F_SMALL, "Windows Settings", acc(pal::cyan)) : link(vx + tw + 12, y, F_SMALL, "Send Test", acc(pal::cyan))) {
+      if (off) ShellExecuteW(nullptr, L"open", L"ms-settings:notifications", nullptr, nullptr, SW_SHOWNORMAL);
+      else notifyTest();
+    }
+    y += 36;
   }
-  y += 14;
+  line("Shortcuts");
+  static const std::pair<const char*, const char*> keys[] = {{"Ctrl K", "Search"}, {"F5", "Refresh"}, {"Esc", "Back"}, {"Ctrl 1 to 0", "Open a page"}};
+  for (int i = 0; i < 4; i++) {
+    const float kx = vx + i % 2 * 160;
+    text(kx, y + i / 2 * 21, F_BODY, col(pal::text2), keys[i].first);
+    text(kx + (i % 2 ? 90 : 62), y + i / 2 * 21, F_BODY, col(pal::dim), keys[i].second);
+  }
+  y += 56;
   line("About");
   text(vx, y, F_BODY, col(pal::text), APP_NAME " " APP_VERSION ", open source under the MIT licence");
   y += 24;
@@ -633,6 +669,13 @@ void settingsOver() {
 }
 }  // namespace
 
+void announce(const std::string& text, int how) {
+  {
+    std::lock_guard<std::mutex> lk(g_newsMu);
+    g_news.push_back({text, how});
+  }
+  poke();
+}
 static void open(Over o) { g_over = o, g_fresh = true, dirty(2); }
 void openFind() {
   g_find.clear();

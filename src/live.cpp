@@ -8,7 +8,8 @@ class Console : public Source {
   Console(const std::string& host, int port, const std::string& cert, const std::string& key) : host_(host), reader_(host, port), writer_(host, port) {
     reader_.pin(cert), writer_.pin(cert);
     reader_.secret("X-API-KEY", key), writer_.secret("X-API-KEY", key);
-    reader_.questions({"/proxy/network/v2/api/site/default/traffic-flows"});
+    const std::string site = "/proxy/network/v2/api/site/default/";
+    reader_.questions({site + "traffic-flows", site + "system-log/all", site + "system-log/count", site + "ports/mac-tables"});
   }
   fc::HttpReply get(const std::string& path, int timeoutMs) override {
     return twice([&] { return reader_.get(path, timeoutMs); });
@@ -145,6 +146,8 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
       {"exclusions", fixed(A + "get/setting/ips_suppression"), 60, 60, read::exclusions, false, true},
       {"regions", fixed(A + "get/setting/usg_geo"), 60, 60, read::regions, false, true},
       {"filters", fixed(V + "content-filtering"), 60, 60, read::filters, false, true},
+      {"leases", fixed(V + "active-leases"), 30, 30, read::leases, false, true},
+      {"routes", fixed(V + "routes"), 60, 60, read::routes, false, true},
   };
 
   source_->prime(past_);
@@ -208,6 +211,10 @@ Link Live::link() const {
 std::shared_ptr<const std::vector<Happening>> Live::log() const {
   std::lock_guard<std::mutex> lk(mu_);
   return log_;
+}
+std::vector<Happening> Live::fresh() {
+  std::lock_guard<std::mutex> lk(mu_);
+  return std::exchange(fresh_, {});
 }
 double Live::beat() const {
   std::lock_guard<std::mutex> lk(mu_);
@@ -548,6 +555,7 @@ void Live::record(const Net& n, const std::string& part, double t) {
 void Live::note(Happening::Kind kind, int weight, const std::string& mac, const std::string& text, double t, int port, int was) {
   Happening h{t ? t : fc::unixNow(), kind, weight, mac, text, port, was};
   past_.log.push_back(h);
+  if (fresh_.size() < 100) fresh_.push_back(h);
   if (past_.log.size() > kLog) past_.log.erase(past_.log.begin(), past_.log.begin() + kLog / 10);
   log_ = std::make_shared<const std::vector<Happening>>(past_.log);
   if (!logFile_.empty()) fc::appendFile(logFile_, lineOf(h));

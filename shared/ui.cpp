@@ -519,8 +519,10 @@ void drawTip() {
   if (hint != g_hintShown) g_hintShown = hint, g_hintSince = now();
   if (lines.empty() && !hint.empty() && now() - g_hintSince > 0.45) lines.push_back({hint, col(pal::text2), F_SMALL});
   if (lines.empty()) return;
+  const float most = std::min(520.f, G.W - 34);  // a longer line goes on in the next
+  auto high = [&](const TipLine& l) { return textW(l.font, l.s) <= most ? 17 : para({0, 0, most, 0}, l.font, l.c, l.s, 17, false); };
   float w = 0, h = 14;
-  for (TipLine& l : lines) w = std::max(w, textW(l.font, l.s)), h += 17;
+  for (const TipLine& l : lines) w = std::max(w, std::min(most, textW(l.font, l.s))), h += high(l);
   w += 22;
   float x = in.mx + 16, y = in.my + 18;
   if (x + w > G.W - 6) x = std::max(6.f, in.mx - w - 10);
@@ -529,9 +531,10 @@ void drawTip() {
   shadow(r, 8, 12, 0.8f);
   card(r, 8, col(0x161B28, 0.985f), col(0x2A3348));
   float ty = r.y + 7;
-  for (TipLine& l : lines) {
-    textC(r.x + 11, ty + 8.5f, l.font, l.c, l.s);
-    ty += 17;
+  for (const TipLine& l : lines) {
+    if (textW(l.font, l.s) <= most) textC(r.x + 11, ty + 8.5f, l.font, l.c, l.s);
+    else para({r.x + 11, ty, most, 0}, l.font, l.c, l.s, 17);
+    ty += high(l);
   }
 }
 

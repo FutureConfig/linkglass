@@ -9,23 +9,10 @@ const std::string O = "/proxy/network/integration/v1/", V = "/proxy/network/v2/a
 constexpr double kHour = 3600, kDay = 86400, kEight = 8 * 3600;
 constexpr double kWanted = 3;       // seconds a page's interest lasts
 constexpr double kOldest = 31 * kDay;  // no console keeps flows for longer
-constexpr size_t kFlows = 10000;
+constexpr size_t kFlows = 10000, kEntries = 20000;
 
 std::string ms(double t) { return fc::fmt("%.0f", t * 1000); }
 double snap(double t, double step) { return std::floor(t / step + 0.5) * step; }
-/** When the local day began that was `back` days before today. */
-double midnight(double now, int back) {
-  const fc::Wall w = fc::wallOf(now);
-  const double t = std::floor(now) - w.hour * kHour - w.minute * 60 - w.second - back * kDay;
-  const int h = fc::wallOf(t + 1).hour;  // the clocks may have been changed since
-  return h == 23 ? t + kHour : h == 1 ? t - kHour : t;
-}
-std::string trouble(const fc::HttpReply& r) {
-  if (r.status == 404) return "This console doesn't provide this data";
-  if (r.status == 401 || r.status == 403) return "The API key has no access to this data";
-  if (r.ok()) return "The console gave no usable answer";
-  return r.status ? fc::fmt("The console returned error %d", r.status) : "The console isn't responding";
-}
 double later(int fails) { return std::min(60.0, std::pow(2.0, std::min(fails, 6))); }
 
 std::vector<Usage::App> appsFrom(fc::Json list) {
@@ -67,11 +54,11 @@ std::vector<Usage::Bar> cuts(Range r, double now, bool coarse) {
     for (int i = -3; i <= 1; i++) at.push_back(step + i * kEight);
   } else if (r == Range::Week && !coarse) {
     for (int d = 6; d >= 0; d--)
-      for (int h = 0; h < 24; h += 4) at.push_back(snap(midnight(now, d) + h * kHour, kHour));
-    at.push_back(snap(midnight(now, -1), kHour));
+      for (int h = 0; h < 24; h += 4) at.push_back(snap(fc::midnight(now, d) + h * kHour, kHour));
+    at.push_back(snap(fc::midnight(now, -1), kHour));
   } else {
     const int step = r == Range::Quarter ? 7 : 1, n = r == Range::Quarter ? 13 : r == Range::Month ? 30 : 7;
-    for (int i = n; i >= 0; i--) at.push_back(snap(midnight(now, i * step - 1), kEight));
+    for (int i = n; i >= 0; i--) at.push_back(snap(fc::midnight(now, i * step - 1), kEight));
   }
   std::vector<Usage::Bar> v;
   for (size_t i = 0; i + 1 < at.size() && at[i] < now; i++) v.push_back({at[i], at[i + 1]});
@@ -214,6 +201,12 @@ void Past::refresh() {
       j->filter = flows_->filter, j->seen = flows_->seen, j->shown = flows_->shown;
       return j;
     }();
+    for (auto& [k, j] : kept_)
+      if (j.again < kForever || !j.shown->at) j.due = 0, j.fails = 0;
+    for (auto& old : logs_) {
+      auto j = std::make_shared<LogJob>();
+      j->filter = old->filter, j->seen = old->seen, j->shown = old->shown, old = std::move(j);
+    }
     namesDue_ = 0;
   }
   wake_.notify_all();
@@ -225,6 +218,10 @@ bool Past::busy() const {
     if (j.flying && now - j.seen < kWanted) return true;
   for (const StatsJob& j : stats_)
     if (j.flying && now - j.seen < kWanted) return true;
+  for (auto& [k, j] : kept_)
+    if (j.flying && now - j.seen < kWanted) return true;
+  for (const auto& j : logs_)
+    if (j->flying && now - j->seen < kWanted) return true;
   return flows_ && flows_->flying;
 }
 
@@ -233,7 +230,7 @@ void Past::work() {
   std::unique_lock<std::mutex> lk(mu_);
   while (!stop_) {
     const double now = fc::nowSec();
-    if (askUsage(lk, now) || askNames(lk, now) || askFlows(lk, now) || askStats(lk, now)) {
+    if (askUsage(lk, now) || askNames(lk, now) || askFlows(lk, now) || askStats(lk, now) || askLog(lk, now) || askKept(lk, now)) {
       if (stop_) break;
       lk.unlock();
       if (changed_) changed_();
@@ -468,6 +465,130 @@ bool Past::askStats(std::unique_lock<std::mutex>& lk, double now) {
     j.due = fc::nowSec() + later(++j.fails);
   }
   j.shown = std::move(s);
+  return true;
+}
+
+// ---- the console's own log -------------------------------------------------------------------------------
+
+std::shared_ptr<const ConsoleLog> Past::log(const LogFilter& f, bool fresh, bool more) {
+  if (!f.routing && f.event.empty()) counts();  // says what else is in it
+  std::lock_guard<std::mutex> lk(mu_);
+  const double now = fc::nowSec();
+  auto it = std::find_if(logs_.begin(), logs_.end(), [&](const auto& j) { return j->filter == f; });
+  if (it == logs_.end()) {
+    if (logs_.size() >= 6) logs_.erase(std::min_element(logs_.begin(), logs_.end(), [](const auto& a, const auto& b) { return a->seen < b->seen; }));
+    logs_.push_back(std::make_shared<LogJob>());
+    it = logs_.end() - 1;
+    (*it)->filter = f;
+    show(**it);
+  }
+  LogJob& j = **it;
+  const bool ring = now - j.seen > kWanted || (more && !j.more) || (fresh && !j.fresh);
+  j.seen = now, j.fresh = fresh, j.more = more;
+  if (ring) wake_.notify_all();
+  return j.shown;
+}
+void Past::show(LogJob& j) {
+  static uint64_t version = 0;
+  auto l = std::make_shared<ConsoleLog>();
+  l->filter = j.filter, l->list = j.list, l->end = j.end, l->at = j.begun ? fc::unixNow() : 0, l->error = j.error, l->version = ++version;
+  j.shown = std::move(l);
+}
+bool Past::askLog(std::unique_lock<std::mutex>& lk, double now) {
+  constexpr double kReach = 120 * kDay, kAgain = 10;
+  std::shared_ptr<LogJob> j;
+  bool up = false;
+  for (const auto& x : logs_) {
+    if (now - x->seen > kWanted || x->flying || x->due > now) continue;
+    const bool newer = x->begun && x->fresh && now >= x->newer, older = !x->end && x->list.size() < kEntries && (!x->begun || x->more);
+    if ((newer || older) && (!j || x->seen > j->seen)) j = x, up = newer;
+  }
+  if (!j) return false;
+  // What policy-based routes do can fill most of the log. The console can't leave something out, so it is asked for
+  // everything else by name.
+  std::vector<std::string> events;
+  if (!j->filter.event.empty()) {
+    events.push_back(j->filter.event);
+  } else if (!j->filter.routing) {
+    const auto it = kept_.find("counts");
+    const auto c = it == kept_.end() ? nullptr : std::static_pointer_cast<const LogCounts>(it->second.shown);
+    if (!c || (!c->at && c->error.empty())) return false;
+    if (std::any_of(c->events.begin(), c->events.end(), [](const auto& e) { return routing(e.first); })) {
+      for (const auto& [name, n] : c->events)
+        if (!routing(name)) events.push_back(name);
+      if (events.empty()) events.push_back("DEVICE_UNREACHABLE");  // there is nothing else, and no names would mean all
+    }
+  }
+  // An entry can be of a kind that wasn't in the log before, so looking for new ones goes back a little.
+  const double t = fc::unixNow(), b = up || !j->begun ? t : j->back, a = up ? j->top - 300 : t - kReach;
+  const int page = j->begun ? 200 : 100;
+  const std::string query = logQuery(j->filter, events, a, b, page);
+  j->flying++;
+  lk.unlock();
+  fc::HttpReply r = source_.ask(V + "system-log/all", query, 30000);
+  const fc::JsonDoc doc(std::move(r.body));
+  const fc::Json list = doc.root()["data"];
+  const bool ok = r.ok() && doc.ok() && list.isArr() && !read::refused(doc);
+  std::vector<std::shared_ptr<const LogEntry>> got;
+  double last = b;
+  if (ok)
+    for (fc::Json e : list)
+      if (auto x = std::make_shared<const LogEntry>(read::entry(e)); x->t) last = std::min(last, x->t), got.push_back(std::move(x));
+  const bool full = !got.empty() && static_cast<int>(list.size()) >= page;
+  lk.lock();
+  j->flying--;
+  if (stop_ || std::find(logs_.begin(), logs_.end(), j) == logs_.end()) return true;
+  if (!ok) {
+    j->due = fc::nowSec() + later(++j->fails), j->error = trouble(r);
+    show(*j);
+    return true;
+  }
+  j->fails = 0, j->error.clear();
+  if (up && full && last > j->top) j->list.clear(), j->ids.clear(), j->end = false, j->back = last;  // too many came in between
+  const size_t before = j->list.size();
+  for (auto& e : got)
+    if (j->ids.emplace(e->id, true).second) j->list.push_back(std::move(e));
+  if (j->list.size() != before) std::stable_sort(j->list.begin(), j->list.end(), [](const auto& p, const auto& q) { return p->t > q->t; });
+  if (up || !j->begun) j->top = b, j->newer = fc::nowSec() + kAgain;
+  if (!up) {
+    j->more = false, j->end = !full;
+    j->back = j->list.size() == before ? last - 1 : last + 0.001;  // others may be from the same moment
+  }
+  j->begun = true;
+  show(*j);
+  return true;
+}
+
+// ---- the histories in record.h ---------------------------------------------------------------------------
+
+void Past::seen(KeptJob& j) {
+  const double now = fc::nowSec();
+  const bool idle = now - j.seen > kWanted;
+  j.seen = now;
+  if (idle) wake_.notify_all();
+  if (kept_.size() <= 200) return;  // what nobody has looked at for longest goes
+  const auto old = std::min_element(kept_.begin(), kept_.end(), [](const auto& a, const auto& b) { return a.second.seen < b.second.seen; });
+  if (!old->second.flying && now - old->second.seen > 60) kept_.erase(old);
+}
+bool Past::askKept(std::unique_lock<std::mutex>& lk, double now) {
+  auto next = kept_.end();
+  for (auto it = kept_.begin(); it != kept_.end(); ++it) {
+    const KeptJob& x = it->second;
+    if (now - x.seen <= kWanted && x.due <= now && !x.flying && (next == kept_.end() || x.due < next->second.due)) next = it;
+  }
+  if (next == kept_.end()) return false;
+  const std::string name = next->first;
+  const std::shared_ptr<const Kept> old = next->second.shown;
+  const auto ask = next->second.ask;
+  next->second.flying++;
+  lk.unlock();
+  const std::shared_ptr<const Kept> got = ask(source_, *old);
+  lk.lock();
+  const auto it = kept_.find(name);
+  if (stop_ || it == kept_.end()) return true;
+  KeptJob& j = it->second;
+  j.flying--, j.shown = got, j.fails = got->error.empty() ? 0 : j.fails + 1;
+  j.due = fc::nowSec() + (j.fails ? later(j.fails) : got->more ? 0 : j.again);
   return true;
 }
 

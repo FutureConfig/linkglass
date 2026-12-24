@@ -1950,6 +1950,591 @@ static void history() {
   }
 }
 
+/** What the console has kept: how its answers are read, the odd ones too. */
+static void records() {
+  printf("what the console has kept\n");
+  const std::string hall = "02:00:5e:10:00:05", loft = "02:00:5e:10:00:06", rack = "02:00:5e:10:00:03", phone = "02:00:5e:20:00:15";
+  const double t0 = 1766440800;  // a whole hour
+  auto reading = [](const std::string& text, const auto& take) {
+    const fc::JsonDoc d(text);
+    CHECK(d.ok());
+    take(d.root());
+  };
+  auto near_ = [](double a, double b) { return std::abs(a - b) < 0.01; };
+
+  {  // The air around an access point. A long time comes in two parts that meet, and a part can be said to be more than the whole.
+    auto part = [&](double from, int busy) {
+      std::string s = R"([{"siteId":"s","deviceMac":"02:00:5e:10:00:05","series":[)";
+      for (int i = 0; i < 2; i++)
+        s += (i ? "," : "") + fc::fmt(R"({"timestamp":%.0f,"duration":3600000,"byRadioBand":[{"radioBand":"na","distinctClientCount":%d,"rxBytes":1000,"txBytes":9000,"avgClientSatisfactionScore":90,"avgClientSignalDbm":-60.5,"avgWeakestClientSignalDbm":%d,)", (from + i * 3600) * 1000, i + 1, -70 - i) +
+             fc::fmt(R"("avgTotalCuPct":%d,"avgInterfCuPct":50,"wifiTxRetryPackets":10,"wifiTxAttemptPackets":%d},{"radioBand":"ng","distinctClientCount":0,"avgTotalCuPct":null},{"radioBand":"zz","avgTotalCuPct":99}]})", busy + i * 20, 100 * (i + 1));
+      return s + "]}]";
+    };
+    AirHistory h;
+    reading(part(t0, 40), [&](fc::Json j) { read::air(j, h); }), reading(part(t0 + 3600, 80), [&](fc::Json j) { read::air(j, h); });
+    const std::vector<AirPoint>&far_ = h.radios[Band::G5], &none = h.radios[Band::G2];
+    CHECK(h.radios.size() == 2 && far_.size() == 3 && far_[1].t == t0 + 3600 && far_[1].busy == 80 && far_[0].others == 40 && far_[1].others == 50 && far_[0].retries == 10 && far_[2].retries == 5 && far_[0].down == 9000 && far_[0].up == 1000);
+    CHECK(none.size() == 3 && none[0].busy < 0 && none[0].others < 0 && none[0].retries < 0 && none[0].experience < 0 && none[0].signal == 0);
+    const AirPoint all = average(far_), no = average(none), nothing = average({});
+    CHECK(near_(all.busy, 220 / 3.) && near_(all.others, 140 / 3.) && near_(all.retries, 7.5) && near_(all.signal, -60.5) && all.weakest == -71 && all.experience == 90 && all.down == 27000 && all.clients == 2 && all.span == 10800);
+    CHECK(no.busy < 0 && no.retries < 0 && no.signal == 0 && nothing.busy < 0 && nothing.span == 0);
+  }
+  {  // Where a client was. What it received is its download.
+    ClientHistory h;
+    reading(R"([{"clientId":"c","series":[{"timestamp":1766440800000,"duration":3600000,"byDevice":[{"deviceMac":"02:00:5E:10:00:06","durationMs":600000,"rxBytes":5,"txBytes":1,"wifiRxRetryPackets":3,"wifiRxAttemptPackets":100,"avgSatisfactionScore":97.5,"avgSignalDbm":-70,"byRadioBand":[{"radioBand":"ng","durationMs":100000,"mostCommonChannelDescriptor":"11:20"},{"radioBand":"na","durationMs":500000,"mostCommonChannelDescriptor":"149:80"}]},{"deviceMac":"02:00:5e:10:00:05","durationMs":1800000,"rxBytes":50,"txBytes":10,"avgSignalDbm":-50}]},)"
+            R"({"timestamp":1766444400000,"duration":3600000,"byDevice":[{"deviceMac":"02:00:5e:10:00:06","durationMs":99999999999,"avgSignalDbm":-60},{"deviceMac":""},{"deviceMac":"02:00:5e:10:00:03","durationMs":-5}]}]}])",
+            [&](fc::Json j) { read::client(j, h); });
+    CHECK(h.points.size() == 2 && h.points[0].parts.size() == 2 && h.points[0].parts[0].at == hall && h.points[0].parts[0].down == 50 && h.points[0].parts[0].retries < 0 && h.points[0].parts[0].band == Band::None);
+    const ClientPoint::Part& x = h.points[0].parts[1];
+    CHECK(x.at == loft && x.band == Band::G5 && x.channel == 149 && x.width == 80 && x.retries == 3 && x.experience == 97.5f && x.up == 1);
+    const auto p = h.places();  // never more than all of the time, and the signal by how long it was heard
+    CHECK(p.size() == 3 && p[0].at == loft && p[0].seconds == 4200 && near_(p[0].signal, (-70 * 600 - 60 * 3600) / 4200.) && p[1].at == hall && p[1].seconds == 1800 && p[2].at == rack && p[2].seconds == 0 && p[2].signal == 0);
+  }
+  {  // Its sessions. The gateway keeps a note of its own about each, which says nothing about where.
+    Sessions h;
+    reading(R"([{"mac":"m","assoc_time":1766440800,"duration":7200,"rx_bytes":10,"tx_bytes":90,"is_wired":false,"ap_mac":"02:00:5E:10:00:05","ip":"192.168.1.205","satisfaction_avg":94,"roaming_sessions":[{"start_time":1766444400,"duration":3600,"ap_mac":"02:00:5e:10:00:05","radio_band":"na","satisfaction_avg":-1},{"start_time":1766440800,"duration":3600,"ap_mac":"02:00:5e:10:00:06","radio_band":"ng","satisfaction_avg":90},{"start_time":1766440800}]},)"
+            R"({"mac":"m","assoc_time":1766460800,"duration":60,"is_wired":true,"sw_mac":"02:00:5e:10:00:03","sw_port":"7"},{"mac":"m","assoc_time":1766460800,"duration":60},{"mac":"m","ap_mac":"02:00:5e:10:00:05"},{"mac":"m","assoc_time":1766430800,"duration":-60,"ap_mac":"02:00:5e:10:00:05","satisfaction_avg":0}])",
+            [&](fc::Json j) { read::sessions(j, h); });
+    CHECK(h.list.size() == 3 && h.list[0].wired && h.list[0].at == rack && h.list[0].port == 7 && h.list[0].to == h.list[0].from + 60 && h.list[0].experience < 0);
+    CHECK(h.list[1].at == hall && h.list[1].down == 90 && h.list[1].up == 10 && h.list[1].experience == 94 && h.list[1].ip == "192.168.1.205" && h.list[1].stays.size() == 2 && h.list[1].stays[0].ap == loft && h.list[1].stays[0].band == Band::G2 && h.list[1].stays[1].band == Band::G5 && h.list[1].stays[1].experience < 0);
+    CHECK(h.list[2].to == h.list[2].from && h.list[2].experience < 0);
+  }
+  {  // How long the way takes: IPv4 before IPv6, and nothing that isn't there yet.
+    PathTimes h;
+    reading(R"({"hops":[{"mac":"02:00:5e:20:00:15"},{"mac":"02:00:5e:10:00:05","pathmon":{"targets":[{"type":"gateway","family":"ipv6","latencyUs":900,"state":"reachable"},{"type":"gateway","family":"ipv4","latencyUs":1500,"jitterUs":250,"state":"reachable"},{"type":"uplink","family":"ipv4","latencyUs":700,"state":"pending"},{"type":"uplink","family":"ipv6","latencyUs":600,"state":"reachable"}]}},{"mac":"02:00:5e:10:00:03","pathmon":{"targets":[{"type":"gateway","family":"ipv4","state":"reachable"}]}},{"name":"x"}],"isp":{}})", [&](fc::Json j) { read::path(j, h); });
+    CHECK(h.hops.size() == 3 && h.hop(hall)->gateway == 1.5 && h.hop(hall)->jitter == 0.25 && h.hop(hall)->next == 0.6 && h.hop(rack)->gateway < 0 && h.hop(phone)->next < 0 && !h.hop(loft));
+  }
+  {  // Who hears whom: the loudest of the last hour, not one from before.
+    Ears e;
+    reading(R"([{"band":"ng","mac":"02:00:5e:10:00:06","channel":11,"channel_width":20,"last_seen":1766440800,"signal":-61},{"band":"ng","mac":"02:00:5e:10:00:06","channel":11,"last_seen":1766440000,"signal":-57},{"band":"ng","mac":"02:00:5e:10:00:06","channel":1,"last_seen":1766400000,"signal":-40},{"band":"na","mac":"02:00:5e:10:00:05","signal":-1},{"band":"na","mac":"02:00:5e:10:00:06","signal":0}])", [&](fc::Json j) { read::ears(j, hall, e); });
+    CHECK(e.list.size() == 3 && e.find(hall, loft, Band::G2)->signal == -57 && !e.find(hall, loft, Band::G5) && !e.find(loft, hall, Band::G2));
+  }
+  {
+    WifiClients w;
+    reading(R"({"client_details":[{"band":"na","channel":36,"channel_width":80,"client":{"mac":"02:00:5E:20:00:15","hostname":"Sams-iPhone"},"last_ap_mac":"02:00:5e:10:00:05","roams_count":7,"satisfaction_avg":97,"signal_avg":-54,"standard":"WIFI_6E","total_traffic_percentage":12.5,"tx_retries_percentage":120},{"client":{}}]})", [&](fc::Json j) { read::wifiClients(j, w); });
+    CHECK(w.list.size() == 1 && w.list[0].mac == phone && w.list[0].name == "Sams-iPhone" && w.list[0].standard == "Wi-Fi 6E" && w.list[0].retries == 100 && w.list[0].share == 12.5f && w.list[0].roams == 7 && w.list[0].ap == hall && w.list[0].width == 80);
+  }
+  {  // What went over each line: steps of eight hours that begin at UTC's midnight, for the days of this PC's clock.
+    const double from = fc::midnight(t0, fc::wallOf(t0).day - 1), to = fc::midnight(from + 40 * 86400, fc::wallOf(from + 40 * 86400).day - 1);
+    LineUsage u;
+    std::string s = R"([{"series":[)";
+    int steps = 0;
+    for (double t = std::floor(from / 28800) * 28800; t < to; t += 28800, steps++)
+      s += (steps ? "," : "") + fc::fmt(R"({"timestamp":%.0f,"duration":28800000,"byNetworkGroup":[{"networkGroup":"WAN","rxBytes":300,"txBytes":100,"maxRxRateBps":%d,"maxTxRateBps":80,"avgLatencyMs":%d,"avgAvailabilityPct":99.5},{"networkGroup":""}%s]})", t * 1000, 800 + steps * 8, steps % 2 ? 10 : 0, steps > 80 ? R"(,{"networkGroup":"WAN2","rxBytes":7,"txBytes":0})" : "");
+    const LineUsage::Month month{2025, 12, from, to};
+    for (int twice = 0; twice < 2; twice++) reading(s + "]}]", [&](fc::Json j) { read::lines(j, month, u); });
+    CHECK(u.lines.size() == 2 && u.lines["WAN"].size() == 1 && u.lines["WAN2"].size() == 1);
+    const LineUsage::Month& m = u.lines["WAN"][0];
+    double down = 0;
+    bool ok = m.days.size() == 31 && m.days.front().from == from && m.days.back().to == to;
+    for (size_t i = 0; i < m.days.size(); i++) down += m.days[i].down, ok &= m.days[i].down >= 600 && m.days[i].down <= 1200 && m.days[i].latency == 10 && m.days[i].availability == 99.5f && (!i || m.days[i].from == m.days[i - 1].to);
+    CHECK(ok && down == m.down && m.down == steps * 300 && m.up == steps * 100 && m.days.back().topDown == 100 + steps - 1 && m.days[0].topUp == 10 && u.lines["WAN2"][0].since > from + 26 * 86400);
+  }
+  {
+    MacTable m;
+    reading(R"([{"mac":"02:00:5e:10:00:03","ports":[{"port_idx":2,"mac_table":[{"mac":"02:00:5E:20:00:15","vlan":1,"age":90},{"mac":"02:00:5e:10:00:05","vlan":1,"age":3}]},{"port_idx":3}]}])", [&](fc::Json j) { read::macs(j, m); });
+    CHECK(m.ports.size() == 2 && m.ports[2].size() == 2 && m.ports[2][0].mac == hall && m.ports[2][1].mac == phone && m.ports[2][1].age == 90 && m.ports[3].empty());
+  }
+
+  // The console's log. It leaves the names out of its sentences and says them next to it.
+  auto entryOf = [&](const char* event, const char* category, const char* title, const char* text, const std::string& with, const char* severity = "LOW") {
+    LogEntry e;
+    reading(fc::fmt(R"({"id":"x","timestamp":1766440860123,"event":"%s","category":"%s","severity":"%s","title_raw":"%s","message_raw":"%s","parameters":)", event, category, severity, title, text) + with + "}", [&](fc::Json j) { e = read::entry(j); });
+    return e;
+  };
+  auto fact = [](const LogEntry& e, const char* name) {
+    for (const auto& [k, v] : e.facts)
+      if (k == name) return v;
+    return std::string("-");
+  };
+  {
+    const LogEntry e = entryOf("CLIENT_ROAMED", "CLIENT_DEVICES", "WiFi Client Roamed", "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm.",
+                               R"({"CLIENT":{"id":"02:00:5E:20:00:15","name":"Sam's WiFi {phone}"},"DEVICE_FROM":{"id":"02:00:5e:10:00:06","name":"Loft"},"DEVICE_TO":{"id":"02:00:5e:10:00:05","name":"Hallway"},"WIFI_STATS":{"name":"Ch. 36 (5 GHz, 80 MHz), -54 dBm"},"CHANNEL":{"name":"36"},"CHANNEL_WIDTH":{"name":"80"},"RADIO_BAND":{"name":"na"},"PREVIOUS_RADIO_BAND":{"name":"ng"},"SIGNAL_STRENGTH":{"name":"-54"},"PREVIOUS_SIGNAL_STRENGTH":{"name":"-71"},"AVG_UTILIZATION":{"name":"17"}})");
+    CHECK(e.title == "Wi-Fi Client Roamed" && e.line() == "Sam's WiFi {phone} roamed from Loft to Hallway. Connection Info: Ch. 36 (5 GHz, 80 MHz), -54 dBm. Roaming Decision: -71 dBm to -54 dBm." && near_(e.t, 1766440860.123));
+    CHECK(e.client == phone && e.device == hall && e.before == loft && e.band == Band::G5 && e.bandBefore == Band::G2 && e.severity == 0 && e.text[0].about == phone && e.text[0].name && e.text[2].about == loft && !e.text[1].name && e.text[1].about.empty() && e.who.empty() && !e.automatic);
+    CHECK(fact(e, "Signal") == "\xE2\x88\x92" "54 dBm" && fact(e, "Band") == "5 GHz" && fact(e, "Previous Band") == "2.4 GHz" && fact(e, "Channel Width") == "80 MHz" && fact(e, "Channel Utilisation") == "17%");
+  }
+  {  // Changes: by a person, by the console itself, and several at once.
+    const char* const text = "{ADMIN} made a change to {SETTING_NAME} in {OBJECT} {SECTION} settings. Source IP: {IP}";
+    const LogEntry own = entryOf("MADE_CHANGES", "AUDIT", "Config Modified", text, R"({"ADMIN":{"id":"UNKNOWN","name":""},"ADMIN_ACTIVITY_ID":{"id":"act-7"},"OBJECT":{"id":"02:00:5e:10:00:05","name":"Hallway"},"SECTION":{"id":"DEVICE"},"SETTING_NAME":{"collection":"radio_table","id":"radio_table.channel"}})", "MEDIUM");
+    CHECK(own.automatic && own.who == "Channel AI" && own.line() == "Channel AI made a change to Channel in Hallway device settings." && own.device == hall && own.activity == "act-7" && own.object == "Hallway" && own.section == "Device" && own.setting == "Channel" && own.severity == 1 && own.platform.empty());
+    const LogEntry hers = entryOf("MADE_CHANGES", "AUDIT", "Config Modified", text, R"({"ADMIN":{"id":"a1","name":"Ava Rivera"},"ADMIN_ACTIVITY_ID":{"id":"act-8"},"OBJECT":{"id":"wlan-1","name":"Rivera Things"},"SECTION":{"id":"WLAN_CONFIGURATION"},"SETTING_NAME":{"id":"x_passphrase"},"IP":{"name":"192.168.1.195"},"PLATFORM":{"id":"WEB","name":"web"}})");
+    CHECK(!hers.automatic && hers.who == "Ava Rivera" && hers.line() == "Ava Rivera made a change to Password in Rivera Things Wi-Fi settings. Source IP: 192.168.1.195" && hers.ip == "192.168.1.195" && hers.platform == "Web" && hers.device.empty() && fact(hers, "IP Address") == "-");
+    const LogEntry several = entryOf("MADE_CHANGES", "AUDIT", "Config Modified", "{ADMIN} made {COUNT} changes to {OBJECT} {SECTION} settings.", R"({"ADMIN":{"id":"UNKNOWN","name":null},"OBJECT":{"id":"02:00:5e:10:00:05","name":"Hallway"},"SECTION":{"id":"DEVICE"},"COUNT":{"name":"2"}})");
+    CHECK(several.count == 2 && several.automatic && several.who == "UniFi Network" && several.setting.empty() && several.line() == "UniFi Network made 2 changes to Hallway device settings.");
+  }
+  {  // A cable, a line, and an attack.
+    const LogEntry in = entryOf("CLIENT_CONNECTED_WIRED", "CLIENT_DEVICES", "Wired Client Connected", "{CLIENT} connected to {NETWORK} on {DEVICE_WITH_PORT}. Link Speed: {CONNECTION_SPEED}. IP: {IP}", R"({"CLIENT":{"id":"02:00:5e:20:00:0c","name":"Back door camera"},"NETWORK":{"id":"n","name":"Cameras"},"DEVICE_WITH_PORT":{"id":"02:00:5e:10:00:03","name":"Study rack"},"PORT":{"name":"14"},"CONNECTION_SPEED":{"id":"02:00:5e:20:00:0c","name":"FE"},"IP":{"name":"192.168.30.126"},"DURATION":{"id":"3790","name":"x"}})");
+    CHECK(in.line() == "Back door camera connected to Cameras on Study rack. Link Speed: 100 Mbps. IP: 192.168.30.126" && in.device == rack && in.port == 14 && fact(in, "Link Speed") == "100 Mbps" && fact(in, "Time Connected") == fc::spanOf(3790) && fact(in, "IP Address") == "192.168.30.126");
+    const LogEntry down = entryOf("NETWORK_WAN_FAILED", "INTERNET_AND_WAN", "{WAN_ID} Internet Down", "Internet connection {WAN_ID} {ISP_NAME} on port {PORT} is down.", R"({"WAN_ID":{"id":"WAN","name":"WAN1"},"ISP_NAME":{"name":"Example Fiber","enclosed_with_brackets":true},"PORT":{"name":"10"}})", "VERY_HIGH");
+    CHECK(down.title == "WAN1 Internet Down" && down.line() == "Internet connection WAN1 (Example Fiber) on port 10 is down." && down.severity == 3 && down.client.empty() && fact(down, "ISP") == "Example Fiber");
+    const LogEntry threat = entryOf("THREAT_BLOCKED", "SECURITY", "Threat Detected and Blocked", "From {SRC_CLIENT} to {DST_CLIENT}.", R"({"SRC_CLIENT":{"id":"203.0.113.9","name":"203.0.113.9"},"DST_CLIENT":{"id":"02:00:5e:20:00:02","name":"VAULT"}})", "HIGH");
+    CHECK(threat.client == "02:00:5e:20:00:02" && threat.severity == 2 && threat.text[1].about.empty() && threat.text[3].about == "02:00:5e:20:00:02" && fact(threat, "Source") == "203.0.113.9");
+    const LogEntry same = entryOf("THREAT_BLOCKED", "SECURITY", "Threat Detected and Blocked", "A network intrusion attempt from {SRC_CLIENT} to {DST_CLIENT} has been detected and blocked.", R"({"SRC_CLIENT":{"id":"02:00:5e:20:00:02","name":"VAULT"},"DST_CLIENT":{"id":"02:00:5e:20:00:02","name":"VAULT"}})", "HIGH");
+    CHECK(same.line() == "A network intrusion attempt on VAULT has been detected and blocked." && same.client == "02:00:5e:20:00:02" && fact(same, "Source") == "-" && fact(same, "Destination") == "-");
+    const LogEntry outside = entryOf("THREAT_BLOCKED", "SECURITY", "Threat Detected and Blocked", "A network intrusion attempt from {SRC_IP} to {DST_IP} has been detected and blocked.", R"({"SRC_IP":{"id":"203.0.113.9","name":"203.0.113.9","not_actionable":true},"DST_IP":{"id":"192.168.1.10","name":"192.168.1.10","not_actionable":true}})", "HIGH");
+    CHECK(outside.line() == "A network intrusion attempt from 203.0.113.9 to 192.168.1.10 has been detected and blocked." && outside.client.empty() && fact(outside, "Source") == "203.0.113.9" && fact(outside, "Destination") == "192.168.1.10");
+  }
+  for (const char* odd : {"{", "}{", "{}", "{NOBODY}", "{CLIENT", "a {CLIENT} b {", ""})  // sentences that don't end
+    for (const char* with : {"null", "{}", "[]", "7", R"({"CLIENT":7,"PORT":{"id":-1e99},"COUNT":{"name":"x"}})", R"({"CLIENT":{"id":[],"name":{}},"":{"name":"z"}})"}) {
+      const LogEntry e = entryOf("SOMETHING_NEW", "NEW_THINGS", odd, odd, with);
+      CHECK(!e.title.empty() && e.port >= 0 && e.client.empty() && e.line().size() < 20);
+    }
+  CHECK(read::entry(fc::Json()).title.empty() && read::entry(fc::Json()).t == 0);
+  CHECK(settingName("radio_table[wifi1].channel") == "Channel" && settingName("dhcpd_leasetime") == "DHCP Lease Time" && settingName("port_overrides[3].poe_mode") == "PoE Mode" && settingName("poe_mode") == "PoE");
+  CHECK(settingName("internet_access_enabled") == "Internet Access" && settingName("enabled") == "Enabled" && settingName("") == "" && settingName("wpa3_transition") == "WPA3 Transition" && settingName("a[b") == "A");
+  CHECK(sectionName("SETTINGS_SECURITY") == "Security" && sectionName("PORT_PROFILE_CONFIGURATION") == "Port Profile" && categoryName("CLIENT_DEVICES") == "Clients" && categoryName("POWER") == "Power" && eventName("CLIENT_ROAMED") == "Wi-Fi Client Roamed" && eventName("DEVICE_ADOPTED") == "Device Adopted" && routing("POLICY_BASED_ROUTING_STARTED") && !routing("CLIENT_ROAMED"));
+  for (const char* s : {"x_passphrase", "wlan.x_iapp_key", "a[1].x_y", "radius_secret", "private_preshared_keys", "PSK", "ssh_password", "snmp_community", "api_key", "auth_token"}) CHECK(secretSetting(s));
+  for (const char* s : {"channel", "name", "hide_ssid", "stp_priority", "dhcpd_leasetime", "enabled_networks", "port_overrides"}) CHECK(!secretSetting(s));
+
+  {  // What changed. A password is never read, not even its length.
+    AuditValues v;
+    reading(R"({"operation":"UPDATED","updates":[{"property":"radio_table.channel","property_path":"radio_table[wifi1].channel","type":"UPDATE","old_value":36,"new_value":149,"collection_key_value":"wifi1","collection_key_value_reference_name":"5 GHz"},{"property":"x_passphrase","property_path":"x_passphrase","type":"UPDATE","old_value":"hunter2","new_value":"hunter3"},{"property":"enabled_networks","type":"ADD","old_value":null,"new_value":"net-7","new_value_reference_name":"Guests"},{"property":"dhcpd_leasetime","type":"UPDATE","old_value":86400,"new_value":"14400"},)"
+            R"({"property":"hide_ssid","type":"UPDATE","old_value":true,"new_value":false},{"property":"list","type":"REMOVE","old_value":["a","b"],"new_value":[]},{"property":"thing","type":"UPDATE","old_value":{"x_passphrase":"hunter2"},"new_value":[{"x_passphrase":"hunter2"}]},{"property":"note","type":"UPDATE","old_value":"","new_value":7}],"admin":{"name":"Sam Rivera"},"ip":"192.168.1.174","platform":"WEB"})",
+            [&](fc::Json j) { read::values(j, v); });
+    CHECK(v.changes.size() == 8 && v.who == "Sam Rivera" && v.ip == "192.168.1.174" && v.platform == "WEB");
+    using C = AuditValues::Change;
+    auto is = [&](size_t i, C::Kind kind, const std::string& from, const std::string& to) { return v.changes[i].kind == kind && v.changes[i].from == from && v.changes[i].to == to; };
+    CHECK(is(0, C::Update, "36", "149") && v.changes[0].item == "5 GHz" && settingName(v.changes[0].property) == "Channel" && !v.changes[0].secret);
+    CHECK(is(1, C::Update, "", "") && v.changes[1].secret && is(2, C::Add, "", "Guests") && is(3, C::Update, "1 day", "4 hours") && is(4, C::Update, "On", "Off") && is(5, C::Remove, "a, b", "None") && is(6, C::Update, "Changed", "1 entry") && is(7, C::Update, "", "7"));
+    for (const C& c : v.changes) CHECK(!has(c.from + c.to, "hunter"));
+  }
+  {  // Channels: the audit says that there was a change, the access point says half a minute later which one. Older ones are looked up.
+    ChannelChanges c;
+    reading(R"([{"event":"MADE_CHANGES","timestamp":1766440800000,"parameters":{"ADMIN":{"id":"UNKNOWN"},"ADMIN_ACTIVITY_ID":{"id":"a"},"OBJECT":{"id":"02:00:5e:10:00:05"},"SETTING_NAME":{"id":"radio_table.channel"}}},{"event":"MADE_CHANGES","timestamp":1766440790000,"parameters":{"ADMIN":{"id":"u","name":"Sam Rivera"},"ADMIN_ACTIVITY_ID":{"id":"b"},"OBJECT":{"id":"02:00:5e:10:00:06"},"SETTING_NAME":{"id":"radio_table.channel"}}},{"event":"MADE_CHANGES","timestamp":1766440700000,"parameters":{"SETTING_NAME":{"id":"name"}}}])", [&](fc::Json j) { read::channels(j, c); });
+    reading(R"([{"event":"AP_CHANGED_CHANNELS","timestamp":1766440830000,"parameters":{"DEVICE":{"id":"02:00:5e:10:00:05"},"CHANNEL":{"name":"11","radio_band":"ng"},"PREVIOUS_CHANNEL":{"name":"6","radio_band":"ng"}}},{"event":"AP_CHANGED_CHANNELS","timestamp":1766450830000,"parameters":{"DEVICE":{"id":"02:00:5e:10:00:05"},"CHANNEL":{"name":"100","radio_band":"na"},"PREVIOUS_CHANNEL":{"name":"52","radio_band":"na"}}}])", [&](fc::Json j) { read::channels(j, c); });
+    CHECK(c.list.size() == 3 && c.list[0].to == 100 && c.list[0].id.empty() && c.list[0].band == Band::G5 && c.list[1].id == "a" && c.list[1].from == 6 && c.list[1].to == 11 && c.list[1].who.empty() && c.list[2].id == "b" && !c.list[2].to && c.list[2].who == "Sam Rivera");
+    reading(R"({"updates":[{"property":"name"},{"property":"radio_table.channel","old_value":1,"new_value":6,"collection_key_value_reference_name":"2.4 GHz"}]})", [&](fc::Json j) { CHECK(read::channelValues(j, c.list[2]) && c.list[2].band == Band::G2 && c.list[2].from == 1 && c.list[2].to == 6); });
+    reading(R"({"updates":[{"property":"name"}]})", [&](fc::Json j) { ChannelChange x; CHECK(!read::channelValues(j, x)); });
+  }
+  {  // Ports. The log and the list of the ports tell the same, one of them minutes late, and each knows something the other doesn't.
+    PortHistory h;
+    const std::string cam = "02:00:5e:20:00:0c";
+    h.list = {{PortEvent::Out, t0 + 400, rack, 14, cam, "Back door camera", "", 0, 7200}, {PortEvent::In, t0 + 500, rack, 14, cam, "Back door camera", "", 100}};
+    reading(R"([{"type":"CLIENT_DISCONNECTED","timestamp":1766440800000,"port_idx":14,"source_mac":"02:00:5E:10:00:03","mac":"02:00:5e:20:00:0c"},{"type":"CLIENT_CONNECTED","timestamp":1766441310000,"port_idx":14,"source_mac":"02:00:5e:10:00:03","mac":"02:00:5e:20:00:0c"},{"type":"ANOMALY_STARTED","timestamp":1766441000000,"port_idx":3,"source_mac":"02:00:5e:10:00:03","anomaly_type":"NETWORK_LOOP_DETECTED_BY_STP"},{"type":"CONFIG_MODIFIED","timestamp":1766441100000,"port_idx":3,"source_mac":"02:00:5e:10:00:03"},{"type":"DEVICE_UPDATED","timestamp":1766441000000,"port_idx":3,"source_mac":"02:00:5e:10:00:03"},{"type":"CLIENT_CONNECTED","timestamp":1766441000000,"port_idx":0,"source_mac":"02:00:5e:10:00:03"}])", [&](fc::Json j) { read::plugs(j, h); });
+    CHECK(h.list.size() == 5);
+    read::settle(h);
+    CHECK(h.list.size() == 4 && h.list[0].kind == PortEvent::In && h.list[0].speed == 100 && h.list[1].kind == PortEvent::Settings && h.list[2].kind == PortEvent::Trouble && h.list[2].what == "Network Loop Detected by STP" && h.list[3].kind == PortEvent::Out && h.list[3].t == t0 && h.list[3].name == "Back door camera" && h.list[3].seconds == 7200);
+    const size_t was = h.list.size();  // whoever really went twice came back in between
+    h.list.push_back({PortEvent::Out, t0 + 900, rack, 14, cam}), read::settle(h);
+    CHECK(h.list.size() == was + 1 && h.list[0].t == t0 + 900);
+  }
+  {  // What has no time, or one that can't be, has no place in a list by time. And a long value isn't cut in the middle of a letter.
+    PortHistory h;
+    reading(R"([{"type":"CLIENT_CONNECTED","port_idx":1,"source_mac":"02:00:5e:10:00:03"},{"type":"CLIENT_CONNECTED","timestamp":4294967295,"port_idx":1,"source_mac":"02:00:5e:10:00:03"},{"type":"CLIENT_CONNECTED","timestamp":1766440800,"port_idx":1,"source_mac":"02:00:5e:10:00:03"}])", [&](fc::Json j) { read::plugs(j, h); });
+    CHECK(h.list.size() == 1 && h.list[0].t == t0);
+    ChannelChanges c;
+    reading(R"([{"event":"AP_CHANGED_CHANNELS","timestamp":0,"parameters":{"DEVICE":{"id":"02:00:5e:10:00:05"},"CHANNEL":{"name":"11","radio_band":"ng"}}}])", [&](fc::Json j) { read::channels(j, c); });
+    CHECK(c.list.empty());
+    AirHistory a;
+    reading(R"([{"series":[{"duration":3600000,"byRadioBand":[{"radioBand":"na","avgTotalCuPct":5}]}]}])", [&](fc::Json j) { read::air(j, a); });
+    CHECK(a.radios.empty());
+    AuditValues v;
+    std::string name = "a";
+    for (int i = 0; i < 150; i++) name += "\xC3\xA9";
+    reading("{\"updates\":[{\"property\":\"name\",\"old_value\":\"short\",\"new_value\":\"" + name + "\"}]}", [&](fc::Json j) { read::values(j, v); });
+    CHECK(v.changes.size() == 1 && v.changes[0].from == "short" && v.changes[0].to == name.substr(0, 199) + "\xE2\x80\xA6");
+  }
+  {
+    LogFilter f;
+    f.category = "AUDIT", f.severity = 2, f.mac = phone, f.text = "a\"b";
+    const std::string whole = R"({"timestampFrom":1000,"timestampTo":2500,"pageNumber":0,"pageSize":50,"categories":["AUDIT"],"severities":["HIGH","VERY_HIGH"],"clientDeviceMacs":["02:00:5e:20:00:15"],"events":["A","B"],"searchText":"a\"b"})";
+    CHECK(logQuery(f, {"A", "B"}, 1, 2.5, 50) == whole && !has(logQuery({}, {}, 1, 2, 50), "events") && !has(logQuery({}, {}, 1, 2, 50), "severities"));
+  }
+  {  // a year of days, each beginning when the last one ends, whatever the clocks do in between
+    bool ok = true;
+    for (int i = 0; i < 9000; i++) {
+      const double t = 1766440860.0 + i * 3517.0, a = fc::midnight(t), b = fc::midnight(t, -1), before = fc::midnight(t, 1);
+      ok &= a <= t && t < b && b - a >= 23 * 3600 && b - a <= 25 * 3600 && fc::midnight(a) == a && fc::midnight(b - 1) == a && fc::midnight(a - 1) == before && fc::wallOf(a + 7200).day == fc::wallOf(t).day;
+    }
+    CHECK(ok);
+  }
+  // A file for a spreadsheet: what a name could do in there, it doesn't.
+  CHECK(fc::csv({{"Name", "Signal"}, {"Zo\xC3\xAB, upstairs", "-54"}, {"=1+1", "+3.5"}, {"-cmd", "@x"}, {" a", "say \"hi\"\n"}, {}, {"", ""}}) == "\xEF\xBB\xBFName,Signal\r\n\"Zo\xC3\xAB, upstairs\",-54\r\n'=1+1,+3.5\r\n'-cmd,'@x\r\n\" a\",\"say \"\"hi\"\"\n\"\r\n\r\n,\r\n");
+}
+
+/** Leases, routes, and the spanning tree. */
+static void ways() {
+  printf("leases, routes and the spanning tree\n");
+  Net n = demoNet();
+  auto src = demoSource();
+  auto ask = [&](const char* p, void (*f)(fc::Json, Net&)) {
+    const fc::JsonDoc d(src->get(std::string("/proxy/network/v2/api/site/default/") + p, 0).body);
+    CHECK(d.ok());
+    f(d.root(), n);
+  };
+  ask("active-leases", read::leases), ask("routes", read::routes);
+  std::set<std::string> given;
+  int online = 0, fixed = 0;
+  bool ok = true;
+  for (const Lease& l : n.leases) {
+    const Client* c = n.client(l.mac);
+    const Network* w = n.network(l.networkId);
+    ok &= given.insert(l.ip).second && w && l.known && (l.fixed ? l.until == 0 : l.until > fc::unixNow()), online += l.online, fixed += l.fixed;
+    ok &= !l.online || (c && c->online && c->ip == l.ip && c->networkId == l.networkId && nameOf(*c) == l.name);
+  }
+  CHECK(ok && online == n.online && fixed == 2 && n.leases.size() > static_cast<size_t>(online));
+  for (const Network& w : n.networks)  // the figure on each network is the number of them
+    if (w.leases >= 0) CHECK(w.leases == std::count_if(n.leases.begin(), n.leases.end(), [&](const Lease& l) { return l.networkId == w.id; }));
+  CHECK(n.routes.size() == 6 && n.routes.back().to == "0.0.0.0/0" && n.routes.back().note == "Default gateway of the connection" && n.routes.back().distance == 1 && n.routes[0].distance < 0 && n.links.size() >= 5);
+  for (const Route& r : n.routes) CHECK(r.hops.size() == 1 && n.links.count(r.hops[0].out) && !r.drop);
+  {
+    const fc::JsonDoc d(R"({"items":[{"destination":"0.0.0.0/0","type":"blackhole","origin":"PBR","table":"251","nexthops":[{"interface":"None"}]},{"nexthops":7},{}]})"), e(R"({"dhcp_lease_info":[{"mac":"02:00:5E:10:00:05","ip":"192.168.1.5","name":"AP","state":"CONNECTED","lease_expiration_time":1766440800},{"mac":"02:00:5e:20:00:15","status":"offline"},{},{"ip":"192.168.1.9","hostname":"h"}]})");
+    Net o;
+    read::routes(d.root(), o), read::leases(e.root(), o);
+    CHECK(o.routes.size() == 3 && o.routes[0].drop && o.routes[0].table == "251" && o.routes[1].hops.empty() && o.leases.size() == 3 && o.leases[0].online && o.leases[0].until == 1766440800 && !o.leases[1].online && o.leases[1].known && !o.leases[2].known && o.leases[2].name == "h");
+  }
+
+  // The tree: which one is the root, and whether that was meant to be.
+  auto named = [&](const char* name) { return const_cast<Device*>(&*std::find_if(n.devices.begin(), n.devices.end(), [&](const Device& d) { return d.name == name; })); };
+  auto check_ = [&] {
+    for (const Check& c : checks(n, {}, fc::unixNow()))
+      if (c.name == "Spanning Tree") return c;
+    return Check();
+  };
+  Device *core = named("Core"), *rack = named("Study rack"), *shop = named("Workshop");
+  {
+    const Tree t = spanningTree(n);
+    CHECK(t.root == core && t.nearest == core && !t.equal && !t.poor() && t.bridges == 3 && t.nodes.size() == 4 && t.nodes[0].d == core && t.nodes[0].depth == 0 && !t.nodes[0].up);
+    for (const Tree::Node& x : t.nodes)
+      if (x.d != core) CHECK(x.up == core && x.depth == 1 && x.port > 0 && x.upPort > 0 && x.bridge == (x.d->kind == Kind::Switch));
+    CHECK(check_().level == 0 && check_().value == "Root: Core" && check_().where == Check::OnTree);
+  }
+  for (Device* d : {core, rack, shop}) d->stpPriority = 32768, d->stpRoot = shop->mac;  // nobody ever set one, so the lowest address decides
+  {
+    const Tree t = spanningTree(n);
+    CHECK(t.root == shop && t.nearest == core && t.equal && t.poor() && t.nodes[0].d == shop && t.nodes[1].d == core && t.nodes.back().depth == 2 && check_().level == 1 && has(check_().value, "Workshop") && has(check_().why, "Core is closer to the gateway."));
+  }
+  for (Device* d : {core, rack, shop}) d->stpRoot.clear();  // switches that don't say which one it is
+  CHECK(spanningTree(n).root == core);  // the one with the lowest address of the three
+  rack->stpPriority = 0;
+  CHECK(spanningTree(n).root == rack && !spanningTree(n).poor());
+  for (Device* d : {core, rack, shop}) d->stpRoot = "02:00:5e:77:00:01";  // a switch of another make, that the console doesn't know
+  CHECK(!spanningTree(n).root && spanningTree(n).rootMac == "02:00:5e:77:00:01" && !spanningTree(n).poor() && spanningTree(n).nodes.size() == 4 && check_().name.empty());
+  core->ports[3].stp = "discarding", core->ports[3].up = true;
+  CHECK(held(core->ports[3]) && !held(core->ports[4]) && check_().value == "1 port blocked to prevent a loop" && check_().level == 0);
+  core->upMac = shop->mac, core->upWired = true;  // a circle, which is wrong, but no reason to hang
+  CHECK(spanningTree(n).nodes.size() >= 3);
+  for (Device& d : n.devices) d.stpPriority = -1;
+  CHECK(spanningTree(n).nodes.empty() && spanningTree(Net()).nodes.empty());
+}
+
+/** The histories the way the pages ask for them, on a house whose past has to agree with itself. */
+static void histories() {
+  printf("histories\n");
+  Script s;
+  Past past(s, nullptr);
+  const Net n = everything(*s.house);
+  const std::string hall = "02:00:5e:10:00:05", loft = "02:00:5e:10:00:06", kitchen = "02:00:5e:10:00:07", rack = "02:00:5e:10:00:03", sam = "02:00:5e:20:00:15";
+  auto got = [&](const auto& ask) {  // all of it
+    auto k = ask();
+    CHECK(waitFor([&] { return k = ask(), (k->at > 0 && !k->more) || !k->error.empty(); }, 20) && k->error.empty());
+    return k;
+  };
+  auto twist = [&](std::function<bool(const std::string&, fc::HttpReply&)> f) {
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.twist = std::move(f);
+  };
+  auto questions = [&] {
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.questions;
+  };
+  auto now = [] { return fc::unixNow(); };
+
+  // The air: finer steps for less time, up to now, and today's channels at the end.
+  for (const auto& [days, step] : {std::pair(1, 300), {7, 3600}, {30, 28800}, {60, 28800}}) {
+    const auto h = got([&] { return past.air(loft, days); });
+    CHECK(h->radios.size() == 2);
+    for (const auto& [band, v] : h->radios) {
+      bool ok = v.size() > days * 86400. / step - 2 && v.size() < days * 86400. / step + 4 && v.back().t + v.back().span >= now() - 400 && v.front().t <= now() - days * 86400. + step;
+      for (size_t i = 0; i < v.size(); i++) ok &= v[i].span == step && (!i || std::abs(v[i].t - v[i - 1].t - step) < 1) && v[i].busy > 0 && v[i].busy <= 97 && v[i].others <= v[i].busy && v[i].retries >= 0 && v[i].signal <= 0;
+      CHECK(ok);
+    }
+  }
+  // Every client: its statistics, its sessions and what is on right now are one story.
+  const double week = 7 * 86400;
+  int walked = 0;
+  for (const Client& c : n.clients) {
+    if (!c.online && c.seen < now() - week) continue;
+    const auto h = got([&] { return past.client(c.mac, 7); });
+    const auto v = got([&] { return past.sessions(c.mac, 7); });
+    double there = 0, been = c.online ? now() - std::max(c.since, now() - week) : 0;
+    bool ok = !h->points.empty();
+    for (const ClientHistory::Place& p : h->places()) there += p.seconds, ok &= n.device(p.at) != nullptr && (p.signal < 0) == !c.wired;
+    for (size_t i = 0; i < v->list.size(); i++) {
+      const Session& x = v->list[i];
+      been += x.to - std::max(x.from, now() - week), walked += static_cast<int>(x.stays.size()) > 1;
+      ok &= x.wired == c.wired && x.to >= x.from && x.to <= (i ? v->list[i - 1].from : c.online ? c.since : now()) + 1 && n.device(x.at) && (x.wired ? x.port == c.port && x.stays.empty() : !x.stays.empty() && x.stays.back().ap == x.at);
+      for (size_t k = 1; k < x.stays.size(); k++) ok &= std::abs(x.stays[k].t - x.stays[k - 1].t - x.stays[k - 1].seconds) < 2;
+    }
+    if (c.online) ok &= std::any_of(h->points.back().parts.begin(), h->points.back().parts.end(), [&](const auto& p) { return p.at == c.at || c.mac == sam; });
+    if (!ok || std::abs(there - been) > 3700) CHECK(false && "one story"), printf("  %s: %.1f h of statistics, %.1f h of sessions\n", nameOf(c).c_str(), there / 3600, been / 3600);
+  }
+  CHECK(walked > 20);
+  {  // in three months nobody left before coming, or came back before leaving
+    bool ok = true;
+    for (const Client& c : n.clients) {
+      double next = now() + 1;
+      for (const Session& x : got([&] { return past.sessions(c.mac, 90); })->list) ok &= x.from < x.to && x.to <= next + 1, next = x.from;
+    }
+    CHECK(ok);
+  }
+  CHECK(got([&] { return past.client(sam, 90); })->points.size() > 180 && got([&] { return past.sessions(sam, 90); })->list.size() > 60);
+
+  // What was plugged in: who is there now came at the time it says, and nobody left who is still there.
+  const auto plugs = got([&] { return past.plugs(); });
+  CHECK(std::is_sorted(plugs->list.begin(), plugs->list.end(), [](const PortEvent& a, const PortEvent& b) { return a.t > b.t; }));
+  for (const Client& c : n.clients) {
+    if (!c.online || !c.wired) continue;
+    const auto last = std::find_if(plugs->list.begin(), plugs->list.end(), [&](const PortEvent& e) { return e.mac == c.mac; });
+    if (last == plugs->list.end()) CHECK(c.since < now() - 29 * 86400);
+    else CHECK(last->kind == PortEvent::In && std::abs(last->t - c.since) < 130 && last->port == c.port && last->device == c.at);
+  }
+  int loops = 0;
+  for (const PortEvent& e : plugs->list) loops += e.what == "Network Loop Detected by STP";
+  CHECK(loops == 2);
+  std::vector<int> all;
+  for (const Port& p : n.device(rack)->ports) all.push_back(p.idx);
+  const auto macs = got([&] { return past.macs(rack, all); });
+  auto behind = [&](int port, const std::string& mac) {
+    const auto it = macs->ports.find(port);
+    return it != macs->ports.end() && std::any_of(it->second.begin(), it->second.end(), [&](const auto& e) { return e.mac == mac; });
+  };
+  for (const Client& c : n.clients)
+    if (c.online && c.wired && c.at == rack) CHECK(behind(c.port, c.mac));
+  CHECK(behind(2, hall) && behind(24, loft) && !behind(1, hall));
+
+  // Wi-Fi: who is there, the channels and how the access points hear each other.
+  const auto air = got([&] { return past.wifiClients(1); });
+  float share = 0;
+  for (const auto& r : air->list) share += r.share;
+  for (const Client& c : n.clients)
+    if (c.online && !c.wired) CHECK(std::any_of(air->list.begin(), air->list.end(), [&](const auto& r) { return r.mac == c.mac && r.band == c.band && r.name == nameOf(c) && (r.ap == c.at || r.roams > 0); }));
+  CHECK(std::abs(share - 100) < 0.5f);
+  const auto moved = got([&] { return past.channels(); });
+  std::map<std::pair<std::string, Band>, int> channel;
+  bool chain = moved->list.size() > 60;
+  for (const ChannelChange& c : moved->list) {  // backwards from today's
+    const Device* d = n.device(c.ap);
+    int& was = channel[{c.ap, c.band}];
+    if (!was && d)
+      for (const Radio& r : d->radios)
+        if (r.band == c.band) was = r.channel;
+    chain &= d && c.to == was && c.from > 0 && c.from != c.to && c.who.empty() && !c.id.empty();
+    was = c.from;
+  }
+  CHECK(chain);
+  const std::vector<std::string> aps = {hall, loft, kitchen};
+  const auto ears = got([&] { return past.ears(aps); });
+  for (const std::string& a : aps)
+    for (const std::string& b : aps)
+      for (Band band : {Band::G2, Band::G5}) CHECK((a == b) == !ears->find(a, b, band));
+  {  // the way from the phone to the internet: over the same devices as everything else says, and further takes longer
+    const Client* c = n.client("02:00:5e:20:00:16");
+    const auto way = got([&] { return past.path(c->mac); });
+    std::vector<std::string> want = {c->mac};
+    for (const Device* d = n.device(c->at); d; d = n.device(d->upMac)) want.push_back(d->mac);
+    bool ok = way->hops.size() == want.size() && want.size() >= 4;
+    for (size_t i = 0; ok && i < want.size(); i++) ok &= way->hops[i].mac == want[i] && (i < 2 || i + 1 == want.size() || way->hops[i].gateway < way->hops[i - 1].gateway);
+    CHECK(ok && way->hops[1].next > 0 && way->hops[1].next < way->hops[1].gateway);
+  }
+
+  // The line, month by month.
+  const auto line = got([&] { return past.lines(); });
+  CHECK(line->lines.size() == 1 && line->lines.count("WAN"));
+  const std::vector<LineUsage::Month>& months = line->lines.at("WAN");
+  CHECK(months.size() >= 3 && months.back().month == fc::wallOf(now()).month && months.front().since > months.front().from);
+  int broken = 0;
+  for (size_t i = 0; i < months.size(); i++) {
+    double down = 0;
+    bool ok = !i || months[i].from == months[i - 1].to;
+    for (const LineUsage::Day& d : months[i].days) down += d.down, broken += d.availability < 100, ok &= d.from >= months[i].from && d.to <= months[i].to && d.from <= now() && d.topDown > 0 && d.latency > 5;
+    CHECK(ok && std::abs(down - months[i].down) < 1 && (months[i].down > months[i].up || months[i].days.size() < 4));  // backups run at night
+  }
+  CHECK(broken >= 5 && broken <= 9);  // six outages, and one can touch two days
+
+  // The log: a page at a time and only when somebody wants more, each entry once, and as many as the console counts.
+  const auto counts = got([&] { return past.counts(); });
+  int entries = 0, others = 0;
+  for (const auto& [name, k] : counts->events) entries += k;
+  for (const auto& [name, k] : counts->categories) others += k;
+  CHECK(entries > 500 && entries == others);
+  auto listed = [&](const LogFilter& f, size_t want) {
+    std::shared_ptr<const ConsoleLog> l;
+    CHECK(waitFor([&] { return l = past.log(f, false, l && !l->list.empty() && l->list.size() < want), l->at > 0 && (l->end || l->list.size() >= want); }, 20) && l->error.empty());
+    std::set<std::string> ids;
+    bool ok = true;
+    for (size_t i = 0; i < l->list.size(); i++) ok &= ids.insert(l->list[i]->id).second && (!i || l->list[i]->t <= l->list[i - 1]->t) && !l->list[i]->title.empty() && !l->list[i]->line().empty() && !has(l->list[i]->line(), "{");
+    CHECK(ok);
+    return l;
+  };
+  CHECK(listed({}, 1)->list.size() == 100);
+  size_t asked = questions().size();
+  for (int i = 0; i < 20; i++) past.log({}, false, false), Sleep(10);
+  CHECK(questions().size() == asked);
+  const auto log = listed({}, 1000000);
+  CHECK(log->end && std::abs(static_cast<int>(log->list.size()) - entries) <= 2 && questions().size() <= asked + entries / 200 + 2);  // one may just have come in
+  LogFilter f;
+  f.mac = sam;
+  for (const auto& e : listed(f, 100)->list) CHECK(e->client == sam && has(e->line(), "Sam's iPhone"));
+  f = {}, f.event = "CLIENT_DISCONNECTED_WIRED";
+  CHECK(static_cast<int>(listed(f, 100000)->list.size()) == counts->events.at(f.event));
+  f = {}, f.severity = 2;
+  for (const auto& e : listed(f, 100000)->list) CHECK(e->severity >= 2);
+  f = {}, f.text = "Packet Loss";
+  CHECK(listed(f, 100000)->list.size() == 3);
+  f = {}, f.text = "nothing says this";
+  CHECK(listed(f, 1)->list.empty() && listed(f, 1)->end);
+  {  // the audit, and what each change was
+    f = {}, f.category = "AUDIT";
+    const auto audit = listed(f, 100000);
+    CHECK(static_cast<int>(audit->list.size()) == counts->categories.at("AUDIT"));
+    int people = 0, hidden = 0, own = 0;
+    for (const auto& e : audit->list) {
+      if (e->activity.empty()) continue;
+      own += e->automatic, people += !e->automatic;
+      if (e->automatic && own > 3) continue;
+      const auto v = got([&] { return past.audit(e->activity); });
+      CHECK(!v->changes.empty() && (e->automatic ? v->who.empty() && e->who == "Channel AI" : v->who == e->who && v->ip == e->ip && v->platform == "WEB") && (e->count ? static_cast<int>(v->changes.size()) == e->count : settingName(v->changes[0].property) == e->setting));
+      for (const auto& c : v->changes) hidden += c.secret, CHECK(c.secret ? c.from.empty() && c.to.empty() : !c.to.empty() && !has(c.from + c.to, "password"));
+    }
+    CHECK(people == 8 && hidden == 1 && own == static_cast<int>(moved->list.size()));
+  }
+
+  // Where policy-based routes fill the log, everything else is asked for by name.
+  twist([](const std::string& p, fc::HttpReply& a) {
+    if (p.ends_with("system-log/count")) a.body = replaced(a.body, "\"events\":[", "\"events\":[{\"name\":\"POLICY_BASED_ROUTING_STARTED\",\"count\":9000},");
+    return true;
+  });
+  past.refresh();
+  CHECK(waitFor([&] { return past.counts()->events.count("POLICY_BASED_ROUTING_STARTED") == 1; }));
+  f = {}, f.severity = 1;
+  listed(f, 50);
+  auto about = [&](const char* text) {
+    for (const std::string& q : questions())
+      if (has(q, text)) return q;
+    return std::string();
+  };
+  CHECK(has(about(R"("severities":["MEDIUM","HIGH","VERY_HIGH"])"), R"("events":["ADMIN_ACCESS")") && !has(about(R"("severities":["MEDIUM","HIGH","VERY_HIGH"])"), "POLICY_BASED"));
+  f.severity = 3, f.routing = true;
+  listed(f, 50);
+  CHECK(!has(about(R"("severities":["VERY_HIGH"])"), "events"));
+
+  {  // An entry comes in while somebody is looking, and one that was there before isn't told again.
+    twist([](const std::string& p, fc::HttpReply& a) {
+      if (p.ends_with("system-log/all")) a.body = replaced(a.body, "\"data\":[", fc::fmt(R"("data":[{"id":"without a time","event":"DEVICE_UNREACHABLE"},{"id":"brand new","timestamp":%.0f,"event":"DEVICE_UNREACHABLE","title_raw":"Device Offline","message_raw":"{DEVICE} went offline.","parameters":{"DEVICE":{"name":"Loft"}}}%s)", fc::unixNow() * 1000, has(a.body, "\"data\":[]") ? "" : ","));
+      return true;
+    });
+    f = {}, f.event = "FIRMWARE_UPDATED";
+    std::shared_ptr<const ConsoleLog> l;
+    CHECK(waitFor([&] { return l = past.log(f, true, false), l->at > 0; }) && l->list.size() == 3 && l->list[0]->line() == "Loft went offline.");
+    f.event = "NETWORK_UPDATED";
+    twist(nullptr);
+    CHECK(waitFor([&] { return l = past.log(f, true, false), l->at > 0; }) && l->list.size() == 1);
+    twist([](const std::string& p, fc::HttpReply& a) {
+      if (p.ends_with("system-log/all")) a.body = fc::fmt(R"({"data":[{"id":"later","timestamp":%.0f,"event":"NETWORK_UPDATED","title_raw":"x","message_raw":"y"}]})", fc::unixNow() * 1000);
+      return true;
+    });
+    CHECK(waitFor([&] { return l = past.log(f, true, false), l->list.size() == 2; }, 15) && l->list[0]->id == "later" && l->end);
+  }
+
+  // Something goes wrong: it is said, what was known stays, and it is asked for again.
+  twist([](const std::string& p, fc::HttpReply& a) {
+    if (has(p, "/series?") || has(p, "wifi-stats")) a.status = 500, a.body.clear();
+    if (has(p, "/neighbors") || has(p, "mac-tables")) a.status = 404, a.body.clear();
+    if (has(p, "stat/session")) a.body = R"({"meta":{"rc":"error"},"data":[]})";
+    return true;
+  });
+  CHECK(waitFor([&] { return !past.air(kitchen, 7)->error.empty(); }) && past.air(kitchen, 7)->error == "The console returned error 500" && !past.air(kitchen, 7)->at);
+  CHECK(waitFor([&] { return !past.macs(rack, {1})->error.empty(); }) && past.macs(rack, {1})->error == "This console doesn't provide this data");
+  CHECK(waitFor([&] { return !past.sessions(sam, 1)->error.empty(); }) && past.sessions(sam, 1)->error == "The console gave no usable answer");
+  past.refresh();
+  std::shared_ptr<const AirHistory> h;
+  CHECK(waitFor([&] { return h = past.air(loft, 7), !h->error.empty(); }) && h->radios.size() == 2 && h->at > 0);
+  twist(nullptr);
+  CHECK(waitFor([&] { return h = past.air(loft, 7), h->error.empty(); }) && waitFor([&] { return past.air(kitchen, 7)->at > 0; }));
+  {  // and what is there isn't asked for again before its time, nor when nobody looks
+    CHECK(waitFor([&] { return past.path(sam)->at > 0; }));
+    Sleep(200);
+    const int before = s.asked;
+    for (int i = 0; i < 30; i++) past.air(loft, 7), past.air(kitchen, 7), Sleep(10);
+    CHECK(s.asked == before && !past.busy());
+  }
+}
+
+/** The histories with names hidden: nothing of the house in any of them, and the same stand-ins as everywhere else. */
+static void hidingThePast() {
+  printf("hiding names in the histories\n");
+  const Net was = demoNet();
+  auto stood = std::make_unique<Script>();
+  Script& s = *stood;
+  s.house = maskedSource(demoSource());
+  std::string told;
+  s.twist = [&](const std::string& p, fc::HttpReply& r) {
+    for (const char* part : {"/series?", "stat/session", "wifi-stats", "observability", "system-log", "/ports/", "active-leases", "/routes"})
+      if (has(p, part)) return told += r.body + "\n", true;
+    return true;
+  };
+  Live live(std::move(stood), L"", nullptr);
+  CHECK(waitFor([&] { return live.want("leases", 30), live.want("routes", 30), live.net()->online == was.online && !live.net()->leases.empty() && !live.net()->routes.empty(); }));
+  const auto n = live.net();
+  Past& past = *live.past;
+  auto got = [&](const auto& ask) {
+    auto k = ask();
+    CHECK(waitFor([&] { return k = ask(), (k->at > 0 && !k->more) || !k->error.empty(); }, 20) && k->error.empty());
+    return k;
+  };
+  auto stand = [&](const char* name) {  // both lists are in the same order
+    for (size_t i = 0; i < was.clients.size(); i++)
+      if (nameOf(was.clients[i]) == name) return n->clients[i];
+    return Client();
+  };
+  const Client phone = stand("Sam's iPhone"), camera = stand("Back door camera");
+  std::vector<std::string> aps;
+  for (const Device& d : n->devices)
+    if (!d.radios.empty()) aps.push_back(d.mac);
+  auto known = [&](const std::string& mac) { return n->device(mac) || n->client(mac); };
+  int unknown = 0, entries = 0, pieces = 0;
+  for (const auto& p : got([&] { return past.client(phone.mac, 7); })->places()) unknown += !n->device(p.at), entries++;
+  for (const Session& x : got([&] { return past.sessions(phone.mac, 7); })->list) unknown += !n->device(x.at), entries++;
+  for (const auto& x : got([&] { return past.wifiClients(1); })->list) unknown += !n->client(x.mac) || nameOf(*n->client(x.mac)) != x.name || !n->device(x.ap), entries++;
+  for (const auto& x : got([&] { return past.path(phone.mac); })->hops) unknown += !known(x.mac), entries++;
+  for (const auto& x : got([&] { return past.ears(aps); })->list) unknown += !n->device(x.ap) || !x.signal, entries++;
+  for (const auto& x : got([&] { return past.plugs(); })->list) unknown += !n->device(x.device) || (!x.mac.empty() && !known(x.mac)), entries++;
+  for (const auto& x : got([&] { return past.channels(); })->list) unknown += !n->device(x.ap) || !x.to || x.band == Band::None, entries++;
+  for (const auto& [port, v] : got([&] { return past.macs(camera.at, {camera.port}); })->ports)
+    for (const auto& x : v) unknown += x.mac != camera.mac, entries++;
+  for (const Lease& l : n->leases) unknown += !n->client(l.mac) || nameOf(*n->client(l.mac)) != l.name || !n->network(l.networkId), entries++;
+  CHECK(unknown == 0 && entries > 250 && !got([&] { return past.air(aps[0], 7); })->radios.empty() && got([&] { return past.lines(); })->lines.count("WAN") && got([&] { return past.counts(); })->events.count("CLIENT_ROAMED"));
+  CHECK(n->routes.size() == 6 && n->routes.back().to == "0.0.0.0/0" && n->routes.back().note == "Default gateway of the connection" && n->links.count(n->routes[4].hops[0].out));
+  std::shared_ptr<const ConsoleLog> log;
+  CHECK(waitFor([&] { return log = past.log({}, false, true), log->end; }, 20) && log->list.size() > 500);
+  for (const auto& e : log->list) {
+    for (const LogEntry::Piece& p : e->text) {
+      if (p.about.empty()) continue;
+      const Client* c = n->client(p.about);
+      pieces++, unknown += !known(p.about) || p.text != (c ? nameOf(*c) : n->device(p.about)->name);
+    }
+    if (e->event == "CLIENT_CONNECTED_WIRED" && n->client(e->client)) unknown += e->port != n->client(e->client)->port;
+    if (e->event == "CLIENT_ROAMED") unknown += e->band == Band::None || !n->device(e->before) || !has(e->line(), " dBm");
+    if (!e->activity.empty() && !e->automatic) {
+      const auto v = got([&] { return past.audit(e->activity); });
+      unknown += v->who != e->who || v->ip != e->ip || v->changes.empty();
+    }
+  }
+  CHECK(unknown == 0 && pieces > 500);
+  LogFilter only;
+  only.mac = phone.mac;
+  CHECK(waitFor([&] { return log = past.log(only, false, false), log->at > 0; }) && log->list.size() >= 50 && log->list[0]->client == phone.mac);
+  std::lock_guard<std::mutex> lk(s.mu);
+  for (const char* t : {"Sam's", "Ava's", "Rosa's", "Rivera", "VAULT", "FORGE", "ATLAS", "Example Fiber", "invented", "Virtual machines", "Study rack", "Workshop"}) CHECK(!has(told, t));
+  int slipped = 0;
+  for (const Client& c : was.clients) slipped += has(told, ("\"" + c.mac + "\"").c_str()) + has(told, ("\"" + nameOf(c) + "\"").c_str()) + (!c.host.empty() && has(told, ("\"" + c.host + "\"").c_str()));
+  for (const Device& x : was.devices) slipped += has(told, ("\"" + x.mac + "\"").c_str()) + (x.name != "Gateway" && has(told, ("\"" + x.name + "\"").c_str()));
+  for (const char* w : {"Home", "Things", "Cameras", "Guests"}) slipped += has(told, (std::string("\"") + w + "\"").c_str());
+  CHECK(slipped == 0 && told.size() > 100000);
+}
+
 static void keepingUp() {
   printf("keeping up to date\n");
   wchar_t tmp[MAX_PATH];
@@ -1978,13 +2563,14 @@ static void keepingUp() {
     CHECK(waitFor([&] { return !live.log()->empty(); }));
     {
       auto log = live.log();
-      int left = 0, came = 0, fresh = 0;
+      int left = 0, came = 0, fresh = 0, back = 0;
       for (const Happening& h : *log) {
         if (h.t >= began && h.kind == Happening::Move) continue;  // the phone that wanders about did so just now
-        CHECK(h.t < began && h.t > began - 7 * 86400 && h.kind != Happening::Gear);
+        CHECK(h.t < began && h.t > began - 7 * 86400);
+        back += h.kind == Happening::Gear && (h.text == "Hallway restarted" || h.text == "Loft restarted");
         left += h.text == "Rosa's phone disconnected", came += h.text == "Sam's iPhone connected to Rivera on Hallway" || h.text == "Sam's iPhone connected to Rivera on Loft", fresh += h.kind == Happening::Fresh;
       }
-      CHECK(left == 1 && came == 1 && fresh == 2);  // the weather station, and the visitor's phone
+      CHECK(left == 1 && came == 1 && fresh == 2 && back == 2);  // fresh: the weather station, and the visitor's phone
       CHECK(std::is_sorted(log->begin(), log->end(), [](const Happening& a, const Happening& b) { return a.t < b.t; }));
     }
     const std::string core = "02:00:5e:10:00:02";
@@ -2006,6 +2592,16 @@ static void keepingUp() {
     };
     CHECK(noted("Game console moved from Study rack, port 4 to Study rack, port 6"));
     CHECK(noted("Hallway went offline"));
+    {  // what Windows is told about: only what has happened since, and each thing once
+      std::map<std::string, int> news;
+      auto take = [&] {
+        for (const Happening& h : live.fresh()) news[h.text]++, CHECK(h.t >= began - 1);
+      };
+      take();
+      CHECK(news["Hallway went offline"] == 1 && news["Game console moved from Study rack, port 4 to Study rack, port 6"] == 1 && !news.count("Hallway restarted"));
+      take();
+      CHECK(news["Hallway went offline"] == 1);
+    }
     auto port7 = [&](const std::string& as) {
       {
         std::lock_guard<std::mutex> lk(s.mu);
@@ -2116,6 +2712,106 @@ static void keepingUp() {
   }
   Live::patience = 600;
   DeleteFileW(file.c_str());
+}
+
+/** What a real console has kept, in counts. */
+static void kept(Live& live) {
+  Past& past = *live.past;
+  auto n = live.net();
+  auto all = [&](const auto& ask, double most = 40) {
+    auto k = ask();
+    const double t = fc::nowSec();
+    waitFor([&] { return k = ask(), k->at > 0 || !k->error.empty(); }, most);
+    return std::pair(k, fc::fmt("%.1f s%s%s", fc::nowSec() - t, k->error.empty() ? "" : ", ", k->error.c_str()));
+  };
+  std::vector<std::string> aps;
+  const Client *air = nullptr, *cable = nullptr;
+  for (const Device& d : n->devices)
+    if (d.online() && !d.radios.empty()) aps.push_back(d.mac);
+  for (const Client& c : n->clients)
+    if (c.online && (!(c.wired ? cable : air) || c.down + c.up > (c.wired ? cable : air)->down + (c.wired ? cable : air)->up)) (c.wired ? cable : air) = &c;
+  for (int days : {1, 7, 30, 60})
+    if (!aps.empty()) {
+      const auto [h, took] = all([&] { return past.air(aps[0], days); });
+      for (const auto& [band, v] : h->radios) {
+        const AirPoint a = average(v);
+        printf("Wi-Fi, %d days, %s: %zu points of %.0f min after %s; utilisation %.0f, others %.0f, retries %.1f, experience %.0f, signal %.0f\n", days, bandName(band), v.size(), v.back().span / 60, took.c_str(), a.busy, a.others, a.retries, a.experience, a.signal);
+      }
+    }
+  for (const Client* c : {air, cable})
+    for (int days : {1, 7, 30, 90}) {
+      if (!c) continue;
+      const auto [h, took] = all([&] { return past.client(c->mac, days); });
+      const auto [v, took2] = all([&] { return past.sessions(c->mac, days); });
+      double there = 0;
+      int known = 0, stays = 0;
+      for (const auto& p : h->places()) there += p.seconds, known += n->device(p.at) != nullptr;
+      for (const Session& x : v->list) stays += static_cast<int>(x.stays.size());
+      printf("a %s client, %d days: %zu points at %zu places (%d known), %.1f h, after %s; %zu sessions with %d stays after %s\n", c->wired ? "wired" : "wireless", days, h->points.size(), h->places().size(), known, there / 3600, took.c_str(), v->list.size(), stays, took2.c_str());
+    }
+  if (air) {
+    const auto [p, took] = all([&] { return past.path(air->mac); });
+    int timed_ = 0, known = 0;
+    for (const auto& x : p->hops) timed_ += x.gateway >= 0, known += n->device(x.mac) != nullptr;
+    printf("the way to the internet: %zu hops (%d known, %d measured) after %s\n", p->hops.size(), known, timed_, took.c_str());
+  }
+  {
+    const auto [e, took] = all([&] { return past.ears(aps); });
+    const auto [w, took2] = all([&] { return past.wifiClients(7); });
+    const auto [c, took3] = all([&] { return past.channels(); });
+    printf("access points heard by others: %zu after %s; %zu clients in a week after %s; %zu changes of channels after %s\n", e->list.size(), took.c_str(), w->list.size(), took2.c_str(), c->list.size(), took3.c_str());
+  }
+  {
+    const auto [u, took] = all([&] { return past.lines(); });
+    for (const auto& [key, v] : u->lines)
+      for (const auto& m : v) printf("data usage, %s, %d-%02d: %zu days, from the first on %d, some %d\n", key.c_str(), m.year, m.month, m.days.size(), m.since < m.from + 86400, m.all() > 0);
+    const auto [p, took2] = all([&] { return past.plugs(); });
+    int how[5] = {}, known = 0, fast = 0;
+    for (const PortEvent& e : p->list) how[e.kind]++, known += n->device(e.device) != nullptr, fast += e.speed > 0;
+    printf("data usage after %s; ports: %d connected, %d disconnected, %d anomalies, %d over, %d changed (%d on known devices, %d with a speed) after %s\n", took.c_str(), how[0], how[1], how[2], how[3], how[4], known, fast, took2.c_str());
+  }
+  for (const Device& d : n->devices) {
+    if (d.kind != Kind::Switch || !d.online()) continue;
+    std::vector<int> in;
+    for (const Port& p : d.ports)
+      if (p.up) in.push_back(p.idx);
+    const auto [m, took] = all([&] { return past.macs(d.mac, in); });
+    size_t macs = 0;
+    int known = 0;
+    for (const auto& [port, v] : m->ports) {
+      macs += v.size();
+      for (const auto& x : v) known += n->client(x.mac) || n->device(x.mac);
+    }
+    printf("a switch: %zu addresses (%d known) behind %zu ports after %s\n", macs, known, m->ports.size(), took.c_str());
+  }
+  {
+    const auto [c, took] = all([&] { return past.counts(); });
+    int routed = 0, others = 0;
+    for (const auto& [name, k] : c->events) (routing(name) ? routed : others) += k;
+    printf("the log: %zu kinds of events, %d entries and %d about policy-based routes, after %s\n", c->events.size(), others, routed, took.c_str());
+    std::vector<std::pair<const char*, LogFilter>> lists(5);
+    lists[0].first = "all", lists[1].first = "internet", lists[1].second.category = "INTERNET_AND_WAN", lists[2].first = "a client", lists[2].second.mac = air ? air->mac : "", lists[3].first = "high and above", lists[3].second.severity = 2, lists[4].first = "audit", lists[4].second.category = "AUDIT";
+    for (auto& [name, x] : lists) {
+      std::shared_ptr<const ConsoleLog> l;
+      const double t = fc::nowSec();
+      waitFor([&, &x = x] { return l = past.log(x, false, true), l->end || l->list.size() >= 2000 || !l->error.empty(); }, 40);
+      int titled = 0, open = 0, routes = 0, disorder = 0, about = 0, automatic = 0;
+      for (size_t i = 0; i < l->list.size(); i++) {
+        const LogEntry& e = *l->list[i];
+        titled += !e.title.empty() && !e.line().empty(), open += has(e.line(), "{"), routes += routing(e.event), disorder += i && e.t > l->list[i - 1]->t, about += n->client(e.client) || n->device(e.device), automatic += e.automatic;
+      }
+      printf("the log, %s: %zu after %.1f s, end %d; with a title and a text %d, names missing %d, about something known %d, automatic %d, policy-based routes %d, out of order %d %s\n", name, l->list.size(), fc::nowSec() - t, l->end, titled, open, about, automatic, routes, disorder, l->error.c_str());
+    }
+  }
+  waitFor([&] { return live.want("leases", 5), live.want("routes", 5), n = live.net(), (n->told("leases") || n->missing.count("leases")) && (n->told("routes") || n->missing.count("routes")); }, 20);
+  int until = 0, stay = 0, there = 0, over = 0, thrown = 0;
+  for (const Lease& x : n->leases) until += x.until > 0, stay += x.fixed, there += x.online;
+  for (const Route& r : n->routes) {
+    thrown += r.drop;
+    for (const auto& x : r.hops) over += n->links.count(x.out) != 0;
+  }
+  const Tree tree = spanningTree(*n);
+  printf("%zu leases: %d online, %d that end, %d fixed; %zu routes: %d over a known network or connection, %d dropping; spanning tree: %d switches, root known %d, all the same priority %d\n", n->leases.size(), there, until, stay, n->routes.size(), over, thrown, tree.bridges, tree.root != nullptr, tree.equal);
 }
 
 /** The app's own reader against a real console. Prints how much came back, never what. */
@@ -2276,6 +2972,7 @@ static int real(const char* envPath) {
   for (int k = 0; k < kReasons; k++)
     if (reasons[k]) printf("  %s: %d groups\n", reasonName(static_cast<Reason>(k)), reasons[k]);
   printf("could be allowed %d, source excluded %d, destination excluded %d, signature suppressed %d, address blocked %d; both zones known %d\n", able[0], able[1], able[2], able[3], able[4], able[5]);
+  kept(live);
   return 0;
 }
 
@@ -2301,6 +2998,10 @@ int main(int argc, char** argv) {
   creating();
   exclusions();
   history();
+  records();
+  ways();
+  histories();
+  hidingThePast();
   keepingUp();
   DeleteFileW((dir + L"\\log.txt").c_str()), RemoveDirectoryW(dir.c_str());
   printf("%d checks passed, %d failed\n", g_passed, g_failed);

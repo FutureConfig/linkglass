@@ -6,11 +6,11 @@ namespace app {
 namespace {
 using net::Band;
 int g_span = 0;
-int g_tab = 0;  // the channels, the neighbouring networks, the scans
+int g_tab = 0;  // the channels, the neighbouring networks, the scans, the history
 bool g_side = false;
 Scroll g_leftScroll, g_rightScroll, g_scanScroll;
 const double kSpans[] = {600, 3600, 6 * 3600};
-const std::vector<std::string> kSpanNames = {"10 min", "1 h", "6 h"}, kTabs = {"Channels", "Neighbouring Networks", "RF Scan"};
+const std::vector<std::string> kSpanNames = {"10 min", "1 h", "6 h"}, kTabs = {"Channels", "Neighbouring Networks", "RF Scan", "History"};
 
 struct Own {  // one of the network's own radios
   const net::Device* d;
@@ -648,8 +648,16 @@ float scanCard(const R& at, const net::Device& d, bool draw) {
   const R r{at.x, at.y, at.w, h};
   card(r, 12, col(pal::panel), col(pal::border));
   const net::Scanning* busy = net::scanningOf(*N, d.mac);
-  const float full = buttonW("Full Scan", B_TOOL);
-  changeButton({r.r() - 12 - full, r.y + 7, full, 24}, net::scan(*N, d.mac), "Full Scan", B_TOOL);
+  float full = buttonW("Full Scan", B_TOOL);
+  if (std::any_of(v.begin(), v.end(), [](const Block& b) { return b.scan != nullptr; })) exportButton(r.r() - 10, r.y + 19, "channel scan " + d.name, [&] {
+    Rows o = {{"Access Point", "Band", "Channel", "Channel Width (MHz)", "Utilisation (%)", "Interference (dBm)", "In Use", "Scanned"}};
+    for (const Block& b : v)
+      if (b.scan)
+        for (const net::ScanChannel& c : b.scan->channels) o.push_back({d.name, net::bandName(b.scan->band), std::to_string(c.channel), std::to_string(c.width), std::to_string(c.busy), c.noise ? std::to_string(c.noise) : "", c.channel == b.radio->channel && c.width == b.radio->width ? "Yes" : "", stamp(b.scan->at)});
+    return o;
+  });
+  full += 30;
+  changeButton({r.r() - 12 - full, r.y + 7, full - 30, 24}, net::scan(*N, d.mac), "Full Scan", B_TOOL);
   const float tw = text(r.x + 16, r.y + 11, F_CAPS, acc(airColor(d.mac)), fit(F_CAPS, fc::upper(d.name), r.w * 0.5f));
   double last = 0;
   for (const Block& b : v)
@@ -720,9 +728,9 @@ void scansView(const R& r) {
 
 void wifiPage(const R& page) {
   static uint64_t opened = 0;
-  if (view().opened != opened) opened = view().opened, g_tab = view().id.empty() ? g_tab : 1;  // it was opened for one of the networks around
+  if (view().opened != opened) opened = view().opened, g_tab = view().id.empty() ? g_tab : view().id == "history" ? 3 : 1;  // or it was opened for one of the networks around
   live->want("neighbours", 30);
-  if (g_tab != 2) live->want("scans", 120);
+  if (g_tab < 2) live->want("scans", 120);
   const std::vector<Own> own = ownRadios();
   std::set<const net::Device*> aps;
   for (const Own& o : own) aps.insert(o.d);
@@ -734,6 +742,7 @@ void wifiPage(const R& page) {
     if (hit >= 0) g_tab = hit, dirty(2);
     return right - w - 10;
   });
+  if (g_tab == 3 && std::any_of(N->devices.begin(), N->devices.end(), [](const net::Device& d) { return !d.radios.empty(); })) return airHistoryView(a);
   if (own.empty()) {
     card(a, 12, col(pal::panel), col(pal::border));
     return empty(a, "No access points", "No access points are online.");

@@ -87,16 +87,30 @@ void list(const R& r) {
   }
 
   card(r, 12, col(pal::panel), col(pal::border));
-  const float field = std::min(280.f, r.w * 0.45f);
-  if (textField(g_filter, {r.x + 10, r.y + 8, field, 28}, "Search events", true)) g_scroll = {}, dirty(2);
+  static const std::vector<std::string> kinds = {"All", "Issues", "Internet", "Devices", "Clients", "Changes"};
+  const float before = exportButton(r.r() - 10, r.y + 22, "events", [&] {
+    Rows o = {{"Time", "Type", "Severity", "Event", "Details", "MAC Address", "Port"}};
+    for (const Row& x : rows)
+      if (x.line >= 0) {
+        const Line& l = all[x.line];
+        o.push_back({app::stamp(l.t), l.group == 2 ? "Internet" : l.group == 3 ? "Device" : l.group == 5 ? "Change" : "Client", l.weight == 2 ? "Critical" : l.weight == 1 ? "Warning" : l.weight == 3 ? "Resolved" : "Normal", l.text, l.more, l.mac, l.port ? std::to_string(l.port) : ""});
+      }
+    return o;
+  });
+  const float sw = segmentedW(kinds), field = std::min(280.f, before - 24 - sw - r.x - 10);
+  const bool one = field >= 150;  // it all fits in one line
+  const R f{r.x + 10, r.y + 8, one ? field : std::min(280.f, before - 18 - r.x), 28};
+  if (textField(g_filter, f, "Search events", true)) g_scroll = {}, dirty(2);
+  if (const int hit = segmented(one ? before - 8 - sw : r.x + 10, one ? r.y + 9 : r.y + 42, kinds, g_which); hit >= 0) g_which = hit, g_scroll = {}, dirty(2);
+  const float top = one ? 44.f : 76.f, x0 = f.r() + 16, room0 = (one ? before - 16 - sw : before - 8) - x0;
   if (keyWith('F', true)) g_filter.focused = true, g_filter.anchor = 0, g_filter.caret = g_filter.w.size(), dirty(2);
   if (g_filter.focused && key(VK_ESCAPE)) {
     if (g_filter.w.empty()) g_filter.focused = false;
     g_filter.clear(), dirty(2);
   }
-  textC(r.r() - 16, r.y + 22, F_SMALL, col(pal::dim), fc::plural(found, "event", "events"), 2);
-  fill({r.x + 8, r.y + 44, r.w - 16, 1}, col(pal::border));
-  const R body{r.x + 8, r.y + 46, r.w - 12, r.h - 52};
+  if (room0 > 60) textC(x0, r.y + 22, F_SMALL, col(pal::dim), fc::plural(found, "event", "events"));
+  fill({r.x + 8, r.y + top, r.w - 16, 1}, col(pal::border));
+  const R body{r.x + 8, r.y + top + 2, r.w - 12, r.h - top - 8};
   if (rows.empty() && g_which == 5 && g_filter.value().empty()) return empty(body, "No changes yet", "Changes made from Linkglass are listed here.");
   if (rows.empty()) return empty(body, all.empty() ? "No events yet" : "No matches", all.empty() ? "Connections, roaming, link speed changes and outages are recorded while the app is open." : "");
   constexpr float kRow = 27;
@@ -266,17 +280,13 @@ void side(const R& r) {
 }
 }  // namespace
 
-void eventsPage(const R& page) {
+std::vector<std::string> eventsAbout() {
   int day = 0, trouble = 0;
   for (const Line& l : lines())
     if (l.t > fc::unixNow() - 86400) day++, trouble += l.weight == 1 || l.weight == 2;
-  const R a = header(page, "Events", {std::to_string(day) + " in the last 24 h", trouble ? fc::plural(trouble, "issue", "issues") : "no issues", lines().empty() ? "" : "since " + fc::dayIn(lines().front().t)}, [](float right, float cy) {
-    const std::vector<std::string> names = {"All", "Issues", "Internet", "Devices", "Clients", "Changes"};
-    const float w = segmentedW(names);
-    const int hit = segmented(right - w, cy - 13, names, g_which);
-    if (hit >= 0) g_which = hit, g_scroll = {}, dirty(2);
-    return right - w - 10;
-  });
+  return {fc::plural(day, "event", "events") + " in the last 24 h", trouble ? fc::plural(trouble, "issue", "issues") : "no issues", lines().empty() ? "" : "since " + fc::dayIn(lines().front().t)};
+}
+void eventsView(const R& a) {
   if (a.w < 900) {
     const std::vector<std::string> tabs = {"List", "Summary"};
     const float w = segmentedW(tabs);

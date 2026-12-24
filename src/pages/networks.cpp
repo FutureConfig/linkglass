@@ -13,14 +13,17 @@ int countOn(const net::Network& w) {
   for (const net::Client& c : N->clients) n += c.online && c.networkId == w.id;
   return n;
 }
-std::string leaseText(double s) {
-  const long long n = static_cast<long long>(s);
-  return n % 86400 == 0 ? fc::plural(n / 86400, "day", "days") : n % 3600 == 0 ? fc::plural(n / 3600, "hour", "hours") : fc::spanOf(s);
-}
 
 // ---- the list ------------------------------------------------------------------------------------------------
 constexpr float kRow = 34;
 float listHigh() { return 34 + 25 + N->networks.size() * kRow + 12; }
+Rows networkRows(const std::vector<const net::Network*>& v) {
+  Rows o = {{"Name", "Status", "VLAN", "Subnet", "Gateway IP", "Zone", "DHCP Server", "DHCP Range Start", "DHCP Range End", "DHCP Leases", "Lease Time (s)", "Clients", "Download (Mbps)", "Upload (Mbps)", "Internet Access", "Isolation", "Guest Network", "IPv6", "mDNS", "IGMP Snooping"}};
+  auto is = [](bool on) { return std::string(on ? "On" : "Off"); };
+  for (const net::Network* w : v)
+    o.push_back({w->name, w->on ? "Enabled" : "Disabled", std::to_string(w->vlan), net::subnetText(*w), w->address, w->zoneId.empty() ? "" : zoneName(*N, w->zoneId), is(w->dhcp), w->dhcp ? w->dhcpFrom : "", w->dhcp ? w->dhcpTo : "", w->dhcp && w->leases >= 0 ? std::to_string(w->leases) : "", w->dhcp && w->leaseTime > 0 ? plain(w->leaseTime) : "", std::to_string(countOn(*w)), megabits(w->down), megabits(w->up), w->internet ? "Allowed" : "Blocked", is(w->isolated), w->guest ? "Yes" : "No", is(w->ipv6), is(w->mdns), is(w->igmp)});
+  return o;
+}
 void list(const R& r, const net::Network* on) {
   panel(r, "NETWORKS", pal::cyan, "");
   std::vector<const net::Network*> v;
@@ -47,6 +50,7 @@ void list(const R& r, const net::Network* on) {
     else if (t.sort == cUp) k = a->up - b->up;
     return t.desc ? k > 0 : k < 0;
   });
+  exportButton(r.r() - 10, r.y + 18, "networks", [&] { return networkRows(v); });
   int cur = -1;
   for (size_t i = 0; i < v.size(); i++)
     if (v[i] == on) cur = static_cast<int>(i);
@@ -240,7 +244,7 @@ std::vector<Fact> about(const net::Network& w) {
   if (!w.address.empty()) f.push_back({"Gateway IP", w.address, pal::text, std::nullopt, true});
   if (w.dhcp && !w.dhcpFrom.empty()) {
     f.push_back({"DHCP Range", w.dhcpFrom + "\xE2\x80\x93" + w.dhcpTo.substr(w.dhcpTo.rfind('.') + 1)});
-    if (w.leaseTime > 0) f.push_back({"Lease Time", leaseText(w.leaseTime)});
+    if (w.leaseTime > 0) f.push_back({"Lease Time", net::leaseText(w.leaseTime)});
   } else {
     f.push_back({"DHCP Server", "Off"});
   }
@@ -316,7 +320,20 @@ void side(const R& r, const net::Network& w) {
 }  // namespace
 
 void networksPage(const R& page) {
-  const R a = header(page, "Networks", {counted("networks", N->networks.size(), "network", "networks"), fc::plural(N->online, "client", "clients")});
+  static int tab = 0;
+  static uint64_t opened = 0;
+  if (view().opened != opened) {
+    opened = view().opened;
+    if (!view().id.empty()) tab = view().id == "leases" ? 1 : view().id == "routes" ? 2 : 0;
+  }
+  static const std::vector<std::string> tabs = {"Networks", "DHCP Leases", "Routes"};
+  const R a = header(page, "Networks", {counted("networks", N->networks.size(), "network", "networks"), fc::plural(N->online, "client", "clients")}, [](float right, float cy) {
+    const float w = segmentedW(tabs);
+    if (const int hit = segmented(right - w, cy - 13, tabs, tab); hit >= 0) tab = hit, dirty(2);
+    return right - w - 10;
+  });
+  if (tab == 1) return leasesView(a);
+  if (tab == 2) return routesView(a);
   if (N->networks.empty()) {
     card(a, 12, col(pal::panel), col(pal::border));
     if (!untold(a, "networks", "networks")) empty(a, "No networks", "");
@@ -328,9 +345,9 @@ void networksPage(const R& page) {
   if (was != w->id) was = w->id, g_mapScroll = {}, g_rightScroll = {};
   R left = a;
   if (a.w < 900) {
-    const std::vector<std::string> tabs = {"Networks", w->name.size() > 18 ? "Details" : w->name};
-    const float tw = segmentedW(tabs);
-    const int hit = segmented(a.r() - tw, a.y, tabs, g_side);
+    const std::vector<std::string> parts = {"All Networks", w->name.size() > 18 ? "Details" : w->name};
+    const float tw = segmentedW(parts);
+    const int hit = segmented(a.r() - tw, a.y, parts, g_side);
     if (hit >= 0) g_side = hit != 0;
     left = {a.x, a.y + 34, a.w, a.h - 34};
     if (g_side) return side(left, *w);

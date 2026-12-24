@@ -19,7 +19,9 @@ void internet(const R& r) {
     std::vector<std::string> about;
     if (!w->isp.empty()) about.push_back(w->isp);
     if (w->capDown > 0) about.push_back(net::speedName(static_cast<int>(w->capDown)) + " plan");
-    text(x, r.y + 10, F_SMALL, col(pal::dim), fc::join(about, ", "));
+    const float left = r.w - (x - r.x) - 260;  // beside the figures at the right
+    x += text(x, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, fc::join(about, ", "), left)) + (about.empty() ? 0 : 14);
+    if (r.r() - x > 330 && link(x, r.y + 10, F_SMALL, "Data Usage", acc(pal::cyan))) go(Page::Traffic, "usage");
     std::string s = !w->up ? "Connection down" : "";
     for (const net::Check& c : checksNow()) {
       if (c.name == "Internet" && w->up) s = "Latency " + c.value;
@@ -80,7 +82,7 @@ struct Plate {
 };
 struct Spot {
   const net::Device* d;
-  float x, y, rad;
+  float x, y, rad, room;  // room: how wide its name may be
 };
 struct Wire {
   const net::Device *d, *up;
@@ -215,7 +217,7 @@ Drawing arrange(const net::Net& n, float W, float H) {
   for (size_t i = 0; i < aps.size(); i++) {
     const int rowOf = static_cast<int>(i) / cols, inRow = std::min(cols, static_cast<int>(aps.size()) - rowOf * cols);
     const float ha = (o.h - low) / ar, cw = o.w / inRow, rad = std::max(50.f, std::min({112.f, (ha - 26) / 2 - 8, cw / 2 - 16}));
-    o.spots.push_back({aps[i], cw * (i % cols + 0.5f), low + ha * (rowOf + 1) - 28 - rad, rad});
+    o.spots.push_back({aps[i], cw * (i % cols + 0.5f), low + ha * (rowOf + 1) - 28 - rad, rad, cw - 14});
   }
 
   // Cables. One that goes further down than the next row passes between the boxes on its way, or beside them.
@@ -409,9 +411,12 @@ void wiring(const R& view) {
         if (!named) textB(s.x, s.y + radius(v) - 4, F_TINY, col(pal::dim), "\xE2\x88\x92" + std::to_string(-v), 1);
       }
       named = true;
-      const std::string note = on ? s.d->model : net::stateName(*s.d);
-      const float w1 = textW(F_BOLD, s.d->name), x0 = s.x - (w1 + 7 + textW(F_NOTE, note)) / 2, base = s.y + s.rad + 19;
-      textB(x0, base, F_BOLD, col(on ? pal::text : pal::dim), s.d->name);
+      std::string note = on ? s.d->model : net::stateName(*s.d);
+      if (on && textW(F_BOLD, s.d->name) + 7 + textW(F_NOTE, note) > s.room) note.clear();  // the name matters more than the model
+      const float w2 = note.empty() ? 0 : 7 + textW(F_NOTE, note);
+      const std::string name = fit(F_BOLD, s.d->name, s.room - w2);
+      const float w1 = textW(F_BOLD, name), x0 = s.x - (w1 + w2) / 2, base = s.y + s.rad + 19;
+      textB(x0, base, F_BOLD, col(on ? pal::text : pal::dim), name);
       textB(x0 + w1 + 7, base, F_NOTE, col(on ? pal::dim : pal::badText), note);
       std::vector<const net::Client*> mine;
       if (auto it = N->onDevice.find(s.d->mac); it != N->onDevice.end() && on)

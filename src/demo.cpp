@@ -5,6 +5,7 @@
 #include "rules.h"
 
 #include <array>
+#include <bit>
 
 namespace net {
 namespace {
@@ -49,6 +50,12 @@ const char* kNetName[] = {"Home", "Things", "Cameras", "Guests"};
 const int kVlan[] = {1, 20, 30, 40};
 const char* kSubnet[] = {"192.168.1.1/24", "192.168.20.1/24", "192.168.30.1/24", "192.168.40.1/24"};
 
+struct Radios {
+  int ch2, ch5;
+  double load2[4], load5[4];  // sending, receiving, everyone else, sent twice
+};
+const Radios kAir[3] = {{1, 36, {14, 9, 23, 4}, {11, 4, 6, 1}}, {11, 149, {7, 5, 19, 3}, {9, 5, 26, 6}}, {6, 52, {8, 14, 16, 11}, {4, 2, 5, 1}}};
+
 struct Who {
   const char* name;
   int at, port;      // a switch and its port, or an access point and 0
@@ -65,14 +72,14 @@ const Who kWho[] = {
     {"VAULT", CORE, 5, 0, 0, 214, 6190, HOME, false, 10000, "Synology", "RS1221+", 530, 988},
     {"ATLAS", CORE, 7, 0, 0, 0, 9.1, HOME, true, 10000, "ASUSTek", "Windows PC", 96, 3.2},
     {"Living room TV", RACK, 3, 0, 0, 24.8, 0.4, THINGS, true, 1000, "LG Electronics", "webOS TV", 18.4, 5.1},
-    {"Game console", RACK, 4, 0, 0, 0, 0, HOME, true, 1000, "Sony", "PlayStation 5", 6.2, 9},
+    {"Game console", RACK, 4, 0, 0, 0, 0, HOME, true, 1000, "Sony", "PlayStation 5", 6.2, 2.2},
     {"Media player", RACK, 5, 0, 0, 5.2, 0.1, THINGS, true, 1000, "Apple", "Apple TV 4K", 3.1, 300},
     {"STUDIO", RACK, 7, 0, 0, 3.2, 28.4, HOME, true, 1000, "Dell", "Windows PC", 22.5, 11},
     {"Studio iMac", RACK, 9, 0, 0, 18.6, 2.2, HOME, true, 1000, "Apple", "iMac", 9.6, 28},
     {"Porch camera", RACK, 11, 0, 0, 0, 6.2, CAMS, false, 1000, "Reolink", "RLC-810A", 66, 988},
     {"Driveway camera", RACK, 12, 0, 0, 0, 8.1, CAMS, false, 1000, "Reolink", "RLC-810A", 87, 988},
     {"Side gate camera", RACK, 13, 0, 0, 0, 5.7, CAMS, false, 1000, "Reolink", "RLC-520", 61, 988},
-    {"Back door camera", RACK, 14, 0, 0, 0, 5.9, CAMS, false, 100, "Reolink", "RLC-520", 63, 0.6},
+    {"Back door camera", RACK, 14, 0, 0, 0, 5.9, CAMS, false, 100, "Reolink", "RLC-520", 63, 0.4444},
     {"Alarm panel", RACK, 15, 0, 0, 0, 0, THINGS, false, 100, "Honeywell", "Vista", 0.01, 988},
     {"Door intercom", RACK, 16, 0, 0, 0.1, 0.2, THINGS, false, 1000, "2N", "IP Verso", 0.4, 610},
     {"UPS", RACK, 17, 0, 0, 0, 0, HOME, false, 100, "APC", "Smart-UPS", 0.01, 988},
@@ -289,6 +296,263 @@ constexpr double kMbps = 125000;  // bytes per second
 // Switches and access points only tell the console how they are every so often.
 double toldAt(int g, double t) { return g == GW ? std::floor(t) : std::floor((t + g * 9) / 35) * 35 - g * 9; }
 
+// ---- where everybody was --------------------------------------------------------------------
+// The last weeks of every client. The console's list of sessions, its log, its statistics and the history of the ports
+// are all made from this, so that they agree with each other and with how the house is now.
+constexpr double kDay = 86400, kKept = 88 * kDay, kOpen = 1e12;
+constexpr double kPower = 988.1 * 3600;                   // so long ago the power was out for a few minutes
+constexpr double kUpdated[] = {5.2 * kDay, 28.9 * 3600};  // and the access points in the hallway and the loft were back after an update
+
+struct Stay {
+  double from, to;
+  int at;  // the access point or switch
+};
+struct Visit {
+  double from, to;  // kOpen while it lasts
+  std::vector<Stay> stays;
+};
+int atOf(int i) { return i < kCount ? kWho[i].at : kGone[i - kCount].at; }
+int portOf(int i) { return i < kCount ? kWho[i].port : kGone[i - kCount].port; }
+int bandAt(int i) { return i < kCount ? kWho[i].band : portOf(i) ? 0 : 5; }
+double signalAt(int i, int at) {
+  const double best = i < kCount ? kWho[i].dbm : -62;
+  return std::max(-91.0, best - (at == atOf(i) ? 0 : i == kSam ? 5 : 6 + std::floor(10 * hash(i * 3.3 + at))));
+}
+/** The hour of the day in the house. */
+double hourOf(double t) {
+  static const double zone = [] {
+    const double now = std::floor(fc::unixNow());
+    const fc::Wall w = fc::wallOf(now);
+    return w.hour * 3600 + w.minute * 60 + w.second - std::fmod(now, kDay);
+  }();
+  return std::fmod(t + zone + kDay, kDay) / 3600;
+}
+bool weekend(double midnight) { return fc::wallOf(midnight + kDay / 2).weekday % 6 == 0; }
+
+/** What somebody uses for some hours: from about when to when, and on how many of the days from Monday to Friday and at the weekend. */
+struct Use {
+  int who;
+  double from, to, often, weekend;
+};
+const Use kUse[] = {{kAtlas, 17, 23.4, .85, .95}, {3, 17.4, 22.7, .95, 1}, {4, 19.4, 21.8, .4, .7}, {6, 8.1, 18.2, .96, .2}, {17, 9.5, 12.6, .3, .7}, {28, 6.9, 7.8, .8, .5}, {28, 16.4, 22.5, .95, 1}, {29, 8.2, 17.8, .95, .3}, {29, 20.1, 22.3, .35, .5}, {31, 19.9, 21.2, .3, .6}, {kCount, 18.5, 22, .08, .3}, {kCount + 1, 21.4, 22.7, .6, .6}, {kCount + 2, 14, 17.5, .12, .25}};
+bool nowAndThen(int i) { return std::any_of(std::begin(kUse), std::end(kUse), [&](const Use& x) { return x.who == i; }); }
+/** Sam and Ava take their phones along, and Ava a watch. */
+bool carried(int i) { return i >= kSam && i <= kSam + 2; }
+int roomAt(double hour, double luck) {
+  if (hour < 8.2) return luck < 0.7 ? KIT : HALL;
+  if (hour < 18) return luck < 0.45 ? LOFT : luck < 0.8 ? HALL : KIT;
+  if (hour < 19.6) return luck < 0.75 ? KIT : HALL;
+  return luck < 0.72 ? HALL : luck < 0.88 ? KIT : LOFT;
+}
+/** Which access points a client was on during a visit. */
+void walk(int i, Visit& v, double now) {
+  auto put = [&](double t, int at) {
+    if (!v.stays.empty() && v.stays.back().at == at) return;
+    if (!v.stays.empty()) v.stays.back().to = t;
+    v.stays.push_back({t, v.to, at});
+  };
+  const double seed = std::floor(v.from / 60) * 0.013 + i;
+  int n = 0;
+  auto h = [&] { return hash(seed + ++n * 3.7); };
+  if (!bandAt(i)) return put(v.from, atOf(i));
+  if (carried(i) || i == 28) {
+    put(v.from, i == 28 ? LOFT : HALL);  // through the front door
+    const double last = v.to == kOpen ? std::max(v.from, now - 900 - 2400 * h()) : v.to - 120;
+    for (double t = v.from + 240 + 900 * h(); t < last;) {
+      const double hour = hourOf(t);
+      const bool night = hour >= 22.8 || hour < 6.6;
+      put(t, night ? LOFT : roomAt(hour, h()));
+      t += night ? 3600 * std::fmod(30.6 - hour, 24) + 2400 * h() : 60 * (9 + 75 * std::pow(h(), 1.5));
+    }
+    if (v.to == kOpen) put(last, atOf(i));
+  } else if (i == 25) {  // cleans the kitchen in the morning
+    put(v.from, HALL);
+    for (double t = fc::midnight(v.from) + 36000; t < std::min(v.to, now) - 3600; t += kDay)
+      if (const double at = t + 900 * h(); h() < 0.7 && at > v.from + 600) put(at, KIT), put(at + 1300 + 900 * h(), HALL);
+  } else {
+    put(v.from, i == 29 && v.to != kOpen && hourOf(v.from) > 19 ? HALL : atOf(i));
+  }
+  for (int g : {HALL, LOFT}) {  // while one is updated, its clients go to another
+    const double t = now - kUpdated[g - HALL] - 100, back = t + 130 + 900 * h();
+    for (size_t k = 0; k < v.stays.size(); k++) {
+      if (Stay& s = v.stays[k]; s.at == g && s.from < t - 5 && s.to > t + 5) {
+        const double to = s.to;
+        const int there = g == LOFT ? HALL : KIT;
+        s.to = t;
+        if (back < to - 5) v.stays.insert(v.stays.begin() + k + 1, {{t, back, there}, {back, to, g}});
+        else v.stays.insert(v.stays.begin() + k + 1, {t, to, there});
+        break;
+      }
+    }
+  }
+}
+/** The visits of a client before the house was opened and the one that was going on by then, the oldest first. */
+std::vector<Visit> lived(int i, double now) {
+  auto h = [&](double n) { return hash(n * 1.37 + (i == kSam + 2 ? kSam + 1 : i) * 23.9); };
+  const double since = now - (i < kCount ? kWho[i].hours : kGone[i - kCount].hours) * 3600, cut = now - kPower, oldest = now - kKept;
+  std::vector<std::pair<double, double>> on;  // the latest first
+  if (i < kCount) on.push_back({since, kOpen});
+  else on.push_back({since - 3600 * (1.4 + 2 * h(1)), since});
+  double end = on[0].first;
+  if (i == kCount - 1) {
+    // It is new.
+  } else if (carried(i)) {
+    end -= 3600 * (0.6 + 5 * h(2));  // out until then
+    for (int d = 0; end > oldest; d++) {
+      const double day = fc::midnight(now, d);
+      const bool rest = weekend(day);
+      if (rest && h(d + .3) < 0.3) continue;  // stayed at home
+      const double out = day + 3600 * (rest ? 10.4 + 2.2 * h(d + .1) : 7.8 + 0.7 * h(d + .1)), home = out + 3600 * (rest ? 1.5 + 4 * h(d + .2) : 8.6 + 1.9 * h(d + .2));
+      if (home < end - 600) on.push_back({home, end});
+      end = std::min(end, out);
+    }
+  } else if (nowAndThen(i)) {
+    for (int d = 0; d < 89; d++)
+      for (size_t k = std::size(kUse); k--;) {
+        const Use& x = kUse[k];
+        const double day = fc::midnight(now, d), from = day + 3600 * (x.from + 1.1 * h(d + .5 + k * 101) - 0.55), to = day + 3600 * (x.to + 1.4 * h(d + .6 + k * 101) - 0.7);
+        if (x.who == i && h(d + .4 + k * 101) < (weekend(day) ? x.weekend : x.often) && to > from + 600 && to < end - 1200) on.push_back({from, to}), end = from;
+      }
+  } else {
+    static const double loose[] = {0.9, 2.2, 5.1, 9.7, 17.4, 29.8};  // days ago: the cable to the camera at the back door
+    for (int k = 0; end > oldest; k++) {
+      const double a = h(k + .11), b = h(k + .12);
+      double days = 8 + 37 * a, away = 8 + 190 * b;
+      if (i == 37 || i == 38) days = 0.02 + 0.55 * a * a, away = 60 + 1100 * b;  // too far from the access point
+      if (i == 18) days = 0.3 + 1.7 * a, away = 3600 * (4 + 36 * b);
+      if (i == 7) days = 0.6 + 2.9 * a, away = 3600 * (5 + 7 * b);
+      if (i == 35) days = 1 + 5 * a, away = 60 + 9000 * b;
+      end -= away;
+      const double from = i == 11 && k < 6 ? now - loose[k] * kDay : end - days * kDay;
+      on.push_back({from, end}), end = from;
+    }
+  }
+  std::vector<Visit> v;
+  for (auto it = on.rbegin(); it != on.rend(); ++it) {
+    auto [from, to] = *it;
+    if (to < oldest) continue;
+    if (from < cut && to > cut) {
+      v.push_back({from, cut - 2, {}});
+      from = cut + 150 + 200 * h(.9);
+      if (to - from < 600) continue;
+    }
+    v.push_back({from, to, {}});
+  }
+  for (Visit& x : v)
+    if (i != kSam || x.to != kOpen) walk(i, x, now);
+  return v;
+}
+/** The same, kept: it is asked for all the time. */
+const std::vector<Visit>& before(int i, double begun) {
+  thread_local double of = 0;
+  thread_local std::array<std::vector<Visit>, kAll> all;
+  if (of != begun) of = begun, all.fill({});
+  if (all[i].empty()) all[i] = lived(i, begun);
+  return all[i];
+}
+/** What became of the visit that was going on when the house was opened: it still is, or it ended, and another one may have begun. */
+std::vector<Visit> lately(int i, double u) {
+  const double begun = opened(u);
+  std::vector<Visit> v = {before(i, begun).back()};
+  if (i >= kCount) return v;
+  auto pace = [&](Visit& x) {  // Sam walks up and down
+    for (double t = x.from; i == kSam && t < u;) {
+      const double k = clock(t), at = std::fmod(k, 600);
+      const int place = placeOf(i, k);
+      if (x.stays.empty() || x.stays.back().at != place) {
+        if (!x.stays.empty()) x.stays.back().to = t;
+        x.stays.push_back({t, kOpen, place});
+      }
+      t += std::min(at > 430 ? 600 - at : 430 - at, 100000 - k) + 0.001;
+    }
+  };
+  pace(v[0]);
+  bool off = false;
+  const double back = seenAgain(i, off);
+  if (back <= begun && !off) return v;
+  const State::Person* p = changed(i);
+  Visit& x = v[0];
+  x.to = std::max(x.from + 1, p && p->since > begun && (off || p->since < back) ? p->since : back > begun ? std::min(u - 1, back - 4) : u - 1);
+  while (x.stays.size() > 1 && x.stays.back().from >= x.to) x.stays.pop_back();
+  x.stays.back().to = x.to;
+  if (off) return v;
+  v.push_back({back, kOpen, {}});
+  if (i == kSam) pace(v[1]);
+  if (v[1].stays.empty()) v[1].stays = {{back, kOpen, placeOf(i, clock(u))}};
+  return v;
+}
+/** All of a client's visits up to this moment, the oldest first. The last one is open while it is here. */
+std::vector<Visit> visits(int i, double u) {
+  std::vector<Visit> v = before(i, opened(u));
+  v.pop_back();
+  for (Visit& x : lately(i, u)) v.push_back(std::move(x));
+  return v;
+}
+/** Until when an address is somebody's, or 0 if that is over. Halfway through its time a lease is renewed. */
+double leasedUntil(int i, double u) {
+  const double lasts = netOf(i) == GUESTS ? 14400 : kDay;
+  const Visit v = lately(i, u).back();
+  const double until = v.from + std::floor((std::min(v.to, u) - v.from) / lasts * 2) * lasts / 2 + lasts;
+  return until > u ? until : 0;
+}
+
+/** A radio that the console moved to another channel by itself, a little after three at night. */
+struct Move {
+  double t;
+  int g;
+  bool five;
+  int from, to;
+};
+/** All of them, the latest first, back from the channels of today. */
+const std::vector<Move>& moves(double begun) {
+  thread_local double of = 0;
+  thread_local std::vector<Move> v;
+  if (of == begun) return v;
+  of = begun, v.clear();
+  int on[3][2];
+  for (int g = 0; g < 3; g++) on[g][0] = kAir[g].ch2, on[g][1] = kAir[g].ch5;
+  for (int d = 0; d < 88; d++)
+    for (int g = 2; g >= 0; g--)
+      for (int five = 1; five >= 0; five--) {
+        const double seed = d * 7.3 + g * 2.1 + five, t = fc::midnight(begun, d) + 3 * 3600 + 120 + 25 * hash(d) + g * 4 + five;
+        if (t > begun || hash(seed) > (five ? 0.04 : 0.3)) continue;
+        static const std::vector<int> choices[] = {{1, 6, 11}, {36, 52, 100, 149}};
+        std::vector<int> others = choices[five];
+        std::erase(others, on[g][five]);
+        const int was = others[static_cast<size_t>(hash(seed + .5) * others.size())];
+        v.push_back({t, HALL + g, five == 1, was, on[g][five]});
+        on[g][five] = was;
+      }
+  return v;
+}
+int channelAt(int g, bool five, double t, double u) {
+  int c = five ? kAir[g - HALL].ch5 : kAir[g - HALL].ch2;
+  for (const Move& m : moves(opened(u))) {
+    if (m.t < t) break;
+    if (m.g == g && m.five == five) c = m.from;
+  }
+  return c;
+}
+
+/** What hangs off a port: the address and the VLAN of each. */
+std::vector<std::pair<std::string, int>> behind(int g, int port, double t) {
+  std::vector<std::pair<std::string, int>> v;
+  const std::function<void(int, int)> all = [&](int d, int from) {  // everything at a device, except where it was asked from
+    v.push_back({kGear[d].mac, kVlan[HOME]});
+    for (int i = 0; i < kCount; i++)
+      if (placeOf(i, t) == d && present(i)) v.push_back({macOf(i), kVlan[kWho[i].net]});
+    for (int k = 0; k < GEAR; k++)
+      if (kUp[k][0] == d && k != from && !dark(k)) all(k, d);
+    if (kUp[d][0] >= 0 && kUp[d][0] != from) all(kUp[d][0], d);
+  };
+  for (int i = 0; i < kCount; i++)
+    if (kWho[i].at == g && kWho[i].port == port && present(i)) v.push_back({macOf(i), kVlan[kWho[i].net]});
+  for (int k = 0; k < GEAR; k++)
+    if (kUp[k][0] == g && kUp[k][1] == port && !dark(k)) all(k, g);
+  if (kUp[g][0] >= 0 && kUp[g][2] == port) all(kUp[g][0], g);
+  return v;
+}
+
 // ---- answers --------------------------------------------------------------------------------
 std::string wrap(const std::function<void(JsonOut&)>& rows) {
   JsonOut j;
@@ -343,11 +607,6 @@ const Near kNear[] = {
 };
 std::string nearMac(size_t k) { return fc::fmt("02:00:5e:40:00:%02x", static_cast<int>(k)); }
 
-struct Radios {
-  int ch2, ch5;
-  double load2[4], load5[4];  // sending, receiving, everyone else, sent twice
-};
-const Radios kAir[3] = {{1, 36, {14, 9, 23, 4}, {11, 4, 6, 1}}, {11, 149, {7, 5, 19, 3}, {9, 5, 26, 6}}, {6, 52, {8, 14, 16, 11}, {4, 2, 5, 1}}};
 struct Air {
   double sending, receiving, others;
 };
@@ -411,8 +670,8 @@ void ports(JsonOut& j, int g, double t, double unixTime) {
       j.n("tx_bytes-r", (uplink ? f.u : f.d) * kMbps).n("rx_bytes-r", (uplink ? f.d : f.u) * kMbps);
       const double day = who >= 0 ? kWho[who].day * 1e9 * 12 : speed ? 3.1e12 : 0;
       j.n("tx_bytes", day * (uplink ? 0.2 : 0.8)).n("rx_bytes", day * (uplink ? 0.8 : 0.2)).n("rx_errors", g == RACK && n == 14 ? 212 : 0).n("tx_errors", 0).n("rx_dropped", g == RACK && n == 14 ? 31 : 0).n("tx_dropped", 0);
-      j.n("link_down_count", g == RACK && n == 14 ? 7 : speed ? 1 : 0).n("mac_table_count", gear >= 0 ? 12 : uplink ? 31 : who >= 0 ? 1 : 0).s("native_networkconf_id", kNet[net]).s("tagged_vlan_mgmt", access ? "block_all" : "auto").s("forward", access ? "native" : "all");
-      j.b("isolation", net == CAMS).s("stp_state", speed ? "forwarding" : "disabled").b("aggregated_by", false).b("sfp_found", k.media[0] == 'S' && speed > 0);
+      j.n("link_down_count", g == RACK && n == 14 ? 7 : speed ? 1 : 0).n("mac_table_count", static_cast<double>(behind(g, n, t).size())).s("native_networkconf_id", kNet[net]).s("tagged_vlan_mgmt", access ? "block_all" : "auto").s("forward", access ? "native" : "all");
+      j.b("isolation", net == CAMS).s("stp_state", speed ? "forwarding" : "disabled").s("stp_role", !speed || g == GW ? "disabled" : uplink && g != CORE ? "root" : "designated").n("stp_pathcost", speed >= 10000 ? 2000 : speed == 100 ? 200000 : 20000).arr("stp_state_change_count").obj().n("mst", 0).n("change_count", g == RACK && n == 14 ? 15 : speed ? 2 : 0).end().end().b("aggregated_by", false).b("sfp_found", k.media[0] == 'S' && speed > 0);
       if (k.media[0] == 'S' && speed) module(j, g, n, told);
       if (g == GW) j.s("network_name", n == 10 ? "wan" : n == 9 ? "wan2" : "lan");
       if (who >= 0) j.obj("last_connection").s("mac", macOf(who)).s("ip", ipOf(who)).b("connected", true).n("last_seen", std::floor(unixTime - (t - told))).end();
@@ -430,8 +689,8 @@ void gear(JsonOut& j, int g, double unixTime) {
   j.obj().s("_id", fc::fmt("dev-%d", g)).s("external_id", fc::fmt("dev-ext-%d", g)).s("mac", d.mac).s("name", d.name).s("type", d.type).s("model", d.code).s("shortname", d.code).s("ip", d.ip).b("adopted", true).n("state", off ? 0 : 1).b("is_gateway", g == GW);
   j.s("version", g == GW ? "5.1.4.31210" : "7.3.112.16104").s("displayable_version", g == GW ? "5.1.4" : g >= HALL ? "8.0.33" : "7.3.112").b("upgradable", g == KIT);
   if (g == KIT) j.s("upgrade_to_firmware", "8.0.41");
-  const double up = 41.25 * 86400 + unixTime - opened(unixTime);
-  j.n("uptime", back ? std::max(1.0, unixTime - back) : g == LOFT ? up - 9 * 86400 : up).n("last_seen", std::floor(at)).n("connected_at", std::floor(unixTime - up)).n("num_sta", 0).n("satisfaction", g == KIT ? 86 : 97);
+  const double since = unixTime - opened(unixTime), up = kPower - 180 + since;
+  j.n("uptime", back ? std::max(1.0, unixTime - back) : g == HALL || g == LOFT ? kUpdated[g - HALL] + since : up).n("last_seen", std::floor(at)).n("connected_at", std::floor(unixTime - up)).n("num_sta", 0).n("satisfaction", g == KIT ? 86 : 97);
   j.obj("system-stats").s("cpu", fc::fmt("%.1f", (g == GW ? 14 : 5 + g) + 9 * wave(told / 3, 77 + g))).s("mem", fc::fmt("%.1f", g == GW ? 61.2 : 32.0 + g)).end();
   if (g == GW) {
     j.arr("temperatures");
@@ -446,6 +705,7 @@ void gear(JsonOut& j, int g, double unixTime) {
   }
   if (g == RACK) j.n("total_max_effective_power", 400).n("total_used_power", 51.9);
   if (g == SHOP) j.n("total_max_effective_power", 120).n("total_used_power", 9.8);
+  if (g > GW && g < HALL) j.s("stp_version", "rstp").s("stp_priority", g == CORE ? "4096" : "32768").s("root_switch", kGear[CORE].mac);
   const Flow f = gearFlow(g, told);
   j.obj("uplink").b("up", true).s("type", "wire").n("speed", kUp[g][3]).n("port_idx", kUp[g][2]).n("rx_bytes-r", f.d * kMbps).n("tx_bytes-r", f.u * kMbps);
   if (g == GW) j.s("name", "eth9");
@@ -465,8 +725,9 @@ void gear(JsonOut& j, int g, double unixTime) {
       Flow nf;
       int leases = 0;
       for (int i = 0; i < kCount; i++)
-        if (kWho[i].net == k) leases += !fixedIp(i), nf += kWho[i].web ? flowOf(i, told) : Flow();
-      j.obj().s("_id", kNet[k]).s("ip", fc::split(kSubnet[k], '/')[0]).n("active_dhcp_lease_count", leases + (k == HOME ? 2 : 0)).n("tx_bytes-r", nf.d * kMbps).n("rx_bytes-r", nf.u * kMbps).end();
+        if (kWho[i].net == k && kWho[i].web) nf += flowOf(i, told);
+      for (int i = 0; i < kAll; i++) leases += netOf(i) == k && fixedOf(i).empty() && leasedUntil(i, unixTime) > 0;
+      j.obj().s("_id", kNet[k]).s("ip", fc::split(kSubnet[k], '/')[0]).n("active_dhcp_lease_count", leases).n("tx_bytes-r", nf.d * kMbps).n("rx_bytes-r", nf.u * kMbps).end();
     }
     j.end();
   }
@@ -493,6 +754,8 @@ void gear(JsonOut& j, int g, double unixTime) {
   j.end();
 }
 
+double usedIn(int i, double from, double to, bool all = false);
+double downPart(int i);
 void clientRow(JsonOut& j, int i, double unixTime) {
   const Who& w = kWho[i];
   const double t = clock(unixTime);
@@ -504,17 +767,18 @@ void clientRow(JsonOut& j, int i, double unixTime) {
   j.obj().s("_id", idOf(i)).s("mac", macOf(i)).s("hostname", hostOf(i)).s("oui", w.maker).s("ip", ipOf(i)).s("network_id", kNet[w.net]).s("network", kNetName[w.net]).n("vlan", kVlan[w.net]).n("gw_vlan", kVlan[w.net]).b("is_wired", !w.band);
   j.n("first_seen", opened(unixTime) - 86400.0 * (i == kCount - 1 ? 0.26 : 200 + i * 9)).n("last_seen", std::floor(unixTime) - 1).n("uptime", back ? std::max(1.0, unixTime - back) : w.hours * 3600 + unixTime - opened(unixTime)).n("satisfaction", w.dbm < -75 ? 62 : 98);
   settings(j, i);
-  const double day = w.day * 1e9;
+  const Visit visit = lately(i, unixTime).back();
+  const double used = usedIn(i, visit.from, unixTime, true), down = std::round(used * downPart(i)), up = std::round(used) - down;
   if (!w.band) {
-    j.s("sw_mac", kGear[at].mac).n("sw_port", w.port).n("wired_rate_mbps", w.mbps).n("wired-tx_bytes-r", f.d * kMbps).n("wired-rx_bytes-r", f.u * kMbps).n("wired-tx_bytes", day * 0.8).n("wired-rx_bytes", day * 0.2);
+    j.s("sw_mac", kGear[at].mac).n("sw_port", w.port).n("wired_rate_mbps", w.mbps).n("wired-tx_bytes-r", f.d * kMbps).n("wired-rx_bytes-r", f.u * kMbps).n("wired-tx_bytes", down).n("wired-rx_bytes", up);
   } else {
     const bool five = w.band == 5;
     const Radios& a = kAir[at - HALL];
-    const double sig = w.dbm + (at == w.at ? 0 : -5) + std::round(2.4 * (wave(t / 7, i) - 0.5));
+    const double sig = signalAt(i, at) + std::round(2.4 * (wave(t / 7, i) - 0.5));
     const double rate = five ? 1201 * std::clamp((sig + 92) / 40, 0.2, 1.0) : 287 * std::clamp((sig + 94) / 40, 0.06, 1.0);
     j.s("ap_mac", kGear[at].mac).s("essid", w.net == HOME ? "Rivera" : "Rivera Things").s("radio", five ? "na" : "ng").s("radio_proto", at == KIT ? (five ? "ac" : "ng") : "ax").n("channel", five ? a.ch5 : a.ch2).n("channel_width", five ? 80 : 20).n("nss", 2);
-    j.n("signal", sig).n("noise", five ? -96 : -91).n("tx_rate", std::round(rate) * 1000).n("rx_rate", std::round(rate * 0.8) * 1000).n("wifi_tx_retries_percentage", w.dbm < -80 ? 22 : w.dbm < -70 ? 12 : 3).n("roam_count", i == kSam ? 14 : 0);
-    j.n("tx_bytes-r", f.d * kMbps).n("rx_bytes-r", f.u * kMbps).n("tx_bytes", day * 0.7).n("rx_bytes", day * 0.3);
+    j.n("signal", sig).n("noise", five ? -96 : -91).n("tx_rate", std::round(rate) * 1000).n("rx_rate", std::round(rate * 0.8) * 1000).n("wifi_tx_retries_percentage", w.dbm < -80 ? 22 : w.dbm < -70 ? 12 : 3).n("roam_count", static_cast<double>(visit.stays.size() - 1));
+    j.n("tx_bytes-r", f.d * kMbps).n("rx_bytes-r", f.u * kMbps).n("tx_bytes", down).n("rx_bytes", up);
   }
   j.end();
 }
@@ -677,27 +941,35 @@ const Mix& mixOf(int i) {
   if (m == "webOS TV" || m == "Apple TV 4K") return tv;
   return m == "PlayStation 5" ? games : m == "Quest 3" ? headset : k == "Sonos" ? speaker : thing;
 }
-bool person(int i) { return &mixOf(i) != &mixOf(12) && std::string_view(kWho[i].maker) != "Sonos"; }  // used by somebody, so not at night
-/** Bytes a client exchanged with the internet in one hour. */
-double hourly(int i, double hour, int clockHour) {
-  const Who& w = kWho[i];
-  const double day = std::floor(hour / 24), h = clockHour + 0.5;
-  const double busy = !person(i) ? 1 : 0.06 + 2.3 * std::exp(-std::pow((h - 20.5) / 3.4, 2)) + 0.9 * std::exp(-std::pow((h - 8) / 2.1, 2)) + 0.35 * std::exp(-std::pow((h - 14) / 3.5, 2));
-  return w.day * 1e9 / 24 * (w.web ? 1 : 0.0006) * busy * (0.35 + 1.3 * hash(hour * 1.37 + i * 17)) * (0.45 + 1.1 * hash(day * 3.1 + i * 7));
+bool person(int i) { return i >= kCount || (&mixOf(i) != &mixOf(12) && std::string_view(kWho[i].maker) != "Sonos"); }  // used by somebody, so not at night
+/** How much goes on at an hour of the day, about 1 on average. */
+double lively(double hour) { return 0.06 + 2.3 * std::exp(-std::pow(std::remainder(hour - 20.5, 24) / 3.4, 2)) + 0.9 * std::exp(-std::pow((hour - 8) / 2.1, 2)) + 0.35 * std::exp(-std::pow((hour - 14) / 3.5, 2)); }
+/** Bytes a client exchanges in an hour in which it is on: with the internet, or with anyone. */
+double hourly(int i, double hour, bool all) {
+  const double day = i < kCount ? kWho[i].day * (kWho[i].web || all ? 1 : 0.0006) : 0.4;
+  const double busy = !person(i) ? 1 : lively(hourOf(hour * 3600 + 1800)) * (nowAndThen(i) ? 2 : carried(i) ? 1.3 : 1);
+  return day * 1e9 / 24 * busy * (0.35 + 1.3 * hash(hour * 1.37 + i * 17)) * (0.45 + 1.1 * hash(std::floor(hour / 24) * 3.1 + i * 7));
 }
-constexpr double kKept = 88 * 86400.0;
+/** The same for a time in which it was here all along. */
+double usedIn(int i, double from, double to, bool all) {
+  double sum = 0;
+  for (double h = std::floor(from / 3600); h * 3600 < to; h++) sum += hourly(i, h, all) * (std::min(to, (h + 1) * 3600) - std::max(from, h * 3600)) / 3600;
+  return sum;
+}
 /** What each client used between two moments. */
 std::vector<double> usedBetween(double from, double to, double u) {
   std::vector<double> v(kCount);
   from = std::max(from, u - kKept), to = std::min(to, u);
-  for (double h = std::floor(from / 3600); h * 3600 < to; h++) {
-    const double part = (std::min(to, (h + 1) * 3600) - std::max(from, h * 3600)) / 3600;
-    const int clockHour = fc::wallOf(h * 3600 + 1).hour;
-    for (int i = 0; i < kCount; i++) v[i] += part * hourly(i, h, clockHour);
-  }
+  for (int i = 0; i < kCount; i++)
+    for (const Visit& x : visits(i, u))
+      if (x.from < to && x.to > from) v[i] += usedIn(i, std::max(from, x.from), std::min(to, x.to));
   return v;
 }
-double downPart(int i) { return i == kAtlas ? 0.93 : kWho[i].web && kWho[i].down + kWho[i].up > 0.2 ? std::clamp(kWho[i].down / (kWho[i].down + kWho[i].up), 0.08, 0.96) : person(i) ? 0.9 : 0.3; }
+double downPart(int i) {
+  if (i == kAtlas || i >= kCount) return 0.93;
+  const Who& w = kWho[i];
+  return w.down + w.up > 0.2 ? std::clamp(w.down / (w.down + w.up), w.web ? 0.08 : 0.01, 0.96) : person(i) ? 0.9 : 0.3;
+}
 
 std::string trafficAnswer(const std::string& mac, double from, double to, double u) {
   const std::vector<double> used = usedBetween(from, to, u);
@@ -990,6 +1262,502 @@ std::string flowStats(const std::string& period, size_t most, double u) {
   return j.end().end().text();
 }
 
+// ---- what the console has kept --------------------------------------------------------------------
+int clientAt(std::string_view mac) {
+  int i = 0;
+  while (i < kAll && macOf(i) != mac) i++;
+  return i < kAll ? i : -1;
+}
+int gearAt(std::string_view mac) {
+  int g = 0;
+  while (g < GEAR && kGear[g].mac != mac) g++;
+  return g < GEAR ? g : -1;
+}
+const char* ssidFor(int i) { return netOf(i) == HOME ? "Rivera" : netOf(i) == GUESTS ? "Rivera Guest" : "Rivera Things"; }
+int contentOf(int i) { return i < kCount && kWho[i].dbm < -75 ? 60 : 97; }
+std::string mediaOf(int mbps) { return mbps >= 10000 ? "10 GbE" : mbps >= 1000 ? "GbE" : "FE"; }
+/** The cable at the back door has got worse: it used to be good for 1 Gbps. */
+int speedThen(int i, const Visit& v) { return i == 11 && v.to != kOpen ? 1000 : i < kCount ? kWho[i].mbps : 1000; }
+
+/** The steps in which the console tells of a time: the longer that is, the longer they are. */
+struct Steps {
+  double step, first;
+  int n;
+  Steps(double from, double to, double u) {
+    const double span = to - from;
+    step = span < 1.01 * kDay ? 300 : span < 7.01 * kDay ? 3600 : span < 62 * kDay ? 8 * 3600 : 4 * kDay;
+    from = std::max(from, u - 79.6 * kDay), to = std::min(to, u);
+    first = std::floor(from / step) * step, n = std::max(0, static_cast<int>(std::ceil((to - first) / step)));
+  }
+  double at(int k) const { return first + k * step; }
+  /** Hands out the part that something had in each of them. */
+  template <class F>
+  void split(double from, double to, F&& take) const {
+    for (int k = std::max(0, static_cast<int>(std::floor((from - first) / step))); k < n && at(k) < to; k++) take(k, std::max(from, at(k)), std::min(to, at(k) + step));
+  }
+};
+struct Sum {  // of one step
+  double time = 0, signal = 0, weakest = 0, down = 0, up = 0;
+  uint64_t who = 0;
+  void add(int i, int at, double from, double to) {
+    const double used = usedIn(i, from, to, true), s = bandAt(i) ? signalAt(i, at) + 3 * (wave(from / 4000, i) - 0.5) : 0;
+    time += to - from, signal += s * (to - from), weakest = std::min(weakest, s - 4 * hash(from / 300 + i)), who |= 1ull << i;
+    down += used * downPart(i), up += used * (1 - downPart(i));
+  }
+};
+/** How busy a channel was at some time. In the evening more goes on, here and around the house. */
+Air airThen(int g, bool five, double t, double u) {
+  static const double around[3][3] = {{23, 34, 27}, {25, 31, 19}, {24, 16, 29}};  // what the neighbours take of the channels 1, 6 and 11
+  const double* l = five ? kAir[g - HALL].load5 : kAir[g - HALL].load2;
+  const int c = channelAt(g, five, t, u), now = five ? kAir[g - HALL].ch5 : kAir[g - HALL].ch2;
+  const double others = five ? l[2] * (c == now ? 1 : 0.5 + hash(c + g)) : around[g - HALL][c / 5];
+  const double before = std::clamp((u - t) / 5400, 0.0, 1.0), much = lively(hourOf(t));  // the last figures lead to the ones of now
+  auto w = [&](int k, double least, double more) { return (0.75 + 0.5 * wave(t / 5400, g * 10 + five * 5 + k)) * (1 + before * (least + more * much - 1)); };
+  return {l[0] * w(1, 0.3, 0.6), l[1] * w(2, 0.35, 0.55), others * w(3, 0.55, 0.4)};
+}
+std::string airSeries(int g, double from, double to, double u) {
+  const Steps s(from, to, u);
+  std::vector<std::array<Sum, 2>> sums(s.n);
+  for (int i = 0; i < kAll; i++)
+    if (bandAt(i))
+      for (const Visit& v : visits(i, u))
+        for (const Stay& x : v.stays)
+          if (x.at == g) s.split(x.from, std::min(x.to, u), [&](int k, double a, double b) { sums[k][bandAt(i) == 5].add(i, g, a, b); });
+  JsonOut j;
+  j.arr().obj().s("siteId", "site-1").s("deviceMac", kGear[g].mac).arr("series");
+  for (int k = 0; k < s.n; k++) {
+    j.obj().n("timestamp", s.at(k) * 1000).n("duration", s.step * 1000).arr("byRadioBand");
+    for (int five = 0; five < 2; five++) {
+      const Sum& x = sums[k][five];
+      const double t = std::min(s.at(k) + s.step / 2, u);
+      const Air a = airThen(g, five == 1, t, u);
+      const double total = std::min(97.0, a.sending + a.receiving + a.others), sent = 40 * s.step / 60 + x.down / 900;
+      const double again = (five ? kAir[g - HALL].load5[3] : kAir[g - HALL].load2[3]) * (0.6 + 0.022 * a.others) * (0.7 + 0.6 * wave(t / 9000, g * 3 + five + 40));
+      j.obj().s("radioBand", five ? "na" : "ng").n("distinctClientCount", std::popcount(x.who)).n("rxBytes", std::round(x.up)).n("txBytes", std::round(x.down));
+      j.n("avgTotalCuPct", total).n("avgRxSelfCuPct", a.receiving).n("avgTxSelfCuPct", a.sending).n("avgInterfCuPct", a.others).n("wifiTxAttemptPackets", std::round(sent)).n("wifiTxRetryPackets", std::round(sent * again / 100));
+      if (x.time > 0) j.n("avgClientSatisfactionScore", (five ? 97 : g == KIT ? 84 : 92) - again / 3).n("avgClientSignalDbm", x.signal / x.time).n("avgWeakestClientSignalDbm", x.weakest);
+      j.end();
+    }
+    j.end().end();
+  }
+  return j.end().end().end().text();
+}
+std::string clientSeries(int i, double from, double to, double u) {
+  const Steps s(from, to, u);
+  std::vector<std::map<int, Sum>> sums(s.n);
+  for (const Visit& v : visits(i, u))
+    for (const Stay& x : v.stays) s.split(x.from, std::min(x.to, u), [&](int k, double a, double b) { sums[k][x.at].add(i, x.at, a, b); });
+  const bool five = bandAt(i) == 5;
+  JsonOut j;
+  j.arr().obj().s("siteId", "site-1").s("clientId", macOf(i)).arr("series");
+  for (int k = 0; k < s.n; k++) {
+    if (sums[k].empty()) continue;
+    j.obj().n("timestamp", s.at(k) * 1000).n("duration", s.step * 1000).arr("byDevice");
+    for (const auto& [g, x] : sums[k]) {
+      j.obj().s("deviceMac", kGear[g].mac).n("durationMs", std::round(x.time * 1000)).n("rxBytes", std::round(x.down)).n("txBytes", std::round(x.up));
+      if (bandAt(i)) {
+        const double tries = 30 + x.down / 900, signal = x.signal / x.time, again = std::max(1.5, (-58 - signal) * 0.75) * (0.6 + 0.8 * wave(s.at(k) / 7000, i));
+        j.n("wifiRxAttemptPackets", std::round(tries)).n("wifiRxRetryPackets", std::round(tries * again / 100)).n("avgSatisfactionScore", contentOf(i) - 4 * hash(s.at(k) / 300 + i)).n("avgSignalDbm", signal);
+        j.arr("byRadioBand").obj().s("radioBand", five ? "na" : "ng").n("durationMs", std::round(x.time * 1000)).n("avgSignalDbm", signal).s("mostCommonChannelDescriptor", fc::fmt("%d:%d", channelAt(g, five, s.at(k), u), five ? 80 : 20)).end().end();
+      }
+      j.end();
+    }
+    j.end().end();
+  }
+  return j.end().end().end().text();
+}
+
+/** When the line was down: how long ago, and for how many seconds. The fourth time the power was out. */
+const double kOutages[][2] = {{9420, 112}, {3.4 * kDay, 41}, {17.3 * kDay, 1290}, {kPower, 215}, {61.2 * kDay, 340}, {74.6 * kDay, 58}};
+std::string lineSeries(double from, double to, double u) {
+  const Steps s(from, to, u);
+  std::vector<std::array<double, 2>> used(s.n);
+  for (int i = 0; i < kCount; i++)
+    for (const Visit& v : visits(i, u))
+      s.split(v.from, std::min(v.to, u), [&](int k, double a, double b) {
+        const double x = usedIn(i, a, b);
+        used[k][0] += x * downPart(i), used[k][1] += x * (1 - downPart(i));
+      });
+  JsonOut j;
+  j.arr().obj().s("siteId", "site-1").arr("series");
+  for (int k = 0; k < s.n; k++) {
+    const double t = s.at(k), lasts = std::min(s.step, u - t);
+    double out = 0;
+    for (const auto& [ago, took] : kOutages) out += std::max(0.0, std::min(t + lasts, opened(u) - ago + took) - std::max(t, opened(u) - ago));
+    j.obj().n("timestamp", t * 1000).n("duration", s.step * 1000).arr("byNetworkGroup").obj().s("networkGroup", "WAN").n("rxBytes", std::round(used[k][0])).n("txBytes", std::round(used[k][1]));
+    j.n("maxRxRateBps", std::round(1e6 * (610 + 320 * hash(t / 3600)))).n("maxTxRateBps", std::round(1e6 * (180 + 640 * std::pow(hash(t / 3600 + .5), 2)))).n("avgLatencyMs", 8.2 + 2.4 * wave(t / kDay, 61));
+    j.n("avgAvailabilityPct", 100 - 100 * out / lasts).n("uptimeS", lasts - out).n("downtimeS", out).s("mostCommonIspName", "Example Fiber").end().end().end();
+  }
+  return j.end().end().end().text();
+}
+
+std::string sessionRows(int i, double from, double to, double u) {
+  return wrap([&](JsonOut& j) {
+    if (i < 0) return;
+    for (const Visit& v : visits(i, u)) {
+      if (v.to == kOpen || v.from < from || v.from > to) continue;
+      const bool wired = !bandAt(i);
+      const double used = wired ? 0 : usedIn(i, v.from, v.to, true);
+      j.obj().s("_id", fc::fmt("ses-%d-%.0f", i, v.from)).s("mac", macOf(i)).n("assoc_time", std::floor(v.from)).n("duration", std::floor(v.to - v.from)).n("rx_bytes", std::round(used * (1 - downPart(i)))).n("tx_bytes", std::round(used * downPart(i))).b("is_wired", wired).s("ip", ipOf(i));
+      if (wired) j.s("sw_mac", kGear[atOf(i)].mac).s("sw_port", std::to_string(portOf(i)));
+      else j.s("ap_mac", kGear[v.stays.back().at].mac).n("satisfaction_avg", contentOf(i) - 3);
+      j.arr("roaming_sessions");
+      for (size_t k = wired ? v.stays.size() : v.stays.size() > 20 ? v.stays.size() - 20 : 0; k < v.stays.size(); k++) {
+        const Stay& x = v.stays[k];
+        j.obj().n("start_time", std::floor(x.from)).n("duration", std::floor(x.to - x.from)).s("ap_mac", kGear[x.at].mac).s("radio_band", bandAt(i) == 5 ? "na" : "ng").n("satisfaction_avg", contentOf(i) - 5 * hash(x.from)).end();
+      }
+      j.end().end();
+    }
+  });
+}
+std::string wifiRows(double from, double to, double u) {
+  struct Row {
+    int i, roams = 0, last = 0;
+    double used = 0, time = 0, signal = 0;
+  };
+  std::vector<Row> v;
+  double all = 0;
+  for (int i = 0; i < kAll; i++) {
+    Row r{i};
+    if (!bandAt(i)) continue;
+    for (const Visit& x : visits(i, u))
+      for (size_t k = 0; k < x.stays.size(); k++) {
+        const Stay& s = x.stays[k];
+        const double a = std::max(from, s.from), b = std::min({to, s.to, u});
+        if (b <= a) continue;
+        r.roams += k > 0 && s.from > from, r.last = s.at, r.time += b - a, r.signal += signalAt(i, s.at) * (b - a), r.used += usedIn(i, a, b, true);
+      }
+    if (r.time > 0) v.push_back(r), all += r.used;
+  }
+  JsonOut j;
+  j.obj().arr("client_details");
+  for (const Row& r : v) {
+    const bool five = bandAt(r.i) == 5;
+    const double signal = std::round(r.signal / r.time);
+    j.obj().s("band", five ? "na" : "ng").n("channel", channelAt(r.last, five, u, u)).n("channel_width", five ? 80 : 20).s("last_ap_mac", kGear[r.last].mac).n("roams_count", r.roams).n("satisfaction_avg", contentOf(r.i) - 2).n("signal_avg", signal).s("standard", r.last != KIT ? "WIFI_6" : five ? "WIFI_5" : "WIFI_4");
+    j.n("total_traffic_percentage", 100 * r.used / std::max(all, 1.0)).n("tx_retries_percentage", std::max(1.4, (-58 - signal) * 0.75)).obj("client").s("mac", macOf(r.i)).s("name", called(r.i)).s("hostname", hostOf(r.i)).end().end();
+  }
+  return j.end().end().text();
+}
+std::string pathOf(int i, double u) {
+  static const double took[GEAR] = {0, 0.21, 0.34, 0.39, 0.94, 1.07, 1.32};  // ms to the gateway
+  JsonOut j;
+  j.obj().arr("hops").obj().s("mac", macOf(i)).s("name", called(i)).s("deviceType", "client").end();
+  for (int g = placeOf(i, clock(u)); g >= 0; g = kUp[g][0]) {
+    j.obj().s("mac", kGear[g].mac).s("name", kGear[g].name).s("deviceType", kGear[g].type);
+    if (g != GW) {
+      const double w = 0.85 + 0.5 * wave(u / 30, g + 80), step = took[g] - took[kUp[g][0]];
+      j.obj("pathmon").arr("targets");
+      for (int k = 0; k < 2; k++) j.obj().s("type", k ? "uplink" : "gateway").s("family", "ipv4").n("latencyUs", std::round(1000 * w * (k ? step : took[g]))).n("jitterUs", std::round(1000 * took[g] * (0.05 + 0.15 * wave(u / 20, g + 90)))).s("state", "reachable").s("targetMac", kGear[k ? kUp[g][0] : GW].mac).end();
+      j.end().end();
+    }
+    j.end();
+  }
+  return j.end().obj("isp").s("name", "Example Fiber").end().end().text();
+}
+std::string earsOf(int g, double u) {
+  static const int dbm[3][2] = {{-57, -68}, {-61, -72}, {-73, -84}};  // hallway and loft, hallway and kitchen, loft and kitchen
+  JsonOut j;
+  j.arr();
+  for (int k = HALL; k <= KIT; k++)
+    for (int five = 0; k != g && five < 2; five++)
+      j.obj().s("band", five ? "na" : "ng").s("bssid", fc::fmt("02:00:5e:30:%02x:%02x", k, five)).n("channel", five ? kAir[k - HALL].ch5 : kAir[k - HALL].ch2).n("channel_width", five ? 80 : 20).n("last_seen", std::floor(u) - 20).s("mac", kGear[k].mac).s("name", kGear[k].name).n("signal", dbm[g + k - HALL * 2 - 1][five] - (g > k ? 1 : 0)).end();
+  return j.end().text();
+}
+std::string macRows(const std::string& body, double u) {
+  const fc::JsonDoc d(body);
+  JsonOut j;
+  j.arr();
+  for (fc::Json x : d.root()) {
+    const int g = gearAt(x["mac"].view());
+    if (g < 0) continue;
+    j.obj().s("mac", kGear[g].mac).arr("ports");
+    for (fc::Json p : x["ports"]) {
+      j.obj().n("port_idx", p.i()).arr("mac_table");
+      for (const auto& [mac, vlan] : behind(g, p.i(), clock(u))) j.obj().s("mac", mac).n("vlan", vlan).n("age", std::floor(270 * std::pow(hash(std::floor(u / 40) + mac.back() * 7 + mac[mac.size() - 2]), 2))).end();
+      j.end().end();
+    }
+    j.end().end();
+  }
+  return j.end().text();
+}
+constexpr double kLoop = 12.4 * kDay;  // so long ago somebody plugged one cable into two sockets in the workshop
+std::string plugRows(double from, double to, double u) {
+  JsonOut j;
+  j.arr();
+  auto row = [&](double t, const char* type, int g, int port, int i, const char* trouble = nullptr) {
+    if (t < std::max(from, u - 30 * kDay) || t > std::min(to, u)) return;
+    j.obj().n("timestamp", std::floor(t * 1000)).s("type", type).n("port_idx", port).s("source_mac", kGear[g].mac).s("source_name", kGear[g].name);
+    if (i >= 0) j.s("mac", macOf(i)).s("name", called(i));
+    if (trouble) j.s("anomaly_type", trouble);
+    j.end();
+  };
+  for (int i = 0; i < kAll; i++)
+    if (!bandAt(i))
+      for (const Visit& v : visits(i, u)) row(v.from, "CLIENT_CONNECTED", atOf(i), portOf(i), i), row(v.to, "CLIENT_DISCONNECTED", atOf(i), portOf(i), i);
+  const double begun = opened(u);
+  row(begun - kLoop, "ANOMALY_STARTED", SHOP, 6, -1, "NETWORK_LOOP_DETECTED_BY_STP"), row(begun - kLoop + 236, "ANOMALY_ENDED", SHOP, 6, -1, "NETWORK_LOOP_DETECTED_BY_STP");
+  row(begun - 6.1 * kDay, "CONFIG_MODIFIED", RACK, 1, -1);
+  return j.end().text();
+}
+std::string leaseRows(double u) {
+  JsonOut j;
+  j.obj().arr("dhcp_lease_info");
+  for (int i = 0; i < kAll; i++) {
+    const std::string fixed = fixedOf(i);
+    const double until = leasedUntil(i, u);
+    if (!until && fixed.empty()) continue;
+    j.obj().s("ip", ipOf(i)).s("mac", macOf(i)).s("display_name", called(i)).s("hostname", hostOf(i)).s("network_id", kNet[netOf(i)]).n("lease_expiration_time", fixed.empty() ? std::floor(until) : 0).s("status", i < kCount && present(i) ? "online" : "offline").b("use_fixedip", !fixed.empty());
+    if (!fixed.empty()) j.s("fixed_ip", fixed);
+    j.end();
+  }
+  return j.end().end().text();
+}
+std::string routeRows() {
+  JsonOut j;
+  j.obj().arr("items");
+  auto row = [&](const std::string& to, const char* origin, const char* at, const char* gateway, const char* note) {
+    j.obj().s("destination", to).s("type", "unicast").s("origin", origin).n("scope", gateway ? 0 : 253);
+    if (gateway) j.n("distance", 1).s("description", note);
+    j.arr("nexthops").obj().s("interface", at).b("in_use", true).n("weight", 1);
+    if (gateway) j.s("gateway", gateway);
+    j.end().end().end();
+  };
+  for (int k = 0; k < 4; k++) row(fc::fmt("192.168.%d.0/24", kVlan[k]), "Kernel", kNet[k], nullptr, "");
+  row("10.20.0.0/16", "Static", kNet[HOME], "192.168.1.10", "Virtual machines on VAULT");
+  row("0.0.0.0/0", "Static", "net-wan", "192.0.2.1", "WAN_DEFAULT_GATEWAY:net-wan");
+  return j.end().b("truncated", false).end().text();
+}
+
+// ---- the console's own log -----------------------------------------------------------------------
+struct Saying {
+  const char *event, *category, *part, *severity, *title, *text;
+};
+enum Told { ROAMED, AIR_IN, AIR_OUT, WIRE_IN, WIRE_OUT, EDIT, EDITS, CAME, MOVED, DOWN, BACK, LOSS, DARK, UPDATED, OFFERED, NEWER, THREAT, TOLD };
+const Saying kTold[TOLD] = {
+    {"CLIENT_ROAMED", "CLIENT_DEVICES", "MONITORING_WIFI", "LOW", "WiFi Client Roamed", "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm."},
+    {"CLIENT_CONNECTED_WIRELESS", "CLIENT_DEVICES", "MONITORING_WIFI", "LOW", "WiFi Client Connected", "{CLIENT} connected to {WLAN} on {DEVICE}. Connection Info: {WIFI_STATS}. IP: {IP}"},
+    {"CLIENT_DISCONNECTED_WIRELESS", "CLIENT_DEVICES", "MONITORING_WIFI", "LOW", "WiFi Client Disconnected", "{CLIENT} disconnected from {WLAN}. Time Connected: {DURATION}. Data Used: {DATA_UP} (up) / {DATA_DOWN} (down). Last Connected To: {DEVICE} at {SIGNAL_STRENGTH} dBm."},
+    {"CLIENT_CONNECTED_WIRED", "CLIENT_DEVICES", "MONITORING_WIRED", "LOW", "Wired Client Connected", "{CLIENT} connected to {NETWORK} on {DEVICE_WITH_PORT}. Link Speed: {CONNECTION_SPEED}. IP: {IP}"},
+    {"CLIENT_DISCONNECTED_WIRED", "CLIENT_DEVICES", "MONITORING_WIRED", "LOW", "Wired Client Disconnected", "{CLIENT} disconnected from {NETWORK} on {DEVICE_WITH_PORT}. Time Connected: {DURATION}. Data Used: {DATA_UP} (up) / {DATA_DOWN} (down)."},
+    {"MADE_CHANGES", "AUDIT", "SYSTEM_ADMIN", "MEDIUM", "Config Modified", "{ADMIN} made a change to {SETTING_NAME} in {OBJECT} {SECTION} settings. Source IP: {IP}"},
+    {"MADE_CHANGES", "AUDIT", "SYSTEM_ADMIN", "MEDIUM", "Config Modified", "{ADMIN} made {COUNT} changes to {OBJECT} {SECTION} settings."},
+    {"ADMIN_ACCESS", "AUDIT", "SYSTEM_ADMIN", "MEDIUM", "Network Accessed", "{ADMIN} accessed UniFi Network using the {PLATFORM}. Source IP: {IP}"},
+    {"AP_CHANGED_CHANNELS", "UNIFI_DEVICES", "SYSTEM_WIFI", "LOW", "AP Channel Change", "{DEVICE} moved to channel {CHANNEL} from {PREVIOUS_CHANNEL}."},
+    {"NETWORK_WAN_FAILED", "INTERNET_AND_WAN", "INTERNET_OUTAGE_AND_FAILOVER", "VERY_HIGH", "{WAN_ID} Internet Down", "Internet connection {WAN_ID} {ISP_NAME} on port {PORT} is down."},
+    {"NETWORK_WAN_FAILED_TEMPORARY", "INTERNET_AND_WAN", "INTERNET_OUTAGE_AND_FAILOVER", "MEDIUM", "{WAN_ID} Temporary Internet Disconnection", "Internet connection {WAN_ID} {ISP_NAME} on port {PORT} is restored after a temporary disconnection."},
+    {"ISP_PACKET_LOSS", "INTERNET_AND_WAN", "INTERNET_PERFORMANCE", "MEDIUM", "{WAN_ID} Packet Loss Detected", "Internet connection {WAN_ID} {ISP_NAME} on port {PORT} is experiencing packet loss."},
+    {"MULTIPLE_DEVICES_UNREACHABLE", "UNIFI_DEVICES", "SYSTEM_DEVICES", "VERY_HIGH", "Multiple Devices Offline", "Multiple devices went offline."},
+    {"FIRMWARE_UPDATED", "SOFTWARE_UPDATES", "SYSTEM_DEVICES", "MEDIUM", "Device Updated", "{DEVICE} has updated to {VERSION}"},
+    {"FIRMWARE_UPDATE_AVAILABLE", "SOFTWARE_UPDATES", "SYSTEM_DEVICES", "MEDIUM", "Device Update Available", "{DEVICE} is ready to update to {VERSION}"},
+    {"NETWORK_UPDATED", "SOFTWARE_UPDATES", "SYSTEM_NETWORK", "MEDIUM", "Network Updated", "UniFi Network has updated to {VERSION}"},
+    {"THREAT_BLOCKED", "SECURITY", "SECURITY_INTRUSION_PREVENTION", "HIGH", "Threat Detected and Blocked", "A network intrusion attempt from {SRC_IP} to {DST_IP} has been detected and blocked."},
+};
+struct Entry {
+  double t;
+  Told kind;
+  std::string id, with;  // with: what stands in for the names in braces, as JSON
+};
+
+/** What Sam and Ava have changed: how many days ago and when, what, and the values before and after. */
+struct Edited {
+  int days;
+  double hour;
+  const char *who, *section, *objectId, *object, *setting, *values;
+};
+const Edited kEdited[] = {
+    {2, 20.4, "Sam", "WLAN_CONFIGURATION", "wlan-0", "Rivera", "fast_roaming_enabled", R"([{"property":"fast_roaming_enabled","property_path":"fast_roaming_enabled","type":"UPDATE","old_value":false,"new_value":true}])"},
+    {6, 18.9, "Sam", "NETWORK_CONFIGURATION", "net-guests", "Guests", "dhcpd_leasetime", R"([{"property":"dhcpd_leasetime","property_path":"dhcpd_leasetime","type":"UPDATE","old_value":86400,"new_value":14400}])"},
+    {9, 9.7, "Ava", "WLAN_CONFIGURATION", "wlan-1", "Rivera Things", "x_passphrase", R"([{"property":"x_passphrase","property_path":"x_passphrase","type":"UPDATE","old_value":"an older invented password","new_value":"an invented password"}])"},
+    {13, 21.2, "Sam", "DEVICE", "02:00:5e:10:00:02", "Core", "stp_priority", R"([{"property":"stp_priority","property_path":"stp_priority","type":"UPDATE","old_value":"32768","new_value":"4096"}])"},
+    {20, 19.6, "Sam", "SETTINGS_SECURITY", "set-ips", "ips", "enabled_networks", R"([{"property":"enabled_networks","property_path":"enabled_networks","type":"ADD","old_value":null,"new_value":"net-guests","new_value_reference_name":"Guests"}])"},
+    {33, 11.1, "Sam", "WLAN_CONFIGURATION", "wlan-1", "Rivera Things", nullptr, R"([{"property":"hide_ssid","property_path":"hide_ssid","type":"UPDATE","old_value":true,"new_value":false},{"property":"l2_isolation","property_path":"l2_isolation","type":"UPDATE","old_value":true,"new_value":false}])"},
+    {47, 16.3, "Sam", "NETWORK_CONFIGURATION", "net-cams", "Cameras", "internet_access_enabled", R"([{"property":"internet_access_enabled","property_path":"internet_access_enabled","type":"UPDATE","old_value":true,"new_value":false}])"},
+    {71, 10.2, "Ava", "WLAN_CONFIGURATION", "wlan-2", "Rivera Guest", "enabled", R"([{"property":"enabled","property_path":"enabled","type":"UPDATE","old_value":false,"new_value":true}])"},
+};
+/** The computer it was done from. */
+int deskOf(std::string_view who) { return who == "Sam" ? kAtlas : 28; }
+/** "act-move-0" and "act-3": the console keeps the values of each change under an address of its own. */
+std::string valuesOf(const std::string& id, double u) {
+  JsonOut j;
+  j.obj().s("operation", "UPDATED");
+  const size_t k = static_cast<size_t>(std::max(0, atoi(id.c_str() + id.rfind('-') + 1)));
+  if (fc::startsWith(id, "act-move-")) {
+    const std::vector<Move>& v = moves(opened(u));
+    if (k >= v.size()) return "";
+    const char* name = v[k].five ? "wifi1" : "wifi0";
+    j.s("change_key", "DEVICE").arr("updates").obj().s("property", "radio_table.channel").s("property_path", fc::fmt("radio_table[%s].channel", name)).s("type", "UPDATE").n("old_value", v[k].from).n("new_value", v[k].to).s("collection_key_value", name).s("collection_key_value_reference_name", v[k].five ? "5 GHz" : "2.4 GHz").end().end();
+    return j.end().text();
+  }
+  if (!fc::startsWith(id, "act-") || k >= std::size(kEdited)) return "";
+  const Edited& c = kEdited[k];
+  const std::string_view section = c.section;
+  j.s("change_key", section == "DEVICE" ? "DEVICE" : section[0] == 'W' ? "WIFI" : section[0] == 'N' ? "NETWORK" : "SECURITY").raw("updates", c.values);
+  return j.obj("admin").s("name", std::string(c.who) + " Rivera").end().s("ip", ipOf(deskOf(c.who))).s("platform", "WEB").end().text();
+}
+std::string sizeText(double bytes) {
+  static const char* const units[] = {"B", "KB", "MB", "GB", "TB"};
+  int k = 0;
+  for (; bytes >= 1000 && k < 4; k++) bytes /= 1000;
+  return fc::fmt("%.*f %s", k ? 2 : 0, bytes, units[k]);
+}
+/** Everything the log has to tell up to this moment, the latest first. */
+std::vector<Entry> logged(double u) {
+  std::vector<Entry> v;
+  const double begun = opened(u);
+  auto add = [&](double t, Told kind, const std::string& id, auto&& with) {
+    if (t > u - 1 || t < u - 90 * kDay) return;
+    JsonOut p;
+    p.obj(), with(p), p.obj("CONSOLE_NAME").s("id", "site-1").s("name", "Rivera house").end();
+    v.push_back({t, kind, id, p.end().take()});
+  };
+  auto part = [](JsonOut& p, const char* key, const std::string& id, const std::string& name) { p.obj(key).s("id", id).s("name", name).end(); };
+  auto device = [](JsonOut& p, const char* key, int g) { p.obj(key).s("id", kGear[g].mac).s("name", kGear[g].name).s("model", kGear[g].code).s("model_name", kGear[g].full).s("ip", kGear[g].ip).end(); };
+
+  // Who came, moved and went. The console keeps this for about a week.
+  const double week = u - 8 * kDay;
+  for (int i = 0; i < kAll; i++) {
+    const bool five = bandAt(i) == 5, wired = !bandAt(i);
+    auto client = [&](JsonOut& p) { part(p, "CLIENT", macOf(i), called(i)); };
+    auto radio = [&](JsonOut& p, int g, double t, const char* channel, const char* band, const char* signal) {
+      part(p, channel, "", std::to_string(channelAt(g, five, t, u))), part(p, band, "", five ? "na" : "ng"), part(p, signal, "", fc::fmt("%.0f", signalAt(i, g)));
+    };
+    auto air = [&](JsonOut& p, int g, double t) {
+      radio(p, g, t, "CHANNEL", "RADIO_BAND", "SIGNAL_STRENGTH"), part(p, "CHANNEL_WIDTH", "", five ? "80" : "20"), part(p, "WLAN", fc::fmt("wlan-%d", netOf(i) == HOME ? 0 : netOf(i) == GUESTS ? 2 : 1), ssidFor(i));
+      part(p, "WIFI_STATS", "", fc::fmt("Ch. %d (%s, %d MHz), %.0f dBm", channelAt(g, five, t, u), five ? "5 GHz" : "2.4 GHz", five ? 80 : 20, signalAt(i, g)));
+    };
+    auto cable = [&](JsonOut& p) { device(p, "DEVICE_WITH_PORT", atOf(i)), part(p, "PORT", "", std::to_string(portOf(i))), p.obj("NETWORK").s("id", kNet[netOf(i)]).s("name", kNetName[netOf(i)]).n("vlan_id", kVlan[netOf(i)]).end(); };
+    for (const Visit& x : visits(i, u)) {
+      if (x.to < week) continue;
+      const std::string id = fc::fmt("log-%d-%.0f-", i, x.from);
+      if (x.from > week) add(x.from, wired ? WIRE_IN : AIR_IN, id + "in", [&](JsonOut& p) {
+        client(p), part(p, "IP", "", ipOf(i));
+        if (wired) cable(p), part(p, "CONNECTION_SPEED", macOf(i), mediaOf(speedThen(i, x)));
+        else device(p, "DEVICE", x.stays[0].at), air(p, x.stays[0].at, x.from);
+      });
+      for (size_t k = 1; k < x.stays.size(); k++) {
+        const Stay &a = x.stays[k - 1], &b = x.stays[k];
+        if (b.from > week && a.at != b.at) add(b.from, ROAMED, id + fc::fmt("%.0f", b.from), [&](JsonOut& p) { client(p), device(p, "DEVICE_FROM", a.at), device(p, "DEVICE_TO", b.at), air(p, b.at, b.from), radio(p, a.at, b.from, "PREVIOUS_CHANNEL", "PREVIOUS_RADIO_BAND", "PREVIOUS_SIGNAL_STRENGTH"); });
+      }
+      if (x.to != kOpen) add(x.to, wired ? WIRE_OUT : AIR_OUT, id + "out", [&](JsonOut& p) {
+        const double used = usedIn(i, x.from, x.to, true), down = used * downPart(i), up = used - down, lasted = std::floor(x.to - x.from);
+        client(p), part(p, "DURATION", fc::fmt("%.0f", lasted), fc::spanOf(lasted)), part(p, "DATA_DOWN", fc::fmt("%.0f", down), sizeText(down)), part(p, "DATA_UP", fc::fmt("%.0f", up), sizeText(up));
+        if (wired) cable(p);
+        else device(p, "DEVICE", x.stays.back().at), air(p, x.stays.back().at, x.to);
+      });
+    }
+  }
+
+  // What the console changed by itself, and what the access point then did.
+  const std::vector<Move>& all = moves(begun);
+  for (size_t n = 0; n < all.size(); n++) {
+    const Move& m = all[n];
+    const int k = static_cast<int>(n);
+    add(m.t, EDIT, fc::fmt("log-move-%d", k), [&](JsonOut& p) { part(p, "ADMIN", "UNKNOWN", ""), part(p, "ADMIN_ACTIVITY_ID", fc::fmt("act-move-%d", k), ""), part(p, "OBJECT", kGear[m.g].mac, kGear[m.g].name), part(p, "SECTION", "DEVICE", ""), p.obj("SETTING_NAME").s("collection", "radio_table").s("id", "radio_table.channel").end(); });
+    if (const double then = m.t + 26 + 31 * hash(k); then > week) add(then, MOVED, fc::fmt("log-moved-%d", k), [&](JsonOut& p) {
+      device(p, "DEVICE", m.g), part(p, "RADIO_BAND", "", m.five ? "na" : "ng");
+      for (bool old : {false, true}) p.obj(old ? "PREVIOUS_CHANNEL" : "CHANNEL").s("name", std::to_string(old ? m.from : m.to)).s("radio_band", m.five ? "na" : "ng").end();
+    });
+  }
+  auto admin = [&](JsonOut& p, const std::string& who, int from, const char* platform) { part(p, "ADMIN", "admin-" + fc::lower(who), who + " Rivera"), part(p, "IP", "", ipOf(from)), part(p, "PLATFORM", fc::upper(platform), platform); };
+  for (size_t n = 0; n < std::size(kEdited); n++) {
+    const Edited& c = kEdited[n];
+    const int k = static_cast<int>(n);
+    const double t = fc::midnight(begun, c.days) + c.hour * 3600;
+    add(t, c.setting ? EDIT : EDITS, fc::fmt("log-change-%d", k), [&](JsonOut& p) {
+      admin(p, c.who, deskOf(c.who), "web"), part(p, "ADMIN_ACTIVITY_ID", fc::fmt("act-%d", k), ""), part(p, "OBJECT", c.objectId, c.object), part(p, "SECTION", c.section, "");
+      if (c.setting) p.obj("SETTING_NAME").s("id", c.setting).end();
+      else part(p, "COUNT", "", "2");
+    });
+    add(t - 260, CAME, fc::fmt("log-came-%d", k), [&](JsonOut& p) { admin(p, c.who, deskOf(c.who), "web"); });
+  }
+  for (int d = 0; d < 31; d++)
+    if (const bool sam = hash(d * 5.1) < 0.7; hash(d * 1.9) < 0.45) add(fc::midnight(begun, d) + 3600 * (9 + 13 * hash(d * 2.3)), CAME, fc::fmt("log-seen-%d", d), [&](JsonOut& p) { admin(p, sam ? "Sam" : "Ava", sam ? kSam : kSam + 1, "iOS"); });
+
+  // The line and the devices.
+  auto line = [&](JsonOut& p) { part(p, "WAN_ID", "WAN", "WAN1"), part(p, "ISP_NAME", "", "Example Fiber"), part(p, "PORT", "", "10"), device(p, "DEVICE", GW); };
+  for (size_t n = 0; n < std::size(kOutages); n++) {
+    const double from = begun - kOutages[n][0], took = kOutages[n][1];
+    if (took > 300) add(from, DOWN, fc::fmt("log-line-%d", static_cast<int>(n)), line);
+    add(from + took, BACK, fc::fmt("log-line-%d-back", static_cast<int>(n)), [&](JsonOut& p) { line(p), part(p, "DURATION", fc::fmt("%.0f", took), fc::spanOf(took)); });
+  }
+  for (double ago : {71000.0, 26.4 * kDay, 52.7 * kDay}) add(begun - ago, LOSS, fc::fmt("log-loss-%.0f", ago), line);
+  add(begun - kPower + 60, DARK, "log-dark", [&](JsonOut& p) { part(p, "COUNT", "", "6"); });
+  auto version = [&](double ago, Told kind, int g, const char* was, const char* is) {
+    add(begun - ago, kind, fc::fmt("log-version-%d", g), [&](JsonOut& p) {
+      if (g >= 0) device(p, "DEVICE", g);
+      if (was) part(p, "PREVIOUS_VERSION", was, was);
+      part(p, "VERSION", is, is);
+    });
+  };
+  version(kUpdated[1], UPDATED, LOFT, "8.0.28", "8.0.33"), version(kUpdated[0], UPDATED, HALL, "8.0.28", "8.0.33"), version(2.8 * kDay, OFFERED, KIT, nullptr, "8.0.41"), version(9.3 * kDay, NEWER, -1, "11.2.41", "11.2.48");
+
+  // Now and then an attack got as far as a port that leads into the house. The flows of the same time have it too.
+  thread_local std::map<int, Seen> threats;
+  for (int d = static_cast<int>(std::floor(u / kDay)), oldest = d - 30; d > oldest; d--) {
+    const auto [it, fresh] = threats.try_emplace(d);
+    Seen& f = it->second;
+    if (fresh) {
+      const State* const as = std::exchange(house, nullptr);  // the way it was before anything was changed
+      const double from = std::ceil((d + hash(d)) * kDay / kSlot);
+      for (double k = from; k < from + 9000 && !f.t; k++)
+        if (Seen x = flowAt(k); x.sign >= 0 && x.to >= 0 && x.risk == 2) f = std::move(x);
+      house = as;
+    }
+    if (f.t && !spared(f)) add(f.t, THREAT, fc::fmt("log-threat-%d", d), [&](JsonOut& p) { part(p, "SRC_IP", f.away, f.away), part(p, "DST_IP", ipOf(f.to), ipOf(f.to)), device(p, "DEVICE", GW); });
+  }
+  std::stable_sort(v.begin(), v.end(), [](const Entry& a, const Entry& b) { return a.t > b.t; });
+  return v;
+}
+void logRow(JsonOut& j, const Entry& e) {
+  const Saying& k = kTold[e.kind];
+  j.obj().s("id", e.id).n("timestamp", std::floor(e.t * 1000)).s("key", k.event).s("event", k.event).s("category", k.category).s("subcategory", k.part).s("severity", k.severity).s("status", "NEW").s("title_raw", k.title).s("message_raw", k.text).raw("parameters", e.with).end();
+}
+std::string logAnswer(const std::string& body, bool counts, double u) {
+  const fc::JsonDoc d(body);
+  const fc::Json q = d.root();
+  const double from = q["timestampFrom"].num() / 1000, to = q["timestampTo"].num(u * 1000) / 1000;
+  const std::string words = fc::lower(q["searchText"].str());
+  auto among = [](fc::Json list, std::string_view s) {
+    if (!list.size()) return true;
+    for (fc::Json x : list)
+      if (x.view() == s) return true;
+    return false;
+  };
+  std::vector<Entry> v = logged(u);
+  std::erase_if(v, [&](const Entry& e) {
+    const Saying& k = kTold[e.kind];
+    if (e.t < from || e.t > to || !among(q["severities"], k.severity) || !among(q["categories"], k.category) || !among(q["events"], k.event)) return true;
+    if (const fc::Json macs = q["clientDeviceMacs"]; macs.size()) {
+      bool has = false;
+      for (fc::Json m : macs) has |= e.with.find("\"" + m.str() + "\"") != std::string::npos;
+      if (!has) return true;
+    }
+    if (words.empty()) return false;
+    JsonOut o;
+    logRow(o, e);
+    const fc::JsonDoc one(o.take());
+    const LogEntry x = read::entry(one.root());
+    return fc::lower(x.title + " " + x.line()).find(words) == std::string::npos;
+  });
+  JsonOut j;
+  j.obj();
+  if (counts) {
+    std::map<std::string, int> events, categories;
+    for (const Entry& e : v) events[kTold[e.kind].event]++, categories[kTold[e.kind].category]++;
+    for (const auto* m : {&categories, &events}) {
+      j.arr(m == &events ? "events" : "categories");
+      for (const auto& [name, n] : *m) j.obj().s("name", name).n("count", n).end();
+      j.end();
+    }
+    return j.end().text();
+  }
+  const size_t size = static_cast<size_t>(std::clamp(q["pageSize"].i(50), 1, 1000)), first = static_cast<size_t>(std::max(0, q["pageNumber"].i())) * size;
+  j.arr("data");
+  for (size_t k = first; k < v.size() && k < first + size; k++) logRow(j, v[k]);
+  return j.end().n("page_number", q["pageNumber"].i()).n("total_element_count", static_cast<double>(v.size())).n("total_page_count", static_cast<double>((v.size() + size - 1) / size)).end().text();
+}
+
 // ---- UniFi's official API, as far as changes need it ----------------------------------------------
 int endNumber(const std::string& s) { return atoi(s.c_str() + s.rfind('-') + 1); }
 /** The firewall policies as the official API shows them. */
@@ -1086,12 +1854,19 @@ class Demo : public Source {
     fc::HttpReply r;
     r.ms = 7 + 5 * hash(fc::nowSec());
     if (dark(GW)) return r;  // the console is the gateway
+    if (path.find("/stats/recent/series?") != std::string::npos) {
+      r.body = series(path, now.state.u), r.status = r.body.empty() ? 404 : 200;
+      return r;
+    }
     const size_t in = path.find("/default/"), official = path.find("/integration/v1/");
     const std::string p = path.substr(in == std::string::npos ? official + 16 : in + 9), what = p.substr(0, p.find('?'));
     if (in == std::string::npos) r.body = answerOfficial(p, now.state.u);
     else if (what == "stat/rogueap") r.body = nearby(now.state.u, param(p, "start"));
     else if (what == "traffic" || fc::startsWith(what, "traffic/")) r.body = trafficAnswer(what.size() > 8 ? what.substr(8) : "", param(p, "start") / 1000, param(p, "end") / 1000, now.state.u);
     else if (what == "traffic-flow-latest-statistics") r.body = flowStats(p.substr(p.find("period=") + 7, p.find('&') - p.find("period=") - 7), static_cast<size_t>(std::max(10.0, param(p, "top"))), now.state.u);
+    else if (what == "stat/session") r.body = sessionRows(clientAt(p.substr(p.find("mac=") + 4, 17)), param(p, "start"), param(p, "end"), now.state.u);
+    else if (what == "wifi-stats/details") r.body = wifiRows(param(p, "start") / 1000, param(p, "end") / 1000, now.state.u);
+    else if (what == "ports/history/timeline") r.body = plugRows(param(p, "start") / 1000, param(p, "end") / 1000, now.state.u);
     else r.body = answer(what, now.state.u);
     r.status = r.body.empty() ? 404 : 200;
     return r;
@@ -1100,8 +1875,10 @@ class Demo : public Source {
     const At now(*this);
     fc::HttpReply r;
     if (dark(GW)) return r;
-    if (path.size() > 14 && path.compare(path.size() - 14, 14, "/traffic-flows") == 0) r.body = flowsAnswer(body, now.state.u), r.status = 200;
-    else r.status = 404;
+    if (path.size() > 14 && path.compare(path.size() - 14, 14, "/traffic-flows") == 0) r.body = flowsAnswer(body, now.state.u);
+    else if (path.ends_with("/system-log/all") || path.ends_with("/system-log/count")) r.body = logAnswer(body, path.ends_with("count"), now.state.u);
+    else if (path.ends_with("/ports/mac-tables")) r.body = macRows(body, now.state.u);
+    r.status = r.body.empty() ? 404 : 200;
     return r;
   }
   fc::HttpReply send(fc::HttpsWriter::Method m, const std::string& path, const std::string& body) override {
@@ -1157,39 +1934,29 @@ class Demo : public Source {
       const char* text;
       int port = 0, was = 0;
     };
-    const std::string back = macOf(11), sam = macOf(kSam), atlas = macOf(kAtlas), garden = macOf(37), game = macOf(4), wx = macOf(kCount - 1), headset = macOf(31);
+    const std::string back = macOf(11), wx = macOf(kCount - 1);
     const Old old[] = {
         {29.0 * 3600, Happening::Software, 0, kGear[LOFT].mac, "Loft was updated to 8.0.33"},
         {28.9 * 3600, Happening::Gear, 3, kGear[LOFT].mac, "Loft is back online after 1 min 40 s"},
         {22370, Happening::Fresh, 1, wx.c_str(), "New client on Things: Weather station"},
-        {14100, Happening::Leave, 0, game.c_str(), "Game console disconnected after 2 h 31 min"},
         {9420, Happening::Line, 2, "", "Internet went down"},
         {9308, Happening::Line, 3, "", "Internet is back up after 1 min 52 s"},
-        {7900, Happening::Join, 0, game.c_str(), "Game console connected to Study rack, port 4 at 1 Gbps"},
-        {4680, Happening::Join, 0, headset.c_str(), "Headset connected to Rivera on Loft"},
-        {2580, Happening::Join, 0, garden.c_str(), "Garden camera connected to Rivera Things on Kitchen"},
         {1620, Happening::Speed, 1, kGear[RACK].mac, "Study rack, port 14: link speed dropped from 1 Gbps to 100 Mbps", 14, 1000},
-        {1600, Happening::Join, 0, back.c_str(), "Back door camera connected to Study rack, port 14 at 100 Mbps"},
-        {720, Happening::Join, 0, atlas.c_str(), "ATLAS connected to Core, port 7 at 10 Gbps"},
-        {95, Happening::Move, 0, sam.c_str(), "Sam's iPhone roamed from Loft to Hallway"},
     };
     for (const Old& o : old) h.log.push_back({now - o.ago, o.kind, o.weight, o.mac, o.text, o.port, o.was});
     h.cables[{kGear[RACK].mac, 14}] = {back, 1000, now - 1650, 100, now - 1620, true};
-    // The days before: people coming home, moving about and going to bed.
-    static const int roamers[] = {20, 21, 22, 25, 28, 29, 31};
-    for (int day = 1; day <= 6; day++)
-      for (int who : roamers) {
-        const double base = now - day * 86400.0 - 4 * 3600 * hash(day * 31 + who), stay = std::floor((2.2 + 9 * hash(day * 17 + who * 2)) * 60) * 60;
-        const std::string mac = macOf(who), name = kWho[who].name, ssid = kWho[who].net == HOME ? "Rivera" : "Rivera Things";
-        const int steps = 1 + static_cast<int>(4 * hash(day * 7 + who * 3));
-        int ap = HALL + static_cast<int>(3 * hash(day + who * 5)) % 3;
-        h.log.push_back({base - stay, Happening::Join, 0, mac, name + " connected to " + ssid + " on " + kGear[ap].name});
-        for (int s = 0; s < steps; s++) {
-          const int next = HALL + (ap - HALL + 1 + (hash(day * 11 + s * 5 + who) > 0.5)) % 3;
-          h.log.push_back({base - stay * (0.92 - 0.2 * s) + 900 * hash(s + who * day), Happening::Move, 0, mac, name + " roamed from " + kGear[ap].name + " to " + kGear[next].name});
-          ap = next;
-        }
-        h.log.push_back({base, Happening::Leave, 0, mac, name + " disconnected after " + fc::spanOf(stay)});
+    // People coming home, moving about and going to bed, the way the console has it.
+    const At there(*this);
+    for (int i = 0; i < kAll; i++)
+      for (const Visit& v : visits(i, now)) {
+        const std::string mac = macOf(i), name = called(i);
+        auto add = [&](double t, Happening::Kind kind, const std::string& text) {
+          if (t > now - 6 * kDay && t < now) h.log.push_back({t, kind, 0, mac, name + text});
+        };
+        if (i != kCount - 1) add(v.from, Happening::Join, " connected to " + (bandAt(i) ? std::string(ssidFor(i)) + " on " + kGear[v.stays[0].at].name : kGear[atOf(i)].name + fc::fmt(", port %d at ", portOf(i)) + speedName(speedThen(i, v))));
+        for (size_t k = i == kSam && v.to == kOpen ? std::max<size_t>(v.stays.size(), 2) - 1 : 1; k < v.stays.size(); k++)
+          if (v.stays[k].at != v.stays[k - 1].at) add(v.stays[k].from, Happening::Move, std::string(" roamed from ") + kGear[v.stays[k - 1].at].name + " to " + kGear[v.stays[k].at].name);
+        add(v.to, Happening::Leave, " disconnected after " + fc::spanOf(v.to - v.from));
       }
     h.hood.since = now - 380 * 86400, h.hood.read = now - 600;
     for (size_t k = 0; k < std::size(kNear); k++) {
@@ -1198,7 +1965,8 @@ class Demo : public Source {
     }
     h.log.push_back({now - 3.4 * 86400, Happening::Line, 2, "", "Internet went down"});
     h.log.push_back({now - 3.4 * 86400 + 41, Happening::Line, 3, "", "Internet is back up after 41 s"});
-    h.log.push_back({now - 5.2 * 86400, Happening::Software, 0, kGear[RACK].mac, "Study rack was updated to 7.3.112"});
+    h.log.push_back({now - kUpdated[0] - 360, Happening::Software, 0, kGear[HALL].mac, "Hallway was updated to 8.0.33"});
+    h.log.push_back({now - kUpdated[0], Happening::Gear, 3, kGear[HALL].mac, "Hallway is back online after 1 min 40 s"});
     std::stable_sort(h.log.begin(), h.log.end(), [](const Happening& a, const Happening& b) { return a.t < b.t; });
   }
 
@@ -1206,6 +1974,17 @@ class Demo : public Source {
   static double param(const std::string& path, const char* name) {
     const size_t at = path.find(std::string(name) + "=");
     return at == std::string::npos ? 0 : atof(path.c_str() + at + strlen(name) + 1);
+  }
+  /** The console's statistics, for as much of them as the app asks for. */
+  static std::string series(const std::string& path, double u) {
+    const double from = param(path, "start") / 1000, to = param(path, "end") / 1000;
+    if (path.find("schema=wanBySite&") != std::string::npos) return lineSeries(from, to, u);
+    const size_t at = path.find("%27");
+    const std::string mac = at == std::string::npos ? "" : path.substr(at + 3, 17);
+    const int g = gearAt(mac), i = clientAt(mac);
+    if (path.find("schema=wirelessBySiteByDevice&") != std::string::npos) return g >= HALL ? airSeries(g, from, to, u) : "[]";
+    if (path.find("schema=activityBySiteByClient&") != std::string::npos) return i >= 0 ? clientSeries(i, from, to, u) : "[]";
+    return "";
   }
   static std::string answerOfficial(const std::string& whole, double u) {
     const std::string p = whole.substr(0, whole.find('?'));
@@ -1546,6 +2325,14 @@ class Demo : public Source {
         j.end().end();
       }
       return j.end().end().text();
+    }
+    if (p == "active-leases") return leaseRows(u);
+    if (p == "routes") return routeRows();
+    if (fc::startsWith(p, "system-log/admin-activity/")) return valuesOf(p.substr(26), u);
+    if (fc::startsWith(p, "observability/")) {
+      const std::vector<std::string> v = fc::split(p, '/');
+      const int g = gearAt(v[2]), i = clientAt(v[2]);
+      return v[1] == "ap" ? g >= HALL ? earsOf(g, u) : "" : i >= 0 && i < kCount ? pathOf(i, u) : "";
     }
     if (p == "network_status") return j.obj().s("health", "good").n("average_satisfaction", 96).end().text();
     if (p == "models") {

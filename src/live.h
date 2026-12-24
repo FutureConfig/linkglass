@@ -131,6 +131,10 @@ class Live {
   std::vector<Sample> port(const std::string& mac, int idx, double from) const;
   std::vector<AirSample> air(const std::string& mac, Band b, double from) const;
   std::shared_ptr<const std::vector<Happening>> log() const;
+  /** What was noticed since this was last asked. */
+  std::vector<Happening> fresh();
+  /** Tells this connection from the next. */
+  const double began = fc::nowSec();
 
   /** How long the console takes between two measurements of the internet line, in seconds. */
   double beat() const;
@@ -178,6 +182,7 @@ class Live {
   std::vector<Job> jobs_;
   std::shared_ptr<const Net> net_;
   std::shared_ptr<const std::vector<Happening>> log_;
+  std::vector<Happening> fresh_;
   std::shared_ptr<const Changing> changing_;
   Link link_;
   History past_;

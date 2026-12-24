@@ -155,13 +155,28 @@ float filters(const R& r, const std::vector<Band>& bands, const std::vector<cons
 void clearFilters() { g_text.clear(), g_band = 0, g_age = 1, g_which = 0, g_ap.clear(), g_table.scroll = {}, dirty(2); }
 
 // ---- the list ---------------------------------------------------------------------------------------------------
+Rows neighbourRows(const std::vector<const net::Device*>& aps) {
+  Rows o = {{"SSID", "BSSID", "Vendor", "Security", "Band", "Channel", "Channel Width (MHz)", "Status", "Last Seen", "Signal (dBm)"}};
+  for (const net::Device* d : aps) o[0].push_back(d->name + " (dBm)");
+  const double oldest = fc::unixNow() - kSpans[g_age];
+  for (const Row& x : g_rows) {
+    const Neighbour& n = *x.o;
+    o.push_back({n.ssid, n.bssid, n.maker, n.security, net::bandName(n.band), std::to_string(n.channel), std::to_string(n.width), x.namesake ? "Your SSID" : x.fresh ? "New" : x.known ? "Known" : "", stamp(x.seen), std::to_string(x.signal)});
+    for (const net::Device* d : aps) {
+      const int s = signalAt(n, d->mac, oldest);
+      o.back().push_back(s > -200 ? std::to_string(s) : "");
+    }
+  }
+  return o;
+}
 void list(const R& r, const std::vector<const net::Device*>& aps) {
   const std::string_view part = g_age < 2 ? "neighbours" : "around";
   int fresh = 0;
   for (const Row& x : g_rows) fresh += x.fresh;
-  panel(r, "NEIGHBOURING NETWORKS", pal::cyan, N->told(part.data()) ? fc::plural(static_cast<long long>(g_rows.size()), "network", "networks") + " in the last " + kAges[g_age] + (fresh && g_which != 2 ? ", " + std::to_string(fresh) + " new" : "") : "");
+  panel(r, "NEIGHBOURING NETWORKS", pal::cyan, N->told(part.data()) ? fc::plural(static_cast<long long>(g_rows.size()), "network", "networks") + " in the last " + kAges[g_age] + (fresh && g_which != 2 ? ", " + std::to_string(fresh) + " new" : "") : "", 110);
   const bool filtered = !g_text.w.empty() || g_band || g_which || !g_ap.empty();
-  if (filtered && link(r.r() - 16 - textW(F_SMALL, "Clear Filters"), r.y + 10, F_SMALL, "Clear Filters", acc(pal::cyan))) clearFilters();
+  const float before = g_rows.empty() ? r.r() - 8 : exportButton(r.r() - 10, r.y + 18, "neighbouring networks", [&] { return neighbourRows(aps); });
+  if (filtered && link(before - 8 - textW(F_SMALL, "Clear Filters"), r.y + 10, F_SMALL, "Clear Filters", acc(pal::cyan))) clearFilters();
 
   // The columns there is room for, by what each needs: with enough of it, what each access point hears.
   float left = r.w - 24 - 520;  // what these take: the name, the band, the channel, the signal and the time

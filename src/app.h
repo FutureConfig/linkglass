@@ -13,7 +13,7 @@
 namespace app {
 using namespace ui;
 
-enum class Page : uint8_t { Overview, Device, Clients, Wifi, Networks, Firewall, Blocked, Events, Flows, Traffic };
+enum class Page : uint8_t { Overview, Device, Clients, History, Wifi, Ports, Networks, Firewall, Blocked, Logs, Flows, Traffic };
 struct View {
   Page page = Page::Overview;
   std::string id;       // a device's or a client's MAC, a network's id
@@ -30,6 +30,8 @@ void jump(Page p, const std::string& id = {});
 bool canGoBack();
 void goBack();
 
+/** What Windows notifications are shown for. */
+enum Tell : int { TELL_INTERNET = 1, TELL_DEVICES = 2, TELL_LINKS = 4, TELL_THREATS = 8, TELL_CLIENTS = 16 };
 struct Settings {
   std::string host, cert, key, console;  // key: encrypted by Windows for this user
   int port = 443;
@@ -37,6 +39,7 @@ struct Settings {
   int span = 60;  // seconds shown in the internet graph
   bool refused = false;  // the console no longer takes the key
   bool changes = false;  // changing things on the console is allowed; each change is confirmed all the same
+  int tell = TELL_INTERNET | TELL_DEVICES | TELL_LINKS | TELL_THREATS;
   WINDOWPLACEMENT place{};
   bool placed = false;
 };
@@ -84,6 +87,12 @@ std::string dbm(int v);  // with a real minus sign; 0 is no reading
 float signalPart(int dbm);  // for a bar, 0 to 1
 uint32_t airColor(const std::string& mac);  // an access point's in every picture of the air
 std::string portName(const net::Device& d, int idx);
+/** What a hardware address belongs to, as it is called here: a client, however long ago it was here, or a device. */
+std::string nameFor(const std::string& mac, std::string_view said = {});  // `said`: what to call it if nothing better than its maker is known
+std::string deviceName(const std::string& mac);  // of an access point or switch, which may be gone
+/** The page about it, if there is one. */
+std::optional<View> viewFor(const std::string& mac);
+std::string amounts(double down, double up);  // both, with their arrows
 std::string countryName(const std::string& code);  // "DE" in the words of this Windows
 /** Keeps what a page shows, and has the page painted again when it is another one than last time. */
 template <typename T>
@@ -94,7 +103,7 @@ void latest(std::shared_ptr<const T>& kept, std::shared_ptr<const T> is) {
 // ---- pieces -----------------------------------------------------------------------------------
 constexpr float kSide = 224, kGap = 10;
 /** A titled panel. Returns the room inside, under the title. */
-R panel(const R& r, std::string_view title, uint32_t color, std::string_view sub = {});
+R panel(const R& r, std::string_view title, uint32_t color, std::string_view sub = {}, float keep = 0);  // `keep`: stays free at the right of that line
 /** "↓ 412 Mbps  ↑ 38 Mbps", ending at x. */
 void downUp(float right, float y, double down, double up, int font = F_MED);
 /** A figure on a wash of colour that deepens with it. */
@@ -168,6 +177,7 @@ struct Plugged {
   std::string client;  // a client's MAC
   bool gear = false;   // one of the devices, or the line to the internet
   bool quiet = false;  // the port is lit but nobody is heard on it: who was there last, if anybody
+  bool wan = false;    // the line to the internet, which carries none of the networks
 };
 Plugged plugged(const net::Device& d, int idx);
 /** Speed before the port's link got slower, or 0 if it is as fast as it was. */
@@ -220,6 +230,72 @@ void outages(const R& r, double t0, double t1);
 int readAt(const R& r, double t0, double t1, size_t n, const std::function<double(size_t)>& at);
 /** When the pointer is, for a tooltip: "14:05:09", or "3 Dec, 14:05" when the graph covers more than a day. */
 std::string whenText(double t, double span);
+
+/** Something is on its way: a small circle that turns, in the middle of where it will be. */
+void turning(const R& r);
+/** In place of a history that isn't there: that it is still coming, or why it won't. False if it is there. */
+bool pending(const R& r, const net::Kept& k, std::string_view what);
+
+// ---- averages and amounts over days and weeks --------------------------------------------------------
+std::string shortDay(double t);       // "3 Dec"
+double roundAmount(double bytes);     // the next round amount above, for the top of a graph
+std::string roundName(double bytes);  // "50 GB"
+/** Lines at round times and, under r, which times those are: hours within a day, days, or dates. */
+void timeLines(const R& r, double t0, double t1);
+enum class Measure : uint8_t { Percent, Signal, Bytes };
+/** What a graph goes from and to, and the lines in between with what they stand for. */
+struct Scale {
+  Measure of = Measure::Percent;
+  float low = 0, high = 100;
+  std::vector<std::pair<float, std::string>> marks;
+};
+/** One with room for figures up to `most`. */
+Scale scaleFor(Measure m, float most = 100);
+std::string figure(Measure m, float v);  // "12%", "61 dBm" with its minus, "1.2 GB"
+/** Its lines, with their names to the left of r. */
+void scaleLines(const R& r, const Scale& s);
+struct Trend {
+  static constexpr float kNone = -1e9f;
+  struct Point {
+    double t = 0, span = 0;     // it stands for all of this time
+    float v = kNone, part = 0;  // part: how much of it is of the second kind
+    uint32_t color = 0;         // if not the trend's own
+  };
+  std::vector<Point> points;    // the oldest first
+  Scale scale;
+  uint32_t color = pal::cyan, other = pal::orange;
+  bool bars = false;            // amounts, not averages
+};
+/** Draws one. Returns the point under the pointer, or -1. */
+int trend(const R& r, double t0, double t1, const Trend& v);
+std::string stretchText(double t, double span);  // "Yesterday, 14:00 to 15:00", "3 December"
+
+// ---- files -------------------------------------------------------------------------------------------
+using Rows = std::vector<std::vector<std::string>>;
+/** A small button that writes a table to a CSV file, ending at `right`. `make` gives the headings and then the lines, and is only asked once it is clicked. Returns where the button begins.
+    For a list that comes in bit by bit, `ready` asks for the rest and says how much of it is there, from 0 to 1. The file is written when all of it is. */
+float exportButton(float right, float cy, const std::string& name, const std::function<Rows()>& make, const std::function<float()>& ready = nullptr);
+std::string stamp(double t);   // "2026-12-24 14:05:09" for a file; nothing for 0
+std::string megabits(double bytesPerSecond);  // "12.34" for a file
+/** What a file says about clients, and about ports. */
+Rows clientRows(const std::vector<std::string>& macs);
+struct PortAt {
+  const net::Device* d;
+  const net::Port* p;
+};
+Rows portRows(const std::vector<PortAt>& v);
+std::string plain(double v);   // a number without a unit, for a file
+/** For automated runs: the next table goes into this file without asking for a place. With a name, that button is pressed as well. */
+void exportTo(const std::wstring& path, const std::string& name);
+/** Says for a moment, at the bottom of the window, how something went. 0 fine, 1 worth a look, 2 failed. From any thread. */
+void announce(const std::string& text, int mark = 0);
+
+/** Has Windows show what happened lately, for what the settings say. The drawing thread calls this all the time, also while nobody can see the window. */
+void notifications();
+void notifyTest();       // shows one to see what they look like
+int notificationsOff();  // 1: turned off in Windows for this app, 2: for all of them
+void letNotify();        // an automated run shows none without this
+constexpr UINT WM_APP_FRONT = WM_APP + 2;  // someone clicked one: the window should come to the front
 
 /** Places what a page is filtered by from left to right, in as many lines as it needs. */
 struct Shelf {
@@ -305,17 +381,38 @@ void connectPage(const R& r);
 void overview(const R& r);
 void devicePage(const R& r);
 void clientsPage(const R& r);
+/** Where one client has been, over a day up to three months. */
+void historyPage(const R& r);
+/** How long it was connected to each access point or switch in the last days. `more` adds a link to all of its history. Returns its lower edge. */
+float placesPanel(const R& r, const std::string& mac, int days, bool more, bool draw = true);
 void wifiPage(const R& r);
 /** Every network the access points have heard, as a tab of the Wi-Fi page. */
 void neighboursView(const R& r);
+/** The last weeks of the Wi-Fi, as another. */
+void airHistoryView(const R& r);
 void networksPage(const R& r);
+/** The addresses the gateway has given out, and its routing table, as tabs of the Networks page. */
+void leasesView(const R& r);
+void routesView(const R& r);
 void firewallPage(const R& r);
 /** A policy in full, with its switches. */
 std::vector<Fact> policyFacts(const net::Policy& p);
 void blockedPage(const R& r);
 /** What can be done about a flow, as a panel: let it through, block more of it, or have intrusion prevention leave it alone. Returns its lower edge. */
 float actionPanel(const R& r, const std::shared_ptr<const net::Flow>& f, bool draw = true);
-void eventsPage(const R& r);
+void logsPage(const R& r);
+/** The app's own events, as a tab of the Logs page, and what to say about them beside its title. */
+void eventsView(const R& r);
+std::vector<std::string> eventsAbout();
+/** Opens the console's log with this filter. */
+void showLog(const net::LogFilter& f);
+std::string said(const net::LogEntry& e);  // its message, with clients and devices called what they are called everywhere else
+void portsPage(const R& r);
+std::string plugText(const net::PortEvent& e);  // "Connected"
+Color plugColor(const net::PortEvent& e);
+/** For the page of a device: the addresses behind some of its ports, and what was plugged in and out there. Return their lower edge. */
+float macPanel(const R& r, const net::Device& d, const std::vector<int>& ports, bool draw = true);
+float plugPanel(const R& r, const net::Device& d, const std::vector<int>& ports, bool draw = true);
 void flowsPage(const R& r);
 /** Opens the list of flows with this filter. */
 void showFlows(const net::FlowFilter& f);
@@ -327,6 +424,8 @@ std::vector<Fact> endFacts(const net::Flow& f, bool source, const char* act, con
 std::string wayName(net::Flow::Way w);  // "Outgoing"
 std::vector<Choice> clientChoices(const std::string& typed);
 void trafficPage(const R& r);
+/** How much went over each internet connection by day and month, as a tab of the Traffic page. */
+void dataUsageView(const R& r);
 /** Usage over time as bars: downloaded below, uploaded on top of it. */
 void usageBars(const R& r, const net::Usage& u);
 /** One app and its part of the whole. `tall` has the bar under the name. */
@@ -335,6 +434,6 @@ void selectPort(const std::string& mac, int idx);
 /** Opens the list of clients with these words in its filter. */
 void findClients(const std::string& words);
 
-extern const char *I_CHANGED, *I_FLOWS, *I_TRAFFIC, *I_OVERVIEW, *I_CLIENTS, *I_WIFI, *I_NETWORKS, *I_FIREWALL, *I_BLOCKED, *I_EVENTS, *I_GEAR, *I_SWITCH, *I_AP, *I_GATEWAY, *I_CABLE, *I_BACK, *I_GLOBE, *I_UPDATE, *I_NEW, *I_MOVE, *I_LEAVE, *I_SPEED;
+extern const char *I_CHANGED, *I_FLOWS, *I_TRAFFIC, *I_OVERVIEW, *I_CLIENTS, *I_WIFI, *I_NETWORKS, *I_FIREWALL, *I_BLOCKED, *I_EVENTS, *I_GEAR, *I_SWITCH, *I_AP, *I_GATEWAY, *I_CABLE, *I_BACK, *I_GLOBE, *I_UPDATE, *I_NEW, *I_MOVE, *I_LEAVE, *I_SPEED, *I_PORTS, *I_EXPORT, *I_ADMIN;
 
 }  // namespace app

@@ -38,7 +38,9 @@ struct Port {
   enum Tagged : uint8_t { All, NoneOf, Some } tagged = All;
   std::vector<std::string> excluded;  // when Some
   bool isolated = false;
-  std::string stp;
+  std::string stp, stpRole;  // spanning tree: "forwarding", "discarding"; "root", "designated", "alternate"
+  int stpCost = 0, stpChanges = 0;
+  int anomalies = 0;  // what the console finds odd about it right now
   std::string role;  // a gateway's ports: "lan", "wan", "wan2"
   std::string seenMac, seenIp;
   bool seenNow = false;
@@ -48,6 +50,7 @@ struct Port {
 };
 
 struct Radio {
+  std::string name;  // "wifi0", which is how some answers call it
   Band band = Band::None;
   int channel = 0, width = 0, streams = 0;
   double power = 0;  // dBm
@@ -91,6 +94,8 @@ struct Device {
   double rated = 0;       // when those two were measured
   bool quick = false;     // measured every second, not every half minute
   int experience = -1;
+  int stpPriority = -1;              // a switch's in the spanning tree, the lowest becomes the root. -1: it has none
+  std::string stpVersion, stpRoot;  // "rstp"; the MAC of the root, as far as it knows
   std::vector<Port> ports;
   std::vector<Radio> radios;
   std::vector<Vap> vaps;
@@ -194,6 +199,23 @@ struct Forward {
   std::string name, proto, port, to, toPort, from, wan;
   bool on = true, upnp = false, log = false;
   double bytes = 0, packets = 0, lease = 0;
+};
+
+struct Lease {  // an address the gateway has given out
+  std::string mac, ip, name, networkId;
+  double until = 0;  // 0: it doesn't end
+  bool fixed = false, online = false, known = true;  // known: the console says whether it is online
+};
+struct Route {
+  std::string to, kind, table, note;  // "192.168.20.0/24"; "Kernel", "Static", "PBR"; which table, for one that isn't in the main one
+  int distance = -1;
+  bool drop = false;  // what goes there is thrown away
+  struct Hop {
+    std::string via, out;  // the next address, and the network or connection it is reached over
+    bool used = true;
+    int weight = 0;
+  };
+  std::vector<Hop> hops;
 };
 
 /** What intrusion prevention watches, and what it does. */
@@ -305,6 +327,8 @@ struct Net {
   std::vector<Policy> policies;
   std::map<std::pair<std::string, std::string>, Verdict> grid;  // by zone ids, from and to
   std::vector<Forward> forwards;
+  std::vector<Lease> leases;
+  std::vector<Route> routes;
   Guard guard;
   std::vector<Exclusion> exclusions;
   Regions regions;
@@ -323,6 +347,7 @@ struct Net {
 
   std::unordered_map<std::string, Fact> facts;           // by MAC
   std::map<std::string, Wan> sold;                       // what the settings say about each internet connection, by key
+  std::map<std::string, std::string> links;              // the names of everything a route can go over, by the id in the settings
   std::unordered_map<std::string, std::string> models;   // friendly names, by model code
   std::map<std::string, double> fetched;                 // when each part last came in
   std::map<std::string, std::string> missing;            // parts this console would not give, and why
@@ -372,7 +397,9 @@ struct Net {
 
 const char* bandName(Band b);   // "2.4 GHz"
 const char* bandShort(Band b);  // "2.4"
+Band bandOf(std::string_view console);  // "ng" and "2g", "na" and "5g", "6e" and "6g"
 std::string speedName(int mbps);  // "2.5 Gbps", "100 Mbps"
+std::string leaseText(double seconds);  // "1 day"
 std::string stateName(const Device& d);
 /** What something is called: its name, or failing that what little is known. */
 std::string nameOf(const Client& c);
@@ -407,6 +434,8 @@ void zones(Json data, Net& n);
 void grid(Json data, Net& n);
 void policies(Json data, Net& n);
 void forwards(Json data, Net& n);
+void leases(Json data, Net& n);
+void routes(Json data, Net& n);
 void guard(Json data, Net& n);
 void exclusions(Json data, Net& n);
 void regions(Json data, Net& n);
