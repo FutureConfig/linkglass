@@ -13,7 +13,7 @@
 namespace app {
 using namespace ui;
 
-enum class Page : uint8_t { Overview, Device, Clients, Wifi, Networks, Firewall, Events, Flows, Traffic };
+enum class Page : uint8_t { Overview, Device, Clients, Wifi, Networks, Firewall, Blocked, Events, Flows, Traffic };
 struct View {
   Page page = Page::Overview;
   std::string id;       // a device's or a client's MAC, a network's id
@@ -71,6 +71,10 @@ bool isThisPc(const net::Client& c);
 std::string rate(double bytesPerSecond);   // "12 Mbps", or nothing when next to nothing moves
 std::string rate0(double bytesPerSecond);  // the same, with "0 Mbps"
 std::string amount(double bytes);          // "18.4 GB"
+std::string roughly(double n);             // "12.4 k"
+std::string withCommas(int64_t n);         // "9,310"
+/** One of the console's own words, such as "CONTENT_FILTERING" or "emerging-scan", as a label. */
+std::string titled(std::string word);
 float heat(double bytesPerSecond);         // 0 to 1, by magnitude
 uint32_t speedColor(int mbps);
 uint32_t bandColor(net::Band b);
@@ -78,6 +82,7 @@ uint32_t hueOf(const net::Network* w);
 uint32_t signalColor(int dbm);
 std::string dbm(int v);  // with a real minus sign; 0 is no reading
 float signalPart(int dbm);  // for a bar, 0 to 1
+uint32_t airColor(const std::string& mac);  // an access point's in every picture of the air
 std::string portName(const net::Device& d, int idx);
 std::string countryName(const std::string& code);  // "DE" in the words of this Windows
 /** Keeps what a page shows, and has the page painted again when it is another one than last time. */
@@ -110,17 +115,29 @@ struct Fact {
   std::optional<net::Change> change;  // a switch that asks for this change, showing the opposite of what it would become
   const char* act = nullptr;          // a button with this label in place of the switch
   std::function<void()> run;          // what that button does instead
-  const char* no = nullptr;           // why the switch can't be used here
+  std::string no;                     // why the switch or the button can't be used here
+  std::optional<bool> on = {};        // a switch for something that stays on this PC: it calls `run`
 };
 /** Draws them under each other. Returns where the next would go. */
 float facts(const R& r, const std::vector<Fact>& f, bool draw = true);
-/** The same in a titled panel, as high as it has to be. Returns its lower edge; r.h is ignored. */
-float factPanel(const R& r, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw = true);
+/** The same in a titled panel, as high as it has to be, with a note under them. Returns its lower edge; r.h is ignored. */
+float factPanel(const R& r, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw = true, std::string_view note = {});
+/** One of a ranking. */
+struct Top {
+  std::string name, note;     // the note is shown in a hint
+  double n = 0, blocked = 0;  // how much of the bar is red
+  std::function<void()> act;  // on a click
+};
+/** The largest of something with a bar each. `none` stands in for an empty list; if that is empty too, the answer is still on its way. */
+void topPanel(const R& r, const char* title, uint32_t color, std::string_view sub, const std::vector<Top>& v, const std::string& none, const char* unit = "flows");
 /** A page's title, facts and tools. Returns what is left for the page. */
 R header(const R& area, const std::string& title, const std::vector<std::string>& facts, const std::function<float(float right, float cy)>& tools = nullptr);
 void empty(const R& r, std::string_view title, std::string_view text);
-/** Opens a box that says what a change will do, and sends it once that is confirmed. */
-void ask(const net::Change& c);
+/** What can still be picked in the box that asks before a change. Draws its fields from the top of `r` and returns how high they are, which is all it does without `draw`.
+    It rewrites the change to fit what is picked, and says in `wrong` what isn't right yet. */
+using Form = std::function<float(const R& r, net::Change& c, std::string& wrong, bool draw)>;
+/** Opens a box that says what a change will do, and sends it once that is confirmed. With `enter` the Enter key does that too, for a form to type into. */
+void ask(const net::Change& c, Form form = {}, bool enter = false);
 /** A button that opens it. Dimmed when it can't be done, with the reason in a hint. */
 void changeButton(const R& r, const net::Change& c, std::string_view label, int style = B_PLAIN);
 /** Says so in place of a list the console hasn't given, `what` being "policies" or the like. False if it has. */
@@ -195,12 +212,33 @@ void curve(const R& r, double t0, double t1, float top, size_t n, const std::fun
 double roundTop(double bytesPerSecond, bool fine = false);
 std::string topName(double bytesPerSecond);  // "1 Gbps", for the top line
 
+std::string timeOf(double t, bool seconds = true);  // "14:05:09" today, "3 Dec 14:05" before that
+
 /** Marks when there was no connection to the internet. */
 void outages(const R& r, double t0, double t1);
 /** The pointer over a graph: a line at the sample nearest to it. Returns its number, or -1. */
 int readAt(const R& r, double t0, double t1, size_t n, const std::function<double(size_t)>& at);
 /** When the pointer is, for a tooltip: "14:05:09", or "3 Dec, 14:05" when the graph covers more than a day. */
 std::string whenText(double t, double span);
+
+/** Places what a page is filtered by from left to right, in as many lines as it needs. */
+struct Shelf {
+  static constexpr float kH = 26, kApart = 8;
+  R r;
+  float keep = 0;  // stays free at the end of the first line
+  float x = r.x, y = r.y;
+  R place(float w) {
+    if (x > r.x && x + w > r.r() - (y == r.y ? keep : 0)) x = r.x, y += kH + kApart;
+    const R b{x, y, w, kH};
+    x += w + kApart;
+    return b;
+  }
+  float height() const { return y + kH - r.y; }
+};
+/** A field that opens a list. Clicked on its cross it goes back to any. Returns 1 to open the list, 2 to clear. */
+int picker(const R& r, const char* label, const std::string& value);
+/** The cross that closes a column of details. True when it was clicked. */
+bool closed(float right, float y);
 
 struct Column {
   const char* name;
@@ -268,12 +306,26 @@ void overview(const R& r);
 void devicePage(const R& r);
 void clientsPage(const R& r);
 void wifiPage(const R& r);
+/** Every network the access points have heard, as a tab of the Wi-Fi page. */
+void neighboursView(const R& r);
 void networksPage(const R& r);
 void firewallPage(const R& r);
+/** A policy in full, with its switches. */
+std::vector<Fact> policyFacts(const net::Policy& p);
+void blockedPage(const R& r);
+/** What can be done about a flow, as a panel: let it through, block more of it, or have intrusion prevention leave it alone. Returns its lower edge. */
+float actionPanel(const R& r, const std::shared_ptr<const net::Flow>& f, bool draw = true);
 void eventsPage(const R& r);
 void flowsPage(const R& r);
 /** Opens the list of flows with this filter. */
 void showFlows(const net::FlowFilter& f);
+/** The name of whoever is at one end of a flow: as it is called here, or a domain, or an address. */
+std::string endName(const net::Flow::Side& s);
+std::string appOf(const net::Flow& f);  // "Netflix"
+/** What is known about one end. `act` is what the buttons say that filter by it, and `apply` gets how. */
+std::vector<Fact> endFacts(const net::Flow& f, bool source, const char* act, const std::function<void(const std::function<void(net::FlowFilter&)>&)>& apply);
+std::string wayName(net::Flow::Way w);  // "Outgoing"
+std::vector<Choice> clientChoices(const std::string& typed);
 void trafficPage(const R& r);
 /** Usage over time as bars: downloaded below, uploaded on top of it. */
 void usageBars(const R& r, const net::Usage& u);
@@ -283,6 +335,6 @@ void selectPort(const std::string& mac, int idx);
 /** Opens the list of clients with these words in its filter. */
 void findClients(const std::string& words);
 
-extern const char *I_CHANGED, *I_FLOWS, *I_TRAFFIC, *I_OVERVIEW, *I_CLIENTS, *I_WIFI, *I_NETWORKS, *I_FIREWALL, *I_EVENTS, *I_GEAR, *I_SWITCH, *I_AP, *I_GATEWAY, *I_CABLE, *I_BACK, *I_GLOBE, *I_UPDATE, *I_NEW, *I_MOVE, *I_LEAVE, *I_SPEED;
+extern const char *I_CHANGED, *I_FLOWS, *I_TRAFFIC, *I_OVERVIEW, *I_CLIENTS, *I_WIFI, *I_NETWORKS, *I_FIREWALL, *I_BLOCKED, *I_EVENTS, *I_GEAR, *I_SWITCH, *I_AP, *I_GATEWAY, *I_CABLE, *I_BACK, *I_GLOBE, *I_UPDATE, *I_NEW, *I_MOVE, *I_LEAVE, *I_SPEED;
 
 }  // namespace app

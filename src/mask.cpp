@@ -37,6 +37,13 @@ bool looksLikeIp6(std::string_view s) {
   }
   return colons >= 2;
 }
+/** Fields that could hold a key or a password. Nothing here reads them, and nothing passes them on. */
+bool secret(std::string_view key) {
+  if (fc::startsWith(key, "x_")) return true;
+  for (const char* s : {"token", "password", "passphrase", "secret"})
+    if (key.find(s) != std::string_view::npos) return true;
+  return false;
+}
 /** Names that say nothing about anybody: they come with the equipment. */
 bool generic(std::string_view v) {
   static const std::unordered_set<std::string_view> known = {"", "Default", "Internal", "External", "Gateway", "Vpn", "Hotspot", "Dmz", "WAN", "WAN2", "LAN", "wan", "wan2", "lan", "CPU", "Local", "PHY"};
@@ -102,12 +109,13 @@ class Masked : public Source {
   }
   void write(fc::JsonOut& o, std::string_view key, fc::Json v, Mode mode) {
     if (v.isObj()) {
-      // What came with the gateway is called the same everywhere.
-      const Mode inside = mode != Change ? mode : v["predefined"].flag() ? Rule : !v["zone_key"].view().empty() || key == "temperatures" ? Same : Change;
+      // What came with the gateway is called the same everywhere, and so are the signatures and lists of intrusion prevention.
+      const bool threat = (mode == Rule && v["type"].view() == "INTRUSION_PREVENTION") || v["policy_type"].view() == "INTRUSION_PREVENTION";
+      const Mode inside = threat ? Same : mode != Change ? mode : v["predefined"].flag() ? Rule : !v["zone_key"].view().empty() || key == "temperatures" ? Same : Change;
       const bool end = key == "source" || key == "destination";  // of a flow: its id can be the domain
       o.obj(key);
       for (fc::Json c : v)
-        if (!fc::startsWith(c.key(), "x_") && !(end && c.key() == "id")) write(o, key.find("_by_region") != std::string_view::npos ? region(c.key()) : addresses(c.key()), c, !c.isObj() && !c.isArr() ? inside : mode == Same ? Same : Change);
+        if (!secret(c.key()) && !(end && c.key() == "id")) write(o, key.find("_by_region") != std::string_view::npos ? region(c.key()) : addresses(c.key()), c, !c.isObj() && !c.isArr() ? inside : mode == Same ? Same : Change);
       o.end();
     } else if (v.isArr()) {
       o.arr(key);
@@ -139,17 +147,24 @@ class Masked : public Source {
   }
 
   std::string word(std::string_view key, std::string_view v) {
-    static const std::unordered_set<std::string_view> names = {"name", "client_name", "device_name", "host_name", "domains", "destination", "zone_name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "connection_network_name", "last_uplink_name", "uplink_device_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "note", "last_1x_identity", "wan_username"};
+    static const std::unordered_set<std::string_view> names = {"name", "client_name", "device_name", "host_name", "domains", "web_domains", "allow_list", "block_list", "allowed_sites", "blocked_sites", "destination", "zone_name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "connection_network_name", "last_uplink_name", "uplink_device_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "note", "last_1x_identity", "wan_username"};
     if (key == "message") return "";
-    if (key == "region" || key == "mostFrequentRegion") return region(v);
+    if (key == "region" || key == "regions" || key == "mostFrequentRegion") return region(v);
+    if (key == "countries") {  // "NL,PT"
+      std::string all;
+      for (const std::string& c : fc::split(v, ',')) all += (all.empty() ? "" : ",") + region(c);
+      return all;
+    }
     if (key == "policy_name") return rule(v);
+    if (key == "description" && v == kMade) return std::string(v);
     const std::string s = addresses(v);
     if (!names.count(key) || generic(v)) return s;
     if (const std::string own = ours(v); !own.empty()) return own;
     return s == v || wordy(v) ? standIn(std::string(v)) : s;
   }
-  /** "Block internet: Dana's phone (9c:...)": a policy Linkglass made, which it finds again by the address in its name. */
+  /** "Block internet: Dana's phone (9c:...)", "Allow Dana's phone to 192.0.2.1 (Linkglass)": policies Linkglass made. It knows them by the end of their names. */
   std::string ours(std::string_view v) {
+    if (v.size() > kOwn.size() && v.substr(v.size() - kOwn.size()) == kOwn) return rule(v.substr(0, v.size() - kOwn.size())) + std::string(kOwn);
     const size_t at = v.rfind(" (");
     if (!fc::startsWith(v, kBlock) || at == std::string_view::npos || at < kBlock.size() || !macAt(v, at + 2)) return "";
     return std::string(kBlock) + standIn(std::string(v.substr(kBlock.size(), at - kBlock.size()))) + " (" + mac(fc::lower(v.substr(at + 2, 17))) + ")";

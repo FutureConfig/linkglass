@@ -36,12 +36,6 @@ int mineBetween(const std::string& a, const std::string& b) {
   for (const Policy& p : N->policies) n += !p.builtin && p.from.zoneId == a && p.to.zoneId == b;
   return n;
 }
-std::string count(int64_t n) {
-  std::string s = std::to_string(n);
-  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) s.insert(i, ",");
-  return s;
-}
-
 /** The two zones that are picked: the page's id is "from>to", or the id of a policy. */
 std::pair<std::string, std::string> pairOf() {
   const std::string& id = view().id;
@@ -198,10 +192,10 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
     if (!tag.empty()) textC(b.x + 16 + nw, b.cy(), F_NOTE, col(pal::soft), tag);
     t.put(w, 2, net::describe(*N, p), col(quiet ? pal::dim : pal::text3));
     t.put(w, 3, actionWord(p.action), quiet ? fade(col(actionColor(p.action)), 0.6f) : p.action == "ALLOW" ? acc(actionColor(p.action)) : col(actionColor(p.action)));
-    if (p.hits >= 0) t.put(w, 4, count(p.hits), col(p.hits && !quiet ? pal::text3 : pal::dim));
+    if (p.hits >= 0) t.put(w, 4, withCommas(p.hits), col(p.hits && !quiet ? pal::text3 : pal::dim));
     if (hov) {
       std::vector<TipLine> l = {{p.name.empty() ? "Unnamed" : p.name, col(pal::text), F_SMALLB}, {actionWord(p.action) + ": " + net::describe(*N, p), col(pal::text3)}};
-      if (p.lastHit > 0) l.push_back({"Last hit " + fc::agoOf(p.lastHit), col(pal::dim)});
+      if (p.lastHit > 0 && p.hits) l.push_back({"Last hit " + fc::agoOf(p.lastHit), col(pal::dim)});
       if (unread) l.push_back({"Earlier policies already match all of this traffic", col(pal::warn)});
       tip(l);
     }
@@ -218,40 +212,6 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
   }
   if (show == Show::Mine) return;
   if (const int to = t.keys(list, static_cast<int>(v.size()), 25, picked); to >= 0) take(*v[to]);
-}
-
-// ---- one policy in full --------------------------------------------------------------------------------------------
-std::vector<Fact> policyFacts(const Policy& p) {
-  std::vector<Fact> f;
-  auto end = [&](const net::Match& m) {
-    std::vector<std::string> v;
-    for (const std::string& s : m.values) {
-      const net::Client* c = m.what == net::Match::Clients || m.what == net::Match::Macs ? N->client(fc::lower(s)) : nullptr;
-      const net::Network* w = m.what == net::Match::Networks ? N->network(s) : nullptr;
-      v.push_back(c ? nameOf(*c) : w ? w->name : s);
-    }
-    return (m.not_ ? "all except " : "") + fc::listOf(v);
-  };
-  f.push_back({"Action", actionWord(p.action), p.action == "ALLOW" ? pal::green : pal::badText});
-  f.push_back({"Source Zone", zoneName(*N, p.from.zoneId), pal::text, std::nullopt});
-  if (p.from.what != net::Match::Any) f.push_back({"Source", p.from.values.empty() ? "Matching list" : end(p.from)});
-  if (!p.from.macs.empty()) f.push_back({"Source MAC Address", fc::listOf(p.from.macs)});
-  f.push_back({"Destination Zone", zoneName(*N, p.to.zoneId)});
-  if (p.to.what != net::Match::Any) f.push_back({"Destination", p.to.values.empty() ? "Matching list" : end(p.to)});
-  f.push_back({"Match", net::describe(*N, p)});
-  if (p.ip != "BOTH") f.push_back({"IP Version", p.ip == "IPV6" ? "IPv6" : "IPv4"});
-  if (!p.schedule.empty()) f.push_back({"Schedule", "At set times"});
-  if (p.hits >= 0) f.push_back({"Hits", count(p.hits)});
-  if (p.lastHit > 0) f.push_back({"Last Hit", fc::agoOf(p.lastHit)});
-  f.push_back({"Type", p.builtin ? "Built-in" : "Custom"});
-  auto set = [&](const char* name, bool on, net::Change::Kind k) {
-    f.push_back({name, "", pal::text});
-    f.back().change = net::Change{k, p.id, 0, !on};
-  };
-  set("Enabled", p.on, net::Change::Policy);
-  set("Logging", p.log, net::Change::Logging);
-  if (p.canReport) set("Flow Reporting", p.reports, net::Change::Reporting);
-  return f;
 }
 
 // ---- trying a connection ------------------------------------------------------------------------------------------
@@ -467,6 +427,41 @@ void side(const R& r, bool withForwards) {
   popClip();
 }
 }  // namespace
+
+std::vector<Fact> policyFacts(const net::Policy& p) {
+  std::vector<Fact> f;
+  auto end = [&](const net::Match& m) {
+    std::vector<std::string> v;
+    for (const std::string& s : m.values) {
+      const net::Client* c = m.what == net::Match::Clients || m.what == net::Match::Macs ? N->client(fc::lower(s)) : nullptr;
+      const net::Network* w = m.what == net::Match::Networks ? N->network(s) : nullptr;
+      v.push_back(c ? nameOf(*c) : w ? w->name : s);
+    }
+    return (m.not_ ? "all except " : "") + fc::listOf(v);
+  };
+  f.push_back({"Action", actionWord(p.action), p.action == "ALLOW" ? pal::green : pal::badText});
+  f.push_back({"Source Zone", zoneName(*N, p.from.zoneId), pal::text, std::nullopt});
+  if (p.from.what != net::Match::Any) f.push_back({"Source", p.from.values.empty() ? "Matching list" : end(p.from)});
+  if (!p.from.macs.empty()) f.push_back({"Source MAC Address", fc::listOf(p.from.macs)});
+  f.push_back({"Destination Zone", zoneName(*N, p.to.zoneId)});
+  if (p.to.what != net::Match::Any) f.push_back({"Destination", p.to.values.empty() ? "Matching list" : end(p.to)});
+  f.push_back({"Match", net::describe(*N, p)});
+  if (p.ip != "BOTH") f.push_back({"IP Version", p.ip == "IPV6" ? "IPv6" : "IPv4"});
+  if (!p.schedule.empty()) f.push_back({"Schedule", p.schedule});
+  if (p.hits >= 0) f.push_back({"Hits", withCommas(p.hits)});
+  if (p.lastHit > 0 && p.hits) f.push_back({"Last Hit", fc::agoOf(p.lastHit)});
+  f.push_back({"Type", p.builtin ? "Built-in" : "Custom"});
+  if (!p.note.empty() && p.note != net::kMade) f.push_back({"Description", p.note});
+  auto set = [&](const char* name, bool on, net::Change::Kind k) {
+    f.push_back({name, "", pal::text});
+    f.back().change = net::Change{k, p.id, 0, !on};
+  };
+  set("Enabled", p.on, net::Change::Policy);
+  set("Syslog Logging", p.log, net::Change::Logging);
+  if (p.canReport) set("Flow Logging", p.reports, net::Change::Reporting);
+  if (net::ours(p)) f.push_back({"Created by Linkglass", ""}), f.back().change = net::removal(p), f.back().act = "Delete";
+  return f;
+}
 
 void firewallPage(const R& page) {
   int mine = 0;

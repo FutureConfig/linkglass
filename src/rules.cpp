@@ -133,7 +133,7 @@ std::string portsText(std::string_view ports) {
 
 std::string zoneName(const Net& n, const std::string& id) {
   const Zone* z = n.zone(id);
-  return !z ? "?" : z->key == "external" ? "Internet" : z->name;
+  return !z ? "?" : z->key == "external" ? "Internet" : z->name.empty() ? "?" : z->name;
 }
 
 bool resolve(const Net& n, End& e) {

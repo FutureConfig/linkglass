@@ -52,9 +52,14 @@ bool overlapping(const Usage& u);
 struct Flow {
   struct Side {
     std::string mac, ip, name, domain, region, network, zone;  // region: "DE"
+    std::string networkId, zoneId;
     int port = 0;
   };
   std::string id, protocol, service, policy, policyId, policyKind, threat;
+  std::string policyType;  // "FIREWALL", "INTRUSION_PREVENTION"; the kind says more closely what decided
+  int64_t signature = 0;   // the number of the threat that was found, 0 if the console doesn't give it
+  int gid = 1;
+  std::string category;    // of the threat: "emerging-scan"
   double t = 0, began = 0, ended = 0;
   bool blocked = false;
   int risk = 0;  // 0 low, 1 medium, 2 high
@@ -69,10 +74,11 @@ struct FlowFilter {
   std::string text;     // the console's own search: names, addresses, domains
   int action = 0;       // 1 allowed, 2 blocked
   int risk = 0;         // 1 medium and high, 2 high
-  int way = 0;          // 1 outgoing, 2 incoming, 3 local
+  int way = 0;          // 1 outgoing, 2 incoming, 3 local, 4 outgoing and local: all that began inside
   std::string region;   // at the far end
   std::string service;  // "DNS"
-  int port = 0;         // the destination's
+  std::vector<int> ports;  // the destination's, any of these
+  std::string type;     // of the policy that decided: "FIREWALL"
   bool operator==(const FlowFilter&) const = default;
   bool none() const { return *this == FlowFilter{}; }
 };
@@ -89,9 +95,11 @@ struct FlowStats {
   struct Item {
     std::string key, name;  // a MAC, an address or domain, a policy's id, a country
     double n = 0, blocked = 0;
+    std::string type;       // a policy's: "FIREWALL"
   };
   double allowed[3] = {}, blocked[3] = {};  // by risk
   std::vector<Item> clients, destinations, regions, policies;
+  std::vector<Item> stopped;  // the clients whose traffic was blocked most often
   std::vector<Usage::App> apps;
   double at = 0;
   std::string error;

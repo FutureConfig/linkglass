@@ -45,12 +45,13 @@ Usage::Who whoFrom(fc::Json j) {
 }
 Flow::Side sideFrom(fc::Json j) {
   Flow::Side s;
-  s.mac = fc::lower(j["mac"].str()), s.ip = j["ip"].str(), s.port = j["port"].i();
+  s.mac = fc::lower(j["mac"].str()), s.ip = j["ip"].str(), s.port = std::clamp(j["port"].i(), 0, 65535);
   for (const char* k : {"client_name", "device_name", "host_name"})
     if (s.name.empty()) s.name = j[k].str();
   for (fc::Json d : j["domains"])
     if (s.domain.empty()) s.domain = d.str();
   s.region = j["region"].str(), s.network = j["network_name"].str(), s.zone = j["zone_name"].str();
+  s.networkId = j["network_id"].str(), s.zoneId = j["zone_id"].str();
   return s;
 }
 }  // namespace
@@ -92,17 +93,20 @@ Flow flowFrom(fc::Json j) {
   f.way = j["direction"].view() == "incoming" ? Flow::Incoming : j["direction"].view() == "local" ? Flow::Local : Flow::Outgoing;
   f.protocol = j["protocol"].str(), f.service = j["service"].str();
   if (f.service == "OTHER") f.service.clear();
-  f.cat = j["application"]["cat"].i(), f.app = j["application"]["app"].i(), f.count = std::max(1, j["count"].i(1));
+  f.cat = j["application"]["cat"].i(), f.app = j["application"]["app"].i(), f.count = std::clamp(j["count"].i(1), 1, 100000);
   const fc::Json d = j["traffic_data"];
   f.bytes = d["bytes_total"].num(), f.down = d["bytes_rx"].num(), f.up = d["bytes_tx"].num(), f.packets = d["packets_total"].i64();
   f.from = sideFrom(j["source"]), f.to = sideFrom(j["destination"]);
   for (fc::Json p : j["policies"]) {
     // Several may be named: the one that decided is the one that isn't only about the route it took.
     if (!f.policyKind.empty() && p["internal_type"].view() == "POLICY_BASED_ROUTING") continue;
-    f.policy = p["name"].str(), f.policyId = p["id"].str(), f.policyKind = p["internal_type"].str(p["type"].view());
-    if (p["type"].view() == "INTRUSION_PREVENTION") f.threat = p["name"].str();
+    f.policy = p["name"].str(), f.policyId = p["id"].str(), f.policyKind = p["internal_type"].str(p["type"].view()), f.policyType = p["type"].str();
+    if (p["type"].view() == "INTRUSION_PREVENTION") f.threat = p["name"].str(), f.category = p["ips_category"].str();
   }
-  if (f.threat.empty()) f.threat = j["ips"]["signature"].str();
+  const fc::Json ips = j["ips"];
+  if (const std::string s = ips["signature"].str(); !s.empty()) f.threat = s;  // the policy may only have the name of its kind
+  f.signature = ips["signature_id"].i64(), f.gid = ips["gid"].i(1);
+  if (const std::string c = ips["category_name"].str(); !c.empty()) f.category = c;
   return f;
 }
 
@@ -117,11 +121,17 @@ std::string flowQuery(const FlowFilter& f, double from, double to, int page, int
   if (f.action) list("action", {f.action == 1 ? "allowed" : "blocked"});
   if (f.risk == 1) list("risk", {"medium", "high"});
   if (f.risk == 2) list("risk", {"high"});
-  if (f.way) list("direction", {f.way == 1 ? "outgoing" : f.way == 2 ? "incoming" : "local"});
+  if (f.way == 4) list("direction", {"outgoing", "local"});
+  else if (f.way) list("direction", {f.way == 1 ? "outgoing" : f.way == 2 ? "incoming" : "local"});
   if (!f.mac.empty()) list(side == 2 ? "destination_mac" : "source_mac", {f.mac.c_str()});
   if (!f.region.empty()) list(side == 2 ? "source_region" : "destination_region", {f.region.c_str()});
   if (!f.service.empty()) list("service", {f.service.c_str()});
-  if (f.port) o.arr("destination_port").n({}, f.port).end();
+  if (!f.ports.empty()) {
+    o.arr("destination_port");
+    for (int p : f.ports) o.n({}, p);
+    o.end();
+  }
+  if (!f.type.empty()) list("policy_type", {f.type.c_str()});
   if (!f.text.empty()) o.s("search_text", f.text);
   o.end();
   return o.text();
@@ -407,7 +417,7 @@ bool Past::askFlows(std::unique_lock<std::mutex>& lk, double now) {
   }
   const size_t before = j->list.size();
   for (auto& x : got)
-    if (x->t >= edge && j->ids.emplace(x->id, true).second) j->list.push_back(std::move(x));
+    if (x->t >= edge && x->t < t + kDay && j->ids.emplace(x->id, true).second) j->list.push_back(std::move(x));
   if (j->list.size() != before) std::stable_sort(j->list.begin(), j->list.end(), [](const auto& p, const auto& q) { return p->t > q->t; });
   if (up) {
     j->top = b, j->newer = fc::nowSec() + 5;
@@ -431,7 +441,7 @@ bool Past::askStats(std::unique_lock<std::mutex>& lk, double now) {
   if (i == 4) return false;
   stats_[i].flying++;
   lk.unlock();
-  fc::HttpReply r = source_.get(V + "traffic-flow-latest-statistics?period=" + names[i] + "&top=10", 30000);
+  fc::HttpReply r = source_.get(V + "traffic-flow-latest-statistics?period=" + names[i] + "&top=30", 30000);
   const fc::JsonDoc doc(std::move(r.body));
   const fc::Json d = doc.root();
   auto s = std::make_shared<FlowStats>();
@@ -440,7 +450,8 @@ bool Past::askStats(std::unique_lock<std::mutex>& lk, double now) {
     for (int k = 0; k < 3; k++) s->allowed[k] = d["allowed_count_by_risk"][risks[k]].num(), s->blocked[k] = d["blocked_count_by_risk"][risks[k]].num();
     for (fc::Json x : d["top_all_count_by_client"]) s->clients.push_back({fc::lower(x["client_mac"].str()), x["client_name"].str(), x["count"].num()});
     for (fc::Json x : d["top_all_count_by_destination"]) s->destinations.push_back({x["destination"].str(), x["mostFrequentRegion"].str(), x["count"].num()});
-    for (fc::Json x : d["top_blocked_count_by_policy"]) s->policies.push_back({x["policy_id"].str(), x["policy_name"].str(), x["count"].num(), x["count"].num()});
+    for (fc::Json x : d["top_blocked_count_by_policy"]) s->policies.push_back({x["policy_id"].str(), x["policy_name"].str(), x["count"].num(), x["count"].num(), x["policy_type"].str()});
+    for (fc::Json x : d["top_blocked_count_by_client"]) s->stopped.push_back({fc::lower(x["client_mac"].str()), x["client_name"].str(), x["count"].num(), x["count"].num()});
     for (fc::Json x : d["all_count_by_region"]) s->regions.push_back({std::string(x.key()), "", x.num(), d["blocked_count_by_region"][x.key()].num()});
     std::stable_sort(s->regions.begin(), s->regions.end(), [](const FlowStats::Item& a, const FlowStats::Item& b) { return a.n > b.n; });
     for (fc::Json x : d["top_all_traffic_by_application"]) s->apps.push_back({x["category_id"].i(), x["application_id"].i(), x["bytes"].num(), 0});

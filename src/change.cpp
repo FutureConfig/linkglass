@@ -1,5 +1,8 @@
 #include "change.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <set>
 #include <tuple>
 
@@ -115,6 +118,7 @@ Doc read(Source& s, const std::string& path) {
 std::string meaning(const std::string& code) {
   static constexpr std::pair<std::string_view, const char*> known[] = {{"api.err.UnknownStation", "The client isn't connected."},
                                                                        {"api.err.IdInvalid", "The console no longer has a record of this client."},
+                                                                       {"api.err.InvalidTarget", "The access point can't do this scan."},
                                                                        {"api.err.InvalidFixedIP", "This address can't be used as a fixed IP."},
                                                                        {"api.err.FixedIpAlreadyUsedByClient", "Another client has this fixed IP."},
                                                                        {"api.err.LocalDnsRecordRequiresFixedIp", "The client's local DNS record needs a fixed IP."}};
@@ -153,7 +157,7 @@ std::string site(Source& s) {
   throw Stop{"The console doesn't list its site in the official API."};
 }
 
-const std::string kWlans = "/proxy/network/api/s/default/rest/wlanconf", kPolicies = "/proxy/network/v2/api/site/default/firewall-policies";
+const std::string kWlans = A + "rest/wlanconf", kScans = A + "stat/spectrum-scan", kExclusions = A + "get/setting/ips_suppression", kPolicies = "/proxy/network/v2/api/site/default/firewall-policies";
 
 /** What is known, with the policies as they are now. */
 Net with(const Net& n, const fc::JsonDoc& policies) {
@@ -218,18 +222,21 @@ Outcome toggle(Source& s, const std::string& at, const Net& n, const Policy& p, 
   return o;
 }
 
-constexpr const char* kLate = "The policy couldn't be moved to the top of the list. An earlier policy may still allow some traffic.";
-/** Moves a policy in front of the person's others for the same two zones, which stay in their order. */
-Outcome first(Source& s, const std::string& at, const std::string& from, const std::string& to, const std::string& id) {
-  Outcome o{Outcome::Failed, kLate};
+/** For one that stops traffic, and for one that lets it through. */
+constexpr const char *kLate = "The policy couldn't be moved to the top of the list. An earlier policy may still allow some traffic.",
+                     *kLateToo = "The policy couldn't be moved to the top of the list. An earlier policy may still block this traffic.";
+/** Moves a policy in front of the person's others for the same two zones, which stay in their order. `like` has those zones, and what it does. */
+Outcome first(Source& s, const std::string& at, const Net& n, const Policy& like, const std::string& id) {
+  const char* const late = like.action == "ALLOW" ? kLateToo : kLate;
+  Outcome o{Outcome::Failed, late};
   if (id.empty()) return o;
-  const std::string path = at + "firewall/policies/ordering?sourceFirewallZoneId=" + from + "&destinationFirewallZoneId=" + to;
+  const std::string path = at + "firewall/policies/ordering?sourceFirewallZoneId=" + n.zone(like.from.zoneId)->ext + "&destinationFirewallZoneId=" + n.zone(like.to.zoneId)->ext;
   try {
     for (bool sent = false;; sent = true) {
       const Doc d = read(s, path);
       const fc::Json now = d->root()["orderedFirewallPolicyIds"];
       if (now["beforeSystemDefined"][size_t{0}].view() == id) return {sent ? Outcome::Done : Outcome::Already, "", true};
-      if (sent) return {Outcome::Failed, kLate};  // whatever the answer was, this second look tells what came of it
+      if (sent) return {Outcome::Failed, late};  // whatever the answer was, this second look tells what came of it
       fc::JsonOut b;
       b.obj().obj("orderedFirewallPolicyIds").arr("beforeSystemDefined").s({}, id);
       for (const char* list : {"beforeSystemDefined", "afterSystemDefined"}) {
@@ -239,11 +246,132 @@ Outcome first(Source& s, const std::string& at, const std::string& from, const s
       }
       b.end().end().end();
       o = answered(s.send(fc::HttpsWriter::Put, path, b.text()));
-      if (o.how != Outcome::Done) o.text = kLate;
+      if (o.how != Outcome::Done) o.text = late;
     }
   } catch (const Stop&) {
   }
   return o;
+}
+/** Enables a policy that is there already, and puts it first. */
+Outcome revive(Source& s, const std::string& at, const Net& n, const Policy& p) {
+  std::string id;
+  const Outcome o = toggle(s, at, n, p, true, id);
+  if (o.how != Outcome::Done && o.how != Outcome::Already) return o;
+  const Outcome m = first(s, at, n, p, id);
+  return o.how == Outcome::Already ? m : Outcome{Outcome::Done, m.text.empty() ? o.text : m.text, m.top};
+}
+
+/** One end of a policy in the official API's words. */
+void side(fc::JsonOut& b, const Net& n, const char* key, const Match& m) {
+  b.obj(key).s("zoneId", n.zone(m.zoneId)->ext);
+  if (m.what != Match::Any || !m.ports.empty()) {
+    b.obj("trafficFilter");
+    auto list = [&](const char* type, const char* filter, const char* of) { b.s("type", type).obj(filter).arr(of); };
+    switch (m.what) {
+      case Match::Macs:
+        list("MAC_ADDRESS", "macAddressFilter", "macAddresses");
+        for (const std::string& v : m.values) b.s({}, v);
+        b.end().end();
+        break;
+      case Match::Ips:
+        b.s("type", "IP_ADDRESS").obj("ipAddressFilter").s("type", "IP_ADDRESSES").b("matchOpposite", false).arr("items");
+        for (const std::string& v : m.values) b.obj().s("type", v.find('/') == std::string::npos ? "IP_ADDRESS" : "SUBNET").s("value", v).end();
+        b.end().end();
+        break;
+      case Match::Networks:
+        list("NETWORK", "networkFilter", "networkIds");
+        for (const std::string& v : m.values) b.s({}, n.network(v)->ext);
+        b.end().b("matchOpposite", false).end();
+        break;
+      case Match::Regions:
+        list("REGION", "regionFilter", "regions");
+        for (const std::string& v : m.values) b.s({}, v);
+        b.end().end();
+        break;
+      case Match::Domains:
+        b.s("type", "DOMAIN").obj("domainFilter").s("type", "DOMAINS").arr("domains");
+        for (const std::string& v : m.values) b.s({}, v);
+        b.end().end();
+        break;
+      case Match::Apps:
+        list("APPLICATION", "applicationFilter", "applicationIds");
+        for (const std::string& v : m.values) b.raw({}, v);
+        b.end().end();
+        break;
+      default: b.s("type", "PORT");
+    }
+    if (!m.ports.empty()) {
+      b.obj("portFilter").s("type", "PORTS").b("matchOpposite", false).arr("items");
+      for (const std::string& v : fc::split(m.ports, ',')) b.obj().s("type", "PORT_NUMBER").n("value", atoi(v.c_str())).end();
+      b.end().end();
+    }
+    b.end();
+  }
+  b.end();
+}
+/** A policy as the official API wants it. */
+std::string inFull(const Net& n, const Rule& r) {
+  const Policy& p = r.policy;
+  fc::JsonOut b;
+  b.obj().b("enabled", true).s("name", p.name).s("description", kMade);
+  b.obj("action").s("type", p.action);
+  if (p.action == "ALLOW") b.b("allowReturnTraffic", p.answers);
+  b.end();
+  side(b, n, "source", p.from), side(b, n, "destination", p.to);
+  b.obj("ipProtocolScope").s("ipVersion", p.ip == "IPV4" ? "IPV4" : p.ip == "IPV6" ? "IPV6" : "IPV4_AND_IPV6");
+  if (p.protocol == "tcp_udp") b.obj("protocolFilter").s("type", "PRESET").obj("preset").s("name", "TCP_UDP").end().end();
+  else if (p.protocol != "all") b.obj("protocolFilter").s("type", "NAMED_PROTOCOL").obj("protocol").s("name", fc::upper(p.protocol)).end().b("matchOpposite", false).end();
+  b.end().b("loggingEnabled", false).b("reportFlowEnabled", true);
+  if (!r.hours.always()) {
+    static const char* const days[] = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"};
+    b.obj("schedule").s("mode", r.hours.days == 127 ? "EVERY_DAY" : "EVERY_WEEK");
+    if (r.hours.days != 127) {
+      b.arr("repeatOnDays");
+      for (int i = 0; i < 7; i++)
+        if (r.hours.days >> i & 1) b.s({}, days[i]);
+      b.end();
+    }
+    const auto clock = [](int m) { return fc::fmt("%02d:%02d", m / 60 % 24, m % 60); };
+    if (r.hours.from != r.hours.until) b.obj("timeFilter").s("startTime", clock(r.hours.from)).s("stopTime", clock(r.hours.until)).end();
+    b.end();
+  }
+  return b.end().take();
+}
+/** Creates a policy in front of the person's others for its two zones. */
+Outcome create(Source& s, const std::string& at, const Net& n, const Rule& r) {
+  const fc::HttpReply reply = s.send(fc::HttpsWriter::Post, at + "firewall/policies", inFull(n, r));
+  if (!reply.done()) return answered(reply);
+  const Outcome m = first(s, at, n, r.policy, fc::JsonDoc(reply.body).root()["id"].str());
+  return {Outcome::Done, m.text, m.top};
+}
+/** What one end matches, in one form: the console has several for one and the same address. */
+Match plain(Match m) {
+  if (m.what == Match::Any && !m.macs.empty()) m.what = Match::Macs, m.values = std::move(m.macs), m.macs.clear();
+  if (m.what == Match::Clients) m.what = Match::Macs;
+  for (std::string& v : m.values) v = m.what == Match::Networks ? v : fc::lower(v);
+  std::sort(m.values.begin(), m.values.end());
+  return m;
+}
+constexpr const char* kTaken = "A policy with this name already exists. Check it on the Firewall page.";
+/** One of Linkglass's with the same name between the same zones. It said the same when it was made. */
+const Policy* namesakeOf(const Net& n, const Rule& r) {
+  for (const Policy& p : n.policies)
+    if (!p.builtin && p.name == r.policy.name && p.action == r.policy.action && p.from.zoneId == r.policy.from.zoneId && p.to.zoneId == r.policy.to.zoneId) return &p;
+  return nullptr;
+}
+/** Whether it comes before every other policy somebody made for its two zones. */
+bool leads(const Net& n, const Policy& p) {
+  for (const Policy& x : n.policies)
+    if (!x.builtin && x.from.zoneId == p.from.zoneId && x.to.zoneId == p.to.zoneId) return x.id == p.id;
+  return false;
+}
+/** The policy that keeps a client off the internet. */
+Rule withoutInternet(const Net& n, const Client& k) {
+  Rule r;
+  Policy& p = r.policy;
+  p.name = std::string(kBlock) + nameOf(k) + " (" + k.mac + ")", p.action = "BLOCK", p.protocol = "all", p.ip = "BOTH";
+  p.from.zoneId = zoneOf(n, k)->id, p.from.what = Match::Macs, p.from.values = {k.mac}, p.to.zoneId = outside(n)->id;
+  return r;
 }
 
 constexpr const char* kEdited = "The policy that blocks this client has been edited. Change it in UniFi.";
@@ -286,6 +414,111 @@ Outcome forWifi(Source& s, const Net& n, const Change& c) {
   return o;
 }
 
+/** Has an access point measure its channels. The answer comes at once, the results when it is done. */
+Outcome forScan(Source& s, const Net& n, const Change& c) {
+  const Device& d = *n.device(c.id);
+  Net fresh = n;  // somebody else may have started one
+  read::scans(read(s, kScans)->root()["data"], fresh);
+  if (scanningOf(fresh, d.mac)) return {Outcome::Already, ""};
+  fc::JsonOut b;
+  b.obj().s("cmd", c.kind == Change::FullScan ? "spectrum-scan" : "quick-scan").s("mac", d.mac);
+  if (c.kind == Change::QuickScan) b.s("scan-band", c.band == Band::G2 ? "ng" : c.band == Band::G5 ? "na" : "6e").n("scan-bw", radioOf(d, c.band)->width);
+  return answered(s.send(fc::HttpsWriter::Post, A + "cmd/devmgr", b.end().text()));
+}
+
+constexpr std::string_view wayName(const Exclusion& e) { return e.way == Exclusion::Source ? "src" : e.way == Exclusion::Destination ? "dest" : "both"; }
+/** The console's lists of what is left alone, with one entry more or less, and all else in them as it was. */
+std::string excluding(fc::Json was, const Exclusion& e, bool on) {
+  const bool all = e.value.empty();
+  auto is = [&](fc::Json j) { return j["mode"].view() == e.mode && j["value"].view() == e.value && j["direction"].str("both") == wayName(e); };
+  fc::JsonOut o;
+  o.obj();
+  /** A list of addresses. `mine`: this is the one the entry goes in, or comes from. */
+  auto addresses = [&](const char* key, fc::Json list, bool mine) {
+    o.arr(key);
+    for (fc::Json x : list)
+      if (on || !mine || !is(x)) copy(o, {}, x);
+    if (on && mine && !all) o.obj().s("mode", e.mode).s("value", e.value).s("direction", wayName(e)).end();
+    o.end();
+  };
+  /** The signatures. One can be in there more than once, and counts as suppressed for all traffic if any of them says so. */
+  auto signatures = [&](fc::Json list) {
+    bool met = false;
+    o.arr("alerts");
+    for (fc::Json a : list) {
+      if (a["id"].i64() != e.signature || a["gid"].i(1) != e.gid) {
+        copy(o, {}, a);
+        continue;
+      }
+      const bool first = !met;
+      met = true;
+      if (!on && all) continue;
+      bool left = on;  // without an address it would suppress nothing, and goes too
+      for (fc::Json x : a["tracking"]) left = left || !is(x);
+      if (!left) continue;
+      o.obj();
+      for (fc::Json c : a) {
+        if (c.key() == "type" && on && all) o.s("type", "all");
+        else if (c.key() == "tracking") addresses("tracking", c, !on || first);
+        else copy(o, c.key(), c);
+      }
+      if (!a["tracking"].isArr() && on && first) addresses("tracking", {}, true);
+      o.end();
+    }
+    if (on && !met) {
+      o.obj().n("id", static_cast<double>(e.signature)).n("gid", e.gid);
+      if (!e.name.empty()) o.s("signature", e.name);
+      if (!e.category.empty()) o.s("category", e.category);
+      o.s("type", all ? "all" : "track");
+      addresses("tracking", {}, true);
+      o.end();
+    }
+    o.end();
+  };
+  bool wrote = false;
+  for (fc::Json c : was) {
+    if (c.key() == "whitelist" && !e.signature) addresses("whitelist", c, true), wrote = true;
+    else if (c.key() == "alerts" && e.signature) signatures(c), wrote = true;
+    else copy(o, c.key(), c);
+  }
+  if (!wrote && e.signature) signatures({});
+  if (!wrote && !e.signature) addresses("whitelist", {}, true);
+  return o.end().take();
+}
+bool listed(const std::vector<Exclusion>& all, const Exclusion& e) {
+  return std::any_of(all.begin(), all.end(), [&](const Exclusion& x) { return x.same(e); });
+}
+/** A signature that is suppressed for all traffic has no use for single addresses. */
+bool covered(const std::vector<Exclusion>& all, Exclusion e) {
+  if (!e.signature || e.value.empty()) return false;
+  e.way = Exclusion::Both, e.mode.clear(), e.value.clear();
+  return listed(all, e);
+}
+constexpr const char* kSuppressed = "This signature is already suppressed for all traffic.";
+/** What intrusion prevention leaves alone. The console only takes all of it at once, so it is read right before. */
+Outcome forExclusion(Source& s, const Change& c) {
+  const Exclusion& e = *c.exclusion;
+  auto lists = [](const Doc& d) { return d->root()["data"][size_t{0}]; };
+  const Doc before = read(s, kExclusions);
+  if (!lists(before)["whitelist"].isArr() && !lists(before)["alerts"].isArr()) throw Stop{"The console gave no usable answer."};
+  Net was, is;
+  read::exclusions(before->root()["data"], was);
+  if (listed(was.exclusions, e) == c.on) return {Outcome::Already, ""};
+  if (c.on && covered(was.exclusions, e)) throw Stop{kSuppressed};
+  Outcome o = answered(s.send(fc::HttpsWriter::Put, A + "set/setting/ips_suppression", excluding(lists(before), e, c.on)));
+  if (o.how != Outcome::Done) return o;
+  auto kept = [&](const Net& a, const Net& b) {  // all but the entry itself, and what it says for all traffic
+    return std::all_of(a.exclusions.begin(), a.exclusions.end(), [&](const Exclusion& x) { return x.same(e) || (e.value.empty() && x.signature == e.signature && x.gid == e.gid) || listed(b.exclusions, x); });
+  };
+  try {
+    read::exclusions(read(s, kExclusions)->root()["data"], is);
+    if (!kept(was, is) || !kept(is, was)) o.text = "Other exclusions changed too.";
+  } catch (const Stop&) {
+    o.text = "The change was accepted, but the other exclusions couldn't be compared.";
+  }
+  return o;
+}
+
 /** The four about a client. The console keeps a record of each, and three of them change it. */
 Outcome forClient(Source& s, const Net& n, const Change& c) {
   using W = fc::HttpsWriter;
@@ -322,6 +555,8 @@ Outcome forClient(Source& s, const Net& n, const Change& c) {
 Outcome tried(Source& s, const Net& n, const Change& c) {
   using W = fc::HttpsWriter;
   if (c.kind == Change::Wifi) return forWifi(s, n, c);
+  if (scans(c)) return forScan(s, n, c);
+  if (c.kind == Change::Exclude) return forExclusion(s, c);
   if (c.kind >= Change::Reconnect) return forClient(s, n, c);
   const std::string at = site(s);
   switch (c.kind) {
@@ -344,31 +579,22 @@ Outcome tried(Source& s, const Net& n, const Change& c) {
       b.obj().b(c.kind == Change::Logging ? "loggingEnabled" : "reportFlowEnabled", c.on).end();
       return answered(s.send(W::Patch, at + "firewall/policies/" + f.id, b.text()));
     }
+    // The console may already have a policy that isn't known here yet, from a try whose answer got lost. Or one that
+    // somebody disabled, or put another in front of that decides otherwise. That one is used, and no second is made.
+    case Change::Create: {
+      const Net now = with(n, *read(s, kPolicies));
+      if (const net::Policy* p = twinOf(now, *c.rule)) return revive(s, at, now, *p);
+      if (namesakeOf(now, *c.rule)) throw Stop{kTaken};
+      return create(s, at, n, *c.rule);
+    }
+    case Change::Remove: return answered(s.send(W::Delete, at + "firewall/policies/" + find(s, at, n, *n.policy(c.id)).id, ""));
     case Change::Internet: {
       const Client* k = n.client(c.id);
       if (c.on) return answered(s.send(W::Delete, at + "firewall/policies/" + find(s, at, n, *blockOf(n, c.id)).id, ""));
-      const std::string from = zoneOf(n, *k)->ext, to = outside(n)->ext;
-      // The console may have one that isn't known here yet, from a try whose answer got lost.
       const Net now = with(n, *read(s, kPolicies));
-      if (const Policy* p = blockOf(now, c.id)) {  // it is there, but somebody disabled it, or put a policy in front of it that lets the client through
-        if (!untouched(*p, k->mac)) throw Stop{kEdited};
-        std::string id;
-        const Outcome o = toggle(s, at, now, *p, true, id);
-        if (o.how != Outcome::Done && o.how != Outcome::Already) return o;
-        const Outcome m = first(s, at, from, to, id);
-        return o.how == Outcome::Already ? m : Outcome{Outcome::Done, m.text.empty() ? o.text : m.text, m.top};
-      }
-      fc::JsonOut b;
-      b.obj().b("enabled", true).s("name", std::string(kBlock) + nameOf(*k) + " (" + k->mac + ")").s("description", "Created by Linkglass");
-      b.obj("action").s("type", "BLOCK").end();
-      b.obj("source").s("zoneId", from).obj("trafficFilter").s("type", "MAC_ADDRESS").obj("macAddressFilter").arr("macAddresses").s({}, k->mac).end().end().end().end();
-      b.obj("destination").s("zoneId", to).end();
-      b.obj("ipProtocolScope").s("ipVersion", "IPV4_AND_IPV6").end();
-      b.b("loggingEnabled", false).b("reportFlowEnabled", true).end();
-      const fc::HttpReply r = s.send(W::Post, at + "firewall/policies", b.text());
-      if (!r.done()) return answered(r);
-      const Outcome m = first(s, at, from, to, fc::JsonDoc(r.body).root()["id"].str());
-      return {Outcome::Done, m.text, m.top};
+      const net::Policy* p = blockOf(now, c.id);
+      if (p && !untouched(*p, k->mac)) throw Stop{kEdited};
+      return p ? revive(s, at, now, *p) : create(s, at, n, withoutInternet(n, *k));
     }
     default: throw Stop{"Unknown change."};
   }
@@ -390,18 +616,64 @@ Outcome apply(Source& s, const Net& n, const Change& c) {
       no = e.why;
     }
   }
-  return {Outcome::Failed, no + " Nothing was changed."};
+  return {Outcome::Failed, no + (scans(c) ? " No scan was started." : " Nothing was changed.")};
 }
 Outcome finish(Source& s, const Net& n, const Change& c) {
-  const Client* k = n.client(c.id);
-  const Policy* p = c.kind == Change::Internet && !c.on ? blockOf(n, c.id) : nullptr;
-  if (!k || !p) return {Outcome::Already, ""};
+  const Policy* p = c.kind == Change::Internet && !c.on ? blockOf(n, c.id) : c.kind == Change::Create ? twinOf(n, *c.rule) : nullptr;
+  if (!p) return {Outcome::Already, ""};
   try {
     const std::string at = site(s);
-    return first(s, at, zoneOf(n, *k)->ext, outside(n)->ext, find(s, at, n, *p).id);
+    return first(s, at, n, *p, find(s, at, n, *p).id);
   } catch (const Stop&) {
-    return {Outcome::Failed, kLate};
+    return {Outcome::Failed, p->action == "ALLOW" ? kLateToo : kLate};
   }
+}
+
+/** Without the mark that Linkglass puts at the end of a name. */
+static std::string unmarked(const std::string& s) {
+  const size_t k = s.size() - std::min(s.size(), kOwn.size());
+  return k && s.compare(k, std::string::npos, kOwn) == 0 ? s.substr(0, k) : s;
+}
+bool ours(const Policy& p) { return !p.builtin && (p.note == kMade || !blockedIn(p.name).empty() || unmarked(p.name) != p.name); }
+Change removal(const Policy& p) {
+  Change c{Change::Remove, p.id};
+  c.text = p.name;  // it is still spoken of when it is gone
+  return c;
+}
+const Policy* twinOf(const Net& n, const Rule& r) {
+  auto says = [](const Policy& p) { return std::tuple(p.action, p.protocol, p.protocolNot, p.ip, p.states, p.schedule, p.icmp, p.ipsec, plain(p.from), plain(p.to)); };
+  const Policy* found = nullptr;
+  for (const Policy& p : n.policies)
+    if (ours(p) && p.from.zoneId == r.policy.from.zoneId && p.to.zoneId == r.policy.to.zoneId && says(p) == says(r.policy) && (!found || (p.on && !found->on))) found = &p;
+  return found;
+}
+
+bool targeted(std::string_view typed, Exclusion& e) {
+  const std::string s = fc::trim(typed);
+  const size_t slash = s.find('/');
+  const std::string ip = s.substr(0, slash);
+  unsigned char a[16] = {};
+  const bool four = inet_pton(AF_INET, ip.c_str(), a) == 1, six = !four && inet_pton(AF_INET6, ip.c_str(), a) == 1;
+  if (!four && !six) return false;
+  const int whole = four ? 32 : 128;
+  int bits = whole;
+  if (slash != std::string::npos) {
+    const std::string b = s.substr(slash + 1);
+    if (b.empty() || b.size() > 3 || b.find_first_not_of("0123456789") != std::string::npos) return false;
+    bits = atoi(b.c_str());
+    if (bits > whole || bits < (four ? 8 : 16)) return false;
+    for (int i = bits; i < whole; i++) a[i / 8] &= static_cast<unsigned char>(~(0x80 >> i % 8));  // the console refuses a subnet that is written as one of its addresses
+  }
+  char out[64] = {};
+  inet_ntop(four ? AF_INET : AF_INET6, a, out, sizeof out);
+  e.mode = bits < whole ? "subnet" : "ip";
+  e.value = bits < whole ? std::string(out) + "/" + std::to_string(bits) : out;
+  return true;
+}
+std::string targetOf(const Net& n, const Exclusion& e) {
+  if (e.value.empty()) return "all traffic";
+  const Network* w = e.mode == "network" ? n.network(e.value) : nullptr;
+  return w ? w->name : e.value;
 }
 
 std::string blockedIn(std::string_view policy) {
@@ -439,6 +711,14 @@ std::vector<const Device*> below(const Net& n, const std::string& mac) {
   return v;
 }
 
+Change scan(const Net& n, const std::string& ap, Band band) {
+  Change c{band == Band::None ? Change::FullScan : Change::QuickScan, ap};
+  c.band = band;
+  for (const Scan& s : n.scans)
+    if (s.ap == ap && (band == Band::None || s.band == band)) c.since = std::max(c.since, s.at);
+  return c;
+}
+
 bool cutsOff(const Net& n, const Change& c, const std::string& mac) {
   const Client* k = n.client(mac);
   if (!k || !k->online) return false;
@@ -449,6 +729,13 @@ bool cutsOff(const Net& n, const Change& c, const std::string& mac) {
     return false;
   };
   if (c.kind == Change::Restart) return behind(c.id);
+  if (c.kind == Change::FullScan) {  // only its Wi-Fi is off
+    const Device* ap = n.device(c.id);
+    if (!ap || ap->scanRadio) return false;
+    if (k->at == c.id) return !k->wired;
+    const auto gone = meshedTo(n, c.id);
+    return std::any_of(gone.begin(), gone.end(), [&](const Device* d) { return d->mac == k->at; });
+  }
   if (c.kind == Change::Wifi) return !c.on && !k->wired && n.wlan(c.id) && k->ssid == n.wlan(c.id)->name;
   if (c.kind == Change::Internet || c.kind == Change::Access) return !c.on && c.id == mac;
   if (c.kind == Change::Reconnect) return c.id == mac;
@@ -460,10 +747,23 @@ bool cutsOff(const Net& n, const Change& c, const std::string& mac) {
 }
 bool shows(const Net& n, const Change& c) {
   switch (c.kind) {
+    case Change::QuickScan:
+    case Change::FullScan: {
+      if (scanningOf(n, c.id)) return true;
+      const Change now = scan(n, c.id, c.band);  // a short one can be over before anybody looks
+      return now.since > c.since;
+    }
     case Change::Wifi: return n.wlan(c.id) && n.wlan(c.id)->on == c.on;
     case Change::Policy: return n.policy(c.id) && n.policy(c.id)->on == c.on;
     case Change::Logging: return n.policy(c.id) && n.policy(c.id)->log == c.on;
     case Change::Reporting: return n.policy(c.id) && n.policy(c.id)->reports == c.on;
+    case Change::Create: {
+      const net::Policy* p = twinOf(n, *c.rule);
+      if (!p) p = namesakeOf(n, *c.rule);  // the console may write it in a way that isn't known here
+      return p && p->on;
+    }
+    case Change::Remove: return !n.policy(c.id);
+    case Change::Exclude: return listed(n.exclusions, *c.exclusion) == c.on;
     case Change::Internet: return (!blockOf(n, c.id) || !blockOf(n, c.id)->on) == c.on;
     case Change::Access: return n.record(c.id) && n.record(c.id)->blocked == !c.on;
     case Change::Name:
@@ -471,7 +771,32 @@ bool shows(const Net& n, const Change& c) {
     default: return true;  // nothing to see but the device going away and coming back
   }
 }
+/** A connection that a policy is about, if it names one of everything. */
+static bool example(const Net& n, const Policy& p, End& from, End& to, std::string& proto, int& port) {
+  auto one = [&](const Match& m, End& e) {
+    const Zone* z = n.zone(m.zoneId);
+    if (m.what == Match::Macs && m.values.size() == 1) e = {End::Client, m.values[0]};
+    else if (m.what == Match::Ips && m.values.size() == 1 && m.values[0].find('/') == std::string::npos) e = {End::Address, m.values[0]};
+    else if (m.what == Match::Any && z && z->key == "gateway") e = {End::Gateway};
+    else return false;
+    return true;
+  };
+  proto = p.protocol == "all" || p.protocol == "tcp_udp" ? "tcp" : p.protocol, port = p.to.ports.empty() ? 443 : atoi(p.to.ports.c_str());
+  return one(p.from, from) && one(p.to, to) && (proto == "tcp" || proto == "udp" || proto == "icmp");
+}
 std::string overruled(const Net& n, const Change& c) {
+  if (c.kind == Change::Create) {
+    const Policy* p = twinOf(n, *c.rule);
+    End from, to;
+    std::string proto;
+    int port = 0;
+    if (!p || !p->schedule.empty() || !example(n, *p, from, to, proto, port)) return "";
+    const Trial t = tryConnection(n, from, to, proto, port);
+    const bool lets = p->action == "ALLOW";
+    if (t.maybe || t.decided.empty() || t.decided == p->id || t.answer != (lets ? Trial::Blocked : Trial::Allowed)) return "";
+    const Policy* by = n.policy(t.decided);
+    return "The policy is on the console, but " + (by && !by->name.empty() ? quoted(by->name) : "another one") + " comes before it and still " + (lets ? "blocks" : "allows") + " this traffic.";
+  }
   if (c.kind != Change::Internet) return "";
   const Policy* p = blockOf(n, c.id);
   if ((p && p->on) == c.on) return "";
@@ -495,6 +820,19 @@ std::string barred(const Net& n, const Change& c) {
       const Port* p = d->port(c.port);
       return !p || !p->poe ? "This port doesn't supply PoE." : !p->feeding ? "This port isn't supplying power." : "";
     }
+    case Change::QuickScan:
+    case Change::FullScan: {
+      const Device* d = n.device(c.id);
+      if (!d) return "The access point is no longer listed.";
+      if (!d->online()) return "The access point is offline.";
+      if (d->radios.empty()) return "This device has no Wi-Fi radios.";
+      if (scanningOf(n, c.id)) return "This access point is already scanning.";
+      if (!d->upWired) return "This access point has a wireless uplink, which a scan would interrupt.";
+      if (c.kind == Change::FullScan) return "";
+      const Radio* r = radioOf(*d, c.band);
+      if (!r || !r->channel) return std::string("The ") + bandName(c.band) + " radio of this access point is off.";
+      return d->quickScan ? "" : "This access point doesn't support quick scans.";
+    }
     case Change::Wifi: return n.wlan(c.id) ? "" : "The Wi-Fi network is no longer listed.";
     case Change::Policy:
     case Change::Logging:
@@ -502,7 +840,39 @@ std::string barred(const Net& n, const Change& c) {
       const Policy* p = n.policy(c.id);
       if (!p) return "The policy is no longer listed.";
       if (c.kind == Change::Policy && p->builtin) return "Built-in policies can't be disabled.";
-      return c.kind == Change::Reporting && !p->canReport ? "Flow reporting isn't available for this policy." : "";
+      return c.kind == Change::Reporting && !p->canReport ? "Flow logging isn't available for this policy." : "";
+    }
+    case Change::Create: {
+      if (!c.rule) return "Unknown change.";
+      const net::Policy& p = c.rule->policy;
+      const Zone *a = n.zone(p.from.zoneId), *b = n.zone(p.to.zoneId);
+      if (!a || !b) return "The firewall zone of this traffic is unknown.";
+      if (!n.told("policies")) return "Firewall policies aren't available.";
+      if (a->ext.empty() || b->ext.empty()) return "This console doesn't offer the official API for firewall zones.";
+      for (const Match* m : {&p.from, &p.to})
+        if (m->what == Match::Networks)
+          for (const std::string& id : m->values)
+            if (!n.network(id) || n.network(id)->ext.empty()) return "This console doesn't offer the official API for this network.";
+      if (p.action != "ALLOW") {  // that could cut off the way to undo it as well
+        if (b->key == "gateway" && a->key != "external") return "Blocking traffic to the gateway could cut off the console. Do this in UniFi.";
+        for (const std::string& ip : p.to.values)
+          if (std::find(n.consoleAt.begin(), n.consoleAt.end(), ip) != n.consoleAt.end()) return "The console runs at this address. Blocking it could cut Linkglass off.";
+      }
+      if (const net::Policy* q = twinOf(n, *c.rule)) return q->on && leads(n, *q) ? "This policy already exists." : "";
+      return namesakeOf(n, *c.rule) ? kTaken : "";
+    }
+    case Change::Remove: {
+      const net::Policy* p = n.policy(c.id);
+      return !p ? "The policy is no longer listed." : ours(*p) ? "" : "Linkglass only deletes policies it created. Delete this one in UniFi.";
+    }
+    case Change::Exclude: {
+      if (!c.exclusion) return "Unknown change.";
+      const Exclusion& e = *c.exclusion;
+      if (!n.told("exclusions")) return n.missing.count("exclusions") ? "This console doesn't give access to these settings." : "Loading intrusion prevention settings.";
+      if (!e.signature && !e.name.empty()) return "The console gives no number for this signature.";
+      if (c.on && covered(n.exclusions, e)) return kSuppressed;
+      if (listed(n.exclusions, e) != c.on) return "";
+      return !c.on ? "This exclusion is no longer listed." : e.signature ? "This signature is already suppressed." : "This address is already excluded.";
     }
     case Change::Internet: {
       const Client* k = n.client(c.id);
@@ -539,6 +909,12 @@ std::string present(const Net& n, const Change& c) {
   return !r ? "" : c.kind == Change::Name ? r->name : c.kind == Change::Address ? r->fixedIp : "";
 }
 std::string invalid(const Net& n, const Change& c) {
+  if (c.kind == Change::Exclude && c.on && (!c.exclusion->signature || !c.exclusion->mode.empty())) {
+    Exclusion e = *c.exclusion;
+    if (e.value.empty()) return "Enter an IP address or subnet.";
+    return e.mode == "network" || (targeted(e.value, e) && e.value == c.exclusion->value) ? "" : "Enter an IP address, or a subnet such as 192.0.2.0/24.";
+  }
+  if (c.kind == Change::Create && !c.rule->hours.days) return "Select at least one day.";
   if (!typed(c)) return "";
   if (c.kind == Change::Name) {
     if (c.text.empty()) return present(n, c).empty() ? "Enter a name." : "";
@@ -568,6 +944,11 @@ std::string verb(const Net& n, const Change& c) {
   switch (c.kind) {
     case Change::Restart: return "Restart";
     case Change::PowerCycle: return "Power Cycle";
+    case Change::QuickScan:
+    case Change::FullScan: return "Start Scan";
+    case Change::Create: return c.rule->policy.action == "ALLOW" ? "Allow" : "Block";
+    case Change::Remove: return "Delete";
+    case Change::Exclude: return !c.on ? "Remove" : c.exclusion->signature ? "Suppress" : "Exclude";
     case Change::Internet: return c.on ? "Allow" : "Block";
     case Change::Reconnect: return "Reconnect";
     case Change::Access: return c.on ? "Unblock" : "Block";
@@ -581,24 +962,45 @@ static std::string subject(const Net& n, const Change& c) {
   const Device* d = n.device(c.id);
   const Client* k = n.client(c.id);
   switch (c.kind) {
-    case Change::Restart: return d ? d->name : "device";
+    case Change::Restart:
+    case Change::QuickScan:
+    case Change::FullScan: return d ? d->name : "device";
     case Change::PowerCycle: return (d ? d->name : "device") + ", port " + std::to_string(c.port);
     case Change::Wifi: return n.wlan(c.id) ? n.wlan(c.id)->name : "";
     case Change::Policy:
     case Change::Logging:
     case Change::Reporting: return n.policy(c.id) ? n.policy(c.id)->name : "";
+    case Change::Create: return unmarked(c.rule->policy.name);
+    case Change::Remove: return unmarked(c.text);
+    case Change::Exclude: return "Intrusion prevention";
     default: return k ? nameOf(*k) : "client";
   }
+}
+/** An exclusion in the middle of a sentence: "203.0.113.9", "signature X for 203.0.113.9". */
+static std::string excluded(const Net& n, const Exclusion& e) {
+  if (!e.signature) return targetOf(n, e);
+  const std::string s = "signature " + (e.name.empty() ? std::to_string(e.signature) : quoted(e.name));
+  return e.value.empty() ? s : s + " for " + targetOf(n, e);
 }
 std::string question(const Net& n, const Change& c) {
   const std::string who = subject(n, c);
   switch (c.kind) {
     case Change::Restart: return "Restart " + who + "?";
     case Change::PowerCycle: return "Power cycle " + who + "?";
+    case Change::QuickScan: return std::string("Start a quick ") + bandName(c.band) + " scan on " + who + "?";
+    case Change::FullScan: return "Start a full scan on " + who + "?";
     case Change::Wifi: return verb(n, c) + " Wi-Fi network " + quoted(who) + "?";
     case Change::Policy: return verb(n, c) + " policy " + quoted(who) + "?";
-    case Change::Logging: return verb(n, c) + " logging for " + quoted(who) + "?";
-    case Change::Reporting: return verb(n, c) + " flow reporting for " + quoted(who) + "?";
+    case Change::Logging: return verb(n, c) + " syslog logging for " + quoted(who) + "?";
+    case Change::Reporting: return verb(n, c) + " flow logging for " + quoted(who) + "?";
+    case Change::Create: return verb(n, c) + " this traffic?";
+    case Change::Remove: return "Delete policy " + quoted(who) + "?";
+    case Change::Exclude: {
+      const Exclusion& e = *c.exclusion;
+      if (e.signature) return (c.on ? "Suppress " : "Stop suppressing ") + excluded(n, e) + "?";
+      if (e.value.empty()) return "Exclude an address from intrusion prevention?";  // it is still to be typed
+      return c.on ? "Exclude " + excluded(n, e) + " from intrusion prevention?" : "Remove the exclusion of " + excluded(n, e) + "?";
+    }
     case Change::Internet: return verb(n, c) + " internet access for " + who + "?";
     case Change::Reconnect:
     case Change::Access: return verb(n, c) + " " + who + "?";
@@ -607,15 +1009,27 @@ std::string question(const Net& n, const Change& c) {
   }
   return "";
 }
+std::string underWay(const Change& c, bool accepted) {
+  if (scans(c)) return accepted ? "Waiting for the access point to start the scan\xE2\x80\xA6" : "Starting the scan\xE2\x80\xA6";
+  return accepted ? "Waiting for the console to report the new setting\xE2\x80\xA6" : "Applying the change\xE2\x80\xA6";
+}
 std::string noted(const Net& n, const Change& c, bool works) {
   const std::string who = subject(n, c);
   switch (c.kind) {
     case Change::Restart: return who + ": restart requested";  // whether it was done is not for the console's settings to tell
     case Change::PowerCycle: return who + ": power cycle requested";
+    case Change::QuickScan: return who + ": " + bandName(c.band) + " quick scan started";
+    case Change::FullScan: return who + ": full scan started";
     case Change::Wifi: return "Wi-Fi network " + who + (c.on ? " enabled" : " disabled");
     case Change::Policy: return "Firewall policy " + who + (c.on ? " enabled" : " disabled");
-    case Change::Logging: return "Firewall policy " + who + (c.on ? ": logging enabled" : ": logging disabled");
-    case Change::Reporting: return "Firewall policy " + who + (c.on ? ": flow reporting enabled" : ": flow reporting disabled");
+    case Change::Logging: return "Firewall policy " + who + (c.on ? ": syslog logging enabled" : ": syslog logging disabled");
+    case Change::Reporting: return "Firewall policy " + who + (c.on ? ": flow logging enabled" : ": flow logging disabled");
+    case Change::Create: {
+      const net::Policy* p = twinOf(n, *c.rule);
+      return "Firewall policy " + who + (!p ? " created" : p->on ? " moved to the top of the list" : " enabled");
+    }
+    case Change::Remove: return "Firewall policy " + who + " deleted";
+    case Change::Exclude: return who + ": " + excluded(n, *c.exclusion) + (c.exclusion->signature ? c.on ? " suppressed" : " no longer suppressed" : c.on ? " excluded" : " no longer excluded");
     case Change::Internet: return who + (c.on ? works ? ": internet access allowed" : ": block policy deleted" : works ? ": internet access blocked" : ": block policy set");
     case Change::Reconnect: return who + ": reconnect requested";
     case Change::Access: return who + (c.on ? ": unblocked" : ": blocked");
@@ -627,7 +1041,7 @@ std::string noted(const Net& n, const Change& c, bool works) {
 
 std::string named(const Net& n, const Change& c, std::string sentence) {
   if (sentence.size() > 1 && islower(static_cast<unsigned char>(sentence[1]))) sentence[0] = static_cast<char>(tolower(static_cast<unsigned char>(sentence[0])));
-  const bool policy = c.kind == Change::Policy || c.kind == Change::Logging || c.kind == Change::Reporting;
+  const bool policy = c.kind >= Change::Policy && c.kind <= Change::Remove;
   return (c.kind == Change::Wifi ? "Wi-Fi network " : policy ? "Firewall policy " : "") + subject(n, c) + ": " + sentence;
 }
 
@@ -671,6 +1085,31 @@ std::vector<std::string> effects(const Net& n, const Change& c) {
       if (!rest.empty()) v.push_back(rest);
       break;
     }
+    case Change::QuickScan: {
+      const Device* d = n.device(c.id);
+      const Radio* r = d ? radioOf(*d, c.band) : nullptr;
+      if (!r) break;
+      v = {fc::fmt("Measures how busy every %s channel is, %d MHz wide like the one in use. This can take a few minutes.", bandName(c.band), r->width),
+           "Clients stay connected. Calls, games and video can stutter while the radio is listening on other channels."};
+      break;
+    }
+    case Change::FullScan: {
+      const Device* d = n.device(c.id);
+      if (!d) break;
+      v = {"Measures how busy every channel is, on all bands and at every width. This takes 5 to 10 minutes."};
+      if (d->scanRadio) {
+        v.push_back("The access point has a separate radio for scans, so its Wi-Fi stays on.");
+        break;
+      }
+      int clients = 0;
+      if (auto it = n.onDevice.find(d->mac); it != n.onDevice.end())
+        for (int i : it->second) clients += !n.clients[i].wired;
+      v.push_back("Its Wi-Fi is off until the scan is done. " + (clients ? fc::plural(clients, "client loses its connection or moves", "clients lose their connection or move") + " to another access point." : std::string("No clients are connected.")));
+      std::vector<std::string> gear;
+      for (const Device* x : meshedTo(n, d->mac)) gear.push_back(x->name);
+      if (!gear.empty()) v.push_back(fc::listOf(gear) + (gear.size() == 1 ? " is" : " are") + " connected through it and " + (gear.size() == 1 ? "goes" : "go") + " offline too.");
+      break;
+    }
     case Change::Wifi: {
       const Wlan* w = n.wlan(c.id);
       if (!w) break;
@@ -686,7 +1125,36 @@ std::vector<std::string> effects(const Net& n, const Change& c) {
       }
       break;
     case Change::Logging: v = {c.on ? "The gateway writes a syslog entry for matching traffic. It is only kept if the console sends its logs to a syslog server." : "The gateway stops writing syslog entries for this policy."}; break;
-    case Change::Reporting: v = {c.on ? "Traffic that matches this policy is listed on the Flows page." : "Traffic that matches this policy is no longer listed on the Flows page. The policy keeps working."}; break;
+    case Change::Reporting:
+      if (const Policy* p = n.policy(c.id)) {
+        const std::string pages = p->action == "ALLOW" ? "Flows page" : "Blocked and Flows pages";
+        v = {c.on ? "From now on, traffic that matches this policy is listed on the " + pages + "." : "Traffic that matches this policy is no longer listed on the " + pages + ". The policy keeps working."};
+        if (c.on && p->hits >= 10000) v.push_back("The console keeps a limited number of flows. A policy that matches this often can shorten how far back the log goes.");
+      }
+      break;
+    case Change::Create: {
+      const net::Policy& p = c.rule->policy;
+      const net::Policy* q = twinOf(n, *c.rule);
+      const Zone* a = n.zone(p.from.zoneId);
+      const std::string policy = "firewall policy " + quoted(subject(n, c)), zones = " the list for " + zoneName(n, p.from.zoneId) + " to " + zoneName(n, p.to.zoneId) + ".";
+      v = {!q ? "Creates the " + policy + ", first in" + zones : q->on ? "Moves the " + policy + ", which Linkglass created before, to the top of" + zones : "Enables the " + policy + ", which Linkglass created before, first in" + zones};
+      if (p.action == "ALLOW" && a && a->key == "external") v.push_back("This opens your network to an address on the internet. Only allow it if you know who uses it.");
+      if (p.action == "ALLOW") v.push_back("Intrusion prevention, region blocking and content filters still apply.");
+      if (p.from.what == Match::Macs && p.from.values.size() == 1 && random(p.from.values[0])) v.push_back("This client uses a private MAC address. The policy no longer matches if that changes.");
+      break;
+    }
+    case Change::Remove:
+      if (const net::Policy* p = n.policy(c.id))
+        v = {zoneName(n, p->from.zoneId) + " to " + zoneName(n, p->to.zoneId) + ": " + describe(n, *p) + " (" + fc::lower(p->action) + ").", "Traffic it matches is decided by the policies after it. To keep the policy for later, disable it instead."};
+      break;
+    case Change::Exclude: {
+      const Exclusion& e = *c.exclusion;
+      const std::string to = targetOf(n, e), traffic = e.value.empty() ? "All traffic" : (e.way == Exclusion::Source ? "Traffic from " : e.way == Exclusion::Destination ? "Traffic to " : "Traffic from and to ") + to;
+      if (e.signature) v = {traffic + " that matches this signature is " + (c.on ? "no longer detected, blocked or logged. All other signatures stay active." : "detected again.")};
+      else v = {traffic + (c.on ? " is no longer checked for threats. Known attacks can pass unless a firewall policy blocks them." : " is checked for threats again.")};
+      if (c.on) v.push_back("This can be undone on the Blocked page or in UniFi.");
+      break;
+    }
     case Change::Internet: {
       const Client* k = n.client(c.id);
       if (!k) break;

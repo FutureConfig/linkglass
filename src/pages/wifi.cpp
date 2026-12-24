@@ -1,4 +1,4 @@
-// The air: who is on which channel, how busy each radio is, and who hears it badly.
+// The air: who is on which channel, how busy each radio is, who hears it badly, and what scans of the channels found.
 #include "../app.h"
 
 namespace app {
@@ -6,10 +6,11 @@ namespace app {
 namespace {
 using net::Band;
 int g_span = 0;
+int g_tab = 0;  // the channels, the neighbouring networks, the scans
 bool g_side = false;
-Scroll g_leftScroll, g_rightScroll;
+Scroll g_leftScroll, g_rightScroll, g_scanScroll;
 const double kSpans[] = {600, 3600, 6 * 3600};
-const std::vector<std::string> kSpanNames = {"10 min", "1 h", "6 h"};
+const std::vector<std::string> kSpanNames = {"10 min", "1 h", "6 h"}, kTabs = {"Channels", "Neighbouring Networks", "RF Scan"};
 
 struct Own {  // one of the network's own radios
   const net::Device* d;
@@ -18,19 +19,17 @@ struct Own {  // one of the network's own radios
   int from, to;  // the MHz it covers
 };
 std::vector<Own> ownRadios() {
-  // In this order neighbours can be told apart with any kind of colour vision.
-  static const uint32_t hues[] = {pal::cyan, pal::violet, pal::teal, pal::orange, pal::up, pal::blue, pal::green, pal::down};
   std::vector<Own> v;
-  int i = 0;
   for (const net::Device& d : N->devices) {
-    if (d.radios.empty()) continue;
-    const uint32_t c = hues[i++ % std::size(hues)];
     if (!d.online()) continue;
+    const uint32_t c = airColor(d.mac);
+    const auto first = static_cast<std::ptrdiff_t>(v.size());
     for (const net::Radio& r : d.radios) {
       if (!r.channel) continue;
       auto [a, b] = net::spanOf(r.band, r.channel, r.width);
       v.push_back({&d, &r, c, a, b});
     }
+    std::stable_sort(v.begin() + first, v.end(), [](const Own& p, const Own& q) { return p.r->band < q.r->band; });
   }
   return v;
 }
@@ -61,6 +60,19 @@ struct Axis {
   }
   static int mhzOf(Band b, int channel) { return b == Band::G2 ? 2407 + 5 * channel : (b == Band::G6 ? 5950 : 5000) + 5 * channel; }
 };
+/** Bands beside each other between `left` and `right`, each with its part of the width. */
+std::vector<Axis> axes(const std::vector<Band>& bands, float left, float right, float gap, bool high) {
+  std::vector<Axis> v;
+  float shares = 0, x = left;
+  for (Band b : bands) {
+    if (b == Band::G2) v.push_back({b, 0, 31, 10, {{2399, 2485}}, {1, 6, 11}});
+    else if (b == Band::G5) v.push_back({b, 0, 69, 10, {{5165, 5335}, {5490, high ? 5900 : 5835}}, {36, 52, 100, 116, 132, 149}});
+    else v.push_back({b, 0, 60, 6, {{5940, 7120}}, {1, 33, 65, 97, 129, 161, 193, 225}});
+    shares += v.back().w;
+  }
+  for (Axis& a : v) a.w = (right - left - gap * (v.size() - 1)) * a.w / shares, a.x = x, x += a.w + gap;
+  return v;
+}
 std::vector<Pt> hump(float a, float b, float y, float s, float base) {
   s = std::min(s, (b - a) * 0.45f);
   std::vector<Pt> p;
@@ -71,7 +83,7 @@ std::vector<Pt> hump(float a, float b, float y, float s, float base) {
 }
 /** Percent of the time the channel was busy when last scanned, by its lowest and highest MHz. */
 struct Heard {
-  int from, to, channel, busy, others, count;
+  int from, to, channel, busy;
   /** Its own part of the band: on 2.4 GHz channels are 5 MHz apart but 20 wide. */
   std::pair<int, int> cell(Band b) const { return b == Band::G2 ? std::pair((from + to) / 2 - 2, (from + to) / 2 + 3) : std::pair(from, to); }
 };
@@ -81,11 +93,9 @@ std::vector<Heard> scanned(Band b, const std::string& ap = {}) {
     if (s.band != b || (!ap.empty() && s.ap != ap)) continue;
     for (const net::ScanChannel& c : s.channels) {
       auto [from, to] = net::spanOf(b, c.channel, c.width);
-      auto [it, fresh] = best.try_emplace(c.channel, Heard{from, to, c.channel, c.busy, c.others, c.neighbours});
+      auto [it, fresh] = best.try_emplace(c.channel, Heard{from, to, c.channel, c.busy});
       Heard& h = it->second;
-      if (fresh) continue;
-      if (to - from < h.to - h.from) h = {from, to, c.channel, c.busy, c.others, c.neighbours};
-      else if (to - from == h.to - h.from && c.busy > h.busy) h = {from, to, c.channel, c.busy, c.others, c.neighbours};
+      if (!fresh && (to - from < h.to - h.from || (to - from == h.to - h.from && c.busy > h.busy))) h = {from, to, c.channel, c.busy};
     }
   }
   std::vector<Heard> v;
@@ -117,22 +127,17 @@ void channels(const R& r, const std::vector<Own>& own) {
   text(r.x + 25 + tw, r.y + 10, F_SMALL, col(pal::dim), textW(F_SMALL, how) < kx - r.x - tw - 40 ? how : fit(F_SMALL, "Height shows signal strength.", kx - r.x - tw - 40));
 
   // Which bands, and how much width each gets.
-  std::vector<Axis> bands;
-  const float left = r.x + 46, right = r.r() - 14, gap = 34;
-  auto any = [&](Band b) { return std::any_of(own.begin(), own.end(), [&](const Own& o) { return o.r->band == b; }); };
+  const float left = r.x + 46, right = r.r() - 14;
+  std::vector<Band> used;
+  for (Band b : {Band::G2, Band::G5, Band::G6})
+    if (std::any_of(own.begin(), own.end(), [&](const Own& o) { return o.r->band == b; })) used.push_back(b);
   int high = 0;  // the highest channel in use on 5 GHz
   for (const net::Neighbour& o : N->neighbours) high = o.band == Band::G5 ? std::max(high, o.channel) : high;
   for (const Own& o : own) high = o.r->band == Band::G5 ? std::max(high, o.r->channel) : high;
-  if (any(Band::G2)) bands.push_back({Band::G2, 0, 31, 10, {{2399, 2485}}, {1, 6, 11}});
-  if (any(Band::G5)) bands.push_back({Band::G5, 0, 69, 10, {{5165, 5335}, {5490, high > 165 ? 5900 : 5835}}, {36, 52, 100, 116, 132, 149}});
-  if (any(Band::G6)) bands.push_back({Band::G6, 0, 60, 6, {{5940, 7120}}, {1, 33, 65, 97, 129, 161, 193, 225}});
-  if (bands.empty()) return empty(r, "No active radios", "");
-  float shares = 0, x = left;
-  for (const Axis& a : bands) shares += a.w;
-  for (Axis& a : bands) {
-    a.w = (right - left - gap * (bands.size() - 1)) * a.w / shares, a.x = x, x += a.w + gap;
+  if (used.empty()) return empty(r, "No active radios", "");
+  std::vector<Axis> bands = axes(used, left, right, 34, high > 165);
+  for (Axis& a : bands)
     if (a.band == Band::G2) a.slope = a.w * 0.05f;
-  }
 
   // Yours that use the very same channel. Their names go above each other, or it says how many they are.
   struct Group {
@@ -520,7 +525,9 @@ void air(const R& r, const std::vector<Own>& own) {
   channels({r.x, y, r.w, chart}, own);
   const R a{r.x, y + chart + kGap, r.w, airH};
   card(a, 12, col(pal::panel), col(pal::border));
-  const float tw = text(a.x + 16, a.y + 10, F_CAPS, acc(pal::up), "CHANNEL UTILISATION"), kx = airKeys(a.r() - 16, a.y + 10);
+  const float spans = segmentedW(kSpanNames);
+  if (const int hit = segmented(a.r() - 12 - spans, a.y + 6, kSpanNames, g_span); hit >= 0) g_span = hit, dirty(2);
+  const float tw = text(a.x + 16, a.y + 10, F_CAPS, acc(pal::up), "CHANNEL UTILISATION"), kx = airKeys(a.r() - 24 - spans, a.y + 10);
   text(a.x + 25 + tw, a.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, "Performance drops above 60%.", kx - a.x - tw - 34));
   const float cw = (inner - (n - 1) * 10) / n;
   for (size_t i = 0; i < cards.size(); i++) {
@@ -549,27 +556,192 @@ void side(const R& r, const std::vector<Own>& own) {
   parts(r.y - off, own_ + std::max(0.f, r.h - need), true);
   popClip();
 }
+
+// ---- scans of the channels ----------------------------------------------------------------------------------------
+constexpr float kCell = 21, kLabel = 52;
+/** One band as one access point measured it: a line for each width, with the channels where they are in the band. */
+void grid(const R& r, const Axis& a, const net::Device& d, const net::Radio& radio, const net::Scan& s, const std::set<int>& widths) {
+  const uint32_t hue = airColor(d.mac);
+  float y = r.y;
+  const net::ScanChannel* under = nullptr;
+  for (int w : widths) {
+    textC(a.x - 8, y + kCell / 2, F_NOTE, col(pal::dim), std::to_string(w) + " MHz", 2);
+    for (const net::ScanChannel& c : s.channels) {
+      if (c.width != w) continue;
+      const auto [from, to] = net::spanOf(a.band, c.channel, c.width);
+      const auto [lo, hi] = Heard{from, to, c.channel, c.busy}.cell(a.band);
+      const float x0 = a.at(lo) + 1, x1 = a.at(hi) - 1, part = c.busy / 100.f;
+      const R cell{x0, y + 1, std::max(3.f, x1 - x0), kCell - 2};
+      rfill(cell, 3, acc(pal::up, 0.07f + 0.86f * part));
+      const std::string n = std::to_string(c.busy), percent = n + "%";
+      const std::string& s1 = textW(F_KEY, percent) + 2 < cell.w ? percent : n;
+      if (textW(F_KEY, s1) < cell.w) textC(cell.cx(), cell.cy(), F_KEY, part > 0.5f ? col(0x14100A) : col(pal::text2), s1, 1);
+      if (hover({a.at(lo), y, a.at(hi) - a.at(lo), kCell})) rstroke(cell, 3, col(0xFFFFFF, 0.6f), 1.2f), under = &c;
+    }
+    y += kCell;
+  }
+  // The channels by number, as many as there is room for, and what the radio uses now.
+  if (radio.channel) {
+    const auto [from, to] = net::spanOf(a.band, radio.channel, radio.width);
+    rfill({a.at(from), y + 3, std::max(4.f, a.at(to) - a.at(from)), 3}, 1.5f, acc(hue, 1, 0.3f));
+  }
+  std::set<int> numbers;
+  int width = *widths.begin();
+  for (const net::ScanChannel& c : s.channels)
+    if (c.width == width) numbers.insert(c.channel);
+  auto middle = [&](int c) {
+    const auto [from, to] = net::spanOf(a.band, c, width);
+    return a.at((from + to) / 2);
+  };
+  float last = -1e9f;
+  bool fits = true;
+  for (int c : numbers) {
+    const float w = textW(F_TINY, std::to_string(c)), x = middle(c);
+    fits &= x - w / 2 > last + 3, last = x + w / 2;
+  }
+  if (!fits) {
+    std::erase_if(numbers, [&](int c) { return std::find(a.ticks.begin(), a.ticks.end(), c) == a.ticks.end(); });
+  }
+  for (int c : numbers) text(middle(c), y + 9, F_TINY, col(pal::dim), std::to_string(c), 1);
+  if (!under) return;
+  const auto [from, to] = net::spanOf(a.band, under->channel, under->width);
+  std::vector<TipLine> t = {{fc::fmt("Channel %d, %d MHz", under->channel, under->width), col(pal::text), F_SMALLB}, {fc::fmt("Utilisation %d%%", under->busy), acc(pal::up)}};
+  if (under->noise) t.push_back({"Interference " + dbm(under->noise), col(pal::text3)});
+  int count = 0, loudest = -200;
+  for (const net::Neighbour& o : N->neighbours) {
+    const auto [f, u] = net::spanOf(o.band, o.channel, o.width);
+    if (o.band != a.band || !meet(f, u, from, to)) continue;
+    for (const net::Neighbour::Ear& e : o.heard)
+      if (e.ap == d.mac) count++, loudest = std::max(loudest, e.signal);
+  }
+  t.push_back({count ? fc::plural(count, "neighbouring network", "neighbouring networks") + ", strongest " + dbm(loudest) : "No neighbouring networks", col(pal::text3)});
+  if (radar(a.band, from, to)) t.push_back({"DFS channel (radar)", col(pal::dim)});
+  tip(t);
+}
+/** What one access point found, and the buttons to have it look again. Returns its lower edge. */
+float scanCard(const R& at, const net::Device& d, bool draw) {
+  struct Block {
+    const net::Radio* radio;
+    const net::Scan* scan;
+    std::set<int> widths;
+  };
+  std::vector<Block> v;
+  size_t lines = 1;
+  for (const net::Radio& r : d.radios) {
+    if (r.band == Band::None) continue;
+    Block b{&r, net::scanOf(*N, d.mac, r.band), {}};
+    if (b.scan)
+      for (const net::ScanChannel& c : b.scan->channels) b.widths.insert(c.width);
+    lines = std::max(lines, b.widths.size());
+    v.push_back(std::move(b));
+  }
+  std::sort(v.begin(), v.end(), [](const Block& a, const Block& b) { return a.radio->band < b.radio->band; });
+  constexpr float kHead = 34, kFoot = 26;
+  const bool beside = at.w >= 860;
+  float h = 38;
+  if (beside) h += kHead + lines * kCell + kFoot;
+  else
+    for (const Block& b : v) h += kHead + std::max<size_t>(1, b.widths.size()) * kCell + kFoot;
+  h += 6;
+  if (!draw) return at.y + h;
+
+  const R r{at.x, at.y, at.w, h};
+  card(r, 12, col(pal::panel), col(pal::border));
+  const net::Scanning* busy = net::scanningOf(*N, d.mac);
+  const float full = buttonW("Full Scan", B_TOOL);
+  changeButton({r.r() - 12 - full, r.y + 7, full, 24}, net::scan(*N, d.mac), "Full Scan", B_TOOL);
+  const float tw = text(r.x + 16, r.y + 11, F_CAPS, acc(airColor(d.mac)), fit(F_CAPS, fc::upper(d.name), r.w * 0.5f));
+  double last = 0;
+  for (const Block& b : v)
+    if (b.scan) last = std::max(last, b.scan->at);
+  float sx = r.x + 25 + tw;
+  if (busy) {
+    Dyn turns;
+    moving();
+    spinner(sx + 7, r.y + 19, 6, acc(pal::cyan));
+    sx += 20;
+  }
+  const std::string state = busy ? busy->full ? "Full scan in progress. This takes 5 to 10 minutes." : std::string("Scanning ") + (busy->band == Band::None ? "" : net::bandName(busy->band)) : !d.online() ? net::stateName(d) : last > 0 ? "Last scan " + fc::agoOf(last) : "Not scanned yet";
+  text(sx, r.y + 11, F_SMALL, col(pal::dim), fit(F_SMALL, state, r.r() - full - 24 - sx));
+
+  std::vector<Band> bands;
+  for (const Block& b : v) bands.push_back(b.radio->band);
+  const float left = r.x + 16 + kLabel, right = r.r() - 16;
+  std::vector<Axis> a = axes(bands, left, right, 24 + kLabel, true);
+  float y = r.y + 38;
+  for (size_t i = 0; i < v.size(); i++) {
+    const Block& b = v[i];
+    if (!beside) a[i].x = left, a[i].w = right - left;
+    // Only what was scanned: that is less than what Wi-Fi may use, on 2.4 GHz above all.
+    if (b.scan) {
+      int lo = 1 << 20, hi = 0;
+      for (const net::ScanChannel& c : b.scan->channels) {
+        const auto [from, to] = net::spanOf(a[i].band, c.channel, c.width);
+        const auto [f, t] = Heard{from, to, c.channel, 0}.cell(a[i].band);
+        lo = std::min(lo, f), hi = std::max(hi, t);
+      }
+      if (a[i].band != Band::G5) a[i].parts = {{lo, hi}};
+      else a[i].parts = {{5170, 5330}, {5490, std::max(hi, 5730)}};
+    }
+    const float x0 = a[i].x - kLabel;
+    const float bw = text(x0, y + 7, F_SMALLB, col(pal::text2), net::bandName(b.radio->band));
+    const net::Change quick = net::scan(*N, d.mac, b.radio->band);
+    const float qw = buttonW("Quick Scan", B_TOOL), qx = a[i].x + a[i].w - qw;
+    changeButton({qx, y + 3, qw, 24}, quick, "Quick Scan", B_TOOL);
+    std::string now_ = b.radio->channel ? fc::fmt("Channel %d, %d MHz", b.radio->channel, b.radio->width) : "Radio off";
+    if (b.scan && b.scan->at > 0 && last - b.scan->at > 300) now_ += ", scanned " + fc::agoOf(b.scan->at);
+    text(x0 + bw + 9, y + 8, F_SMALL, col(pal::dim), fit(F_SMALL, now_, qx - x0 - bw - 17));
+    const R room{x0, y + kHead, a[i].x + a[i].w - x0, (beside ? lines : std::max<size_t>(1, b.widths.size())) * kCell};
+    if (b.scan) grid(room, a[i], d, *b.radio, *b.scan, b.widths);
+    else textC(room.cx(), room.cy() + 4, F_BODY, col(pal::dim), "No scan results", 1);
+    if (!beside) y += kHead + room.h + kFoot;
+  }
+  return at.y + h;
+}
+void scansView(const R& r) {
+  live->want("scans", N->scanning.empty() ? 30 : 4);
+  if (!N->told("scans")) return card(r, 12, col(pal::panel), col(pal::border)), untold(r, "scans", "scan results"), void();
+  std::vector<const net::Device*> aps;
+  for (const net::Device& d : N->devices)
+    if (!d.radios.empty()) aps.push_back(&d);
+  const std::string how = "Quick Scan measures one band while clients stay connected. Full Scan measures all bands at every width and interrupts the access point's Wi-Fi for 5 to 10 minutes.";
+  auto parts = [&](float y, bool draw) {
+    y += para({r.x + 4, y + 2, r.w - 8, 0}, F_SMALL, col(pal::dim), "Shows how much of the time each channel is in use. " + how, 17, draw) + 12;
+    for (const net::Device* d : aps) y = scanCard({r.x, y, r.w, 0}, *d, draw) + kGap;
+    return y - kGap;
+  };
+  const R room{r.x, r.y, r.w + 10, r.h};
+  const float need = parts(0, false);
+  pushClip(room);
+  parts(r.y - scroll(g_scanScroll, room, need), true);
+  popClip();
+}
 }  // namespace
 
 void wifiPage(const R& page) {
-  live->want("neighbours", 30), live->want("scans", 120);
+  static uint64_t opened = 0;
+  if (view().opened != opened) opened = view().opened, g_tab = view().id.empty() ? g_tab : 1;  // it was opened for one of the networks around
+  live->want("neighbours", 30);
+  if (g_tab != 2) live->want("scans", 120);
   const std::vector<Own> own = ownRadios();
   std::set<const net::Device*> aps;
   for (const Own& o : own) aps.insert(o.d);
   int names_ = 0;
   for (const net::Wlan& w : N->wlans) names_ += w.on;
   const R a = header(page, "Wi-Fi", {counted("wlans", names_, "SSID", "SSIDs"), fc::plural(static_cast<long long>(aps.size()), "access point", "access points"), fc::plural(N->wireless, "client", "clients"), N->neighbours.empty() ? "" : std::to_string(N->neighbours.size()) + " neighbouring networks"}, [](float right, float cy) {
-    const float w = segmentedW(kSpanNames);
-    const int hit = segmented(right - w, cy - 13, kSpanNames, g_span);
-    if (hit >= 0) g_span = hit, dirty(2);
+    const float w = segmentedW(kTabs);
+    const int hit = segmented(right - w, cy - 13, kTabs, g_tab);
+    if (hit >= 0) g_tab = hit, dirty(2);
     return right - w - 10;
   });
   if (own.empty()) {
     card(a, 12, col(pal::panel), col(pal::border));
     return empty(a, "No access points", "No access points are online.");
   }
+  if (g_tab == 1) return neighboursView(a);
+  if (g_tab == 2) return scansView(a);
   if (a.w < 900) {
-    const std::vector<std::string> tabs = {"Channels", "Networks and Clients"};
+    const std::vector<std::string> tabs = {"Channel Utilisation", "SSIDs and Clients"};
     const float w = segmentedW(tabs);
     const int hit = segmented(a.r() - w, a.y, tabs, g_side);
     if (hit >= 0) g_side = hit != 0;

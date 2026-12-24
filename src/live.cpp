@@ -40,7 +40,7 @@ class Console : public Source {
 };
 
 constexpr size_t kInternet = 3 * 3600, kEach = 3600, kLog = 6000;
-constexpr double kLogDays = 30;
+constexpr double kLogDays = 30, kHoodDays = 30;
 
 template <typename S>
 void push(std::deque<S>& d, const S& s, size_t cap) {
@@ -94,8 +94,8 @@ std::unique_ptr<Source> consoleSource(const std::string& host, int port, const s
   return std::make_unique<Console>(host, port, cert, key);
 }
 
-Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::function<void()> changed)
-    : source_(std::move(source)), logFile_(log), changed_(std::move(changed)) {
+Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::function<void()> changed, const std::wstring& hood)
+    : source_(std::move(source)), logFile_(log), hoodFile_(hood), changed_(std::move(changed)) {
   auto first = std::make_shared<Net>();
   first->demo = source_->demo();
   if (std::string at = source_->address(); !at.empty()) first->consoleAt.push_back(std::move(at));
@@ -111,6 +111,10 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
   auto gate = [](const Net& n) {
     const Device* g = n.gateway();
     return g ? A + "stat/device/" + g->mac : std::string();
+  };
+  auto month = [](const Net&) {  // one look back is asked for by its beginning and end; without them the console goes back a day
+    const double t = std::floor(fc::unixNow());
+    return A + fc::fmt("stat/rogueap?start=%.0f&end=%.0f", t - kHoodDays * 86400, t + 3600);
   };
   // Seconds between questions, while someone is looking and while not. Switches and access points report to the
   // console every half minute or so, the gateway measures its line about once a second.
@@ -135,10 +139,16 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
       {"policies", fixed(V + "firewall-policies"), 600, 3600, read::policies},
       {"forwards", fixed(A + "stat/portforward"), 60, 900, read::forwards},
       {"neighbours", fixed(A + "stat/rogueap"), 30, 30, read::neighbours, false, true},
+      {"around", month, 900, 3600, read::around},
       {"scans", fixed(A + "stat/spectrum-scan"), 60, 60, read::scans, false, true},
+      {"guard", fixed(A + "get/setting/ips"), 60, 60, read::guard, false, true},
+      {"exclusions", fixed(A + "get/setting/ips_suppression"), 60, 60, read::exclusions, false, true},
+      {"regions", fixed(A + "get/setting/usg_geo"), 60, 60, read::regions, false, true},
+      {"filters", fixed(V + "content-filtering"), 60, 60, read::filters, false, true},
   };
 
   source_->prime(past_);
+  if (std::string text; !hoodFile_.empty() && fc::readFile(hoodFile_, text)) past_.hood = Neighbourhood::from(text);
   if (!logFile_.empty()) {
     std::string text;
     fc::readFile(logFile_, text);
@@ -184,6 +194,7 @@ Live::~Live() {
   for (std::thread& t : threads_) t.join();
   past.reset();
   if (!logFile_.empty() && caughtUp_) fc::appendFile(logFile_, knownLine());
+  if (!hoodFile_.empty() && past_.hood.since) fc::writeFileAtomic(hoodFile_, past_.hood.text());
 }
 
 std::shared_ptr<const Net> Live::net() const {
@@ -219,7 +230,7 @@ void Live::want(const char* part, double every) {
     const double t = fc::nowSec();
     for (Job& j : jobs_) {
       if (j.name != part) continue;
-      if (j.wantedUntil < t) {  // the page was just opened
+      if (j.wantedUntil < t || every < j.wantedEvery) {  // the page was just opened, or something on it is under way
         auto it = net_->fetched.find(j.name);
         const double age = it == net_->fetched.end() ? 1e9 : fc::unixNow() - it->second;
         if (j.fails == 0) j.due = std::min(j.due, t + std::max(0., every - age)), now = true;
@@ -242,6 +253,27 @@ bool Live::change(const Change& c) {
 std::shared_ptr<const Changing> Live::changing() const {
   std::lock_guard<std::mutex> lk(mu_);
   return changing_;
+}
+void Live::know(const std::string& bssid, bool known) {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = past_.hood.all.find(bssid);
+    if (it == past_.hood.all.end() || it->second.known == known) return;
+    it->second.known = known;
+    auto next = std::make_shared<Net>(*net_);
+    next->version++;
+    keepHood(*next, true);
+    net_ = next;
+  }
+  if (changed_) changed_();
+}
+/** Hands out what is remembered about the networks around, and saves it now or once in a while. */
+void Live::keepHood(Net& n, bool now) {
+  n.hood = std::make_shared<const Neighbourhood>(past_.hood);
+  const double t = fc::nowSec();
+  if (hoodFile_.empty() || (!now && t - hoodAt_ < 900)) return;
+  hoodAt_ = t;
+  fc::writeFileAtomic(hoodFile_, past_.hood.text());
 }
 /** Carries out one change at a time, and waits until the console's own data shows it. */
 void Live::hand() {
@@ -267,17 +299,21 @@ void Live::hand() {
     Outcome o = apply(*source_, *n, c);
     lk.lock();
     const bool done = o.how == Outcome::Done, unsure = o.how == Outcome::Unsure, visible = c.kind != Change::Restart && c.kind != Change::PowerCycle && c.kind != Change::Reconnect;
-    const bool block = c.kind == Change::Internet && !c.on;  // that takes two steps: the policy, and its place in the list
+    const bool block = (c.kind == Change::Internet && !c.on) || c.kind == Change::Create;  // that takes two steps: the policy, and its place in the list
     // One line in the log for whatever has been sent, once it is as clear as it gets what came of it.
     auto noting = [&](bool confirmed, bool works = true) {
       if (done || unsure) note(Happening::Changed, confirmed && works ? 0 : 1, n->device(c.id) || n->client(c.id) ? c.id : "", noted(*n, c, works) + " via Linkglass" + (!confirmed ? " (not confirmed by the console)" : works ? "" : c.on ? " (another policy still blocks it)" : " (not in effect)"));
     };
     const bool wifi = c.kind == Change::Wifi, client = c.kind >= Change::Reconnect;
     // The first of these is the one that shows it.
-    const std::vector<std::string> parts = client ? std::vector<std::string>{"records", "clients", "facts", "past"} : wifi ? std::vector<std::string>{"wlans", "clients"} : visible ? std::vector<std::string>{"policies", "grid"} : std::vector<std::string>{"devices"};
+    using Parts = std::vector<std::string>;
+    const Parts parts = client ? Parts{"records", "clients", "facts", "past"} : scans(c) ? Parts{"scans"} : c.kind == Change::Exclude ? Parts{"exclusions"} : wifi ? Parts{"wlans", "clients"} : visible ? Parts{"policies", "grid"} : Parts{"devices"};
     auto look = [&] {
       for (Job& j : jobs_)
-        if (std::find(parts.begin(), parts.end(), j.name) != parts.end()) j.due = 0;
+        if (std::find(parts.begin(), parts.end(), j.name) != parts.end()) {
+          j.due = 0;
+          if (j.onDemand) j.wantedUntil = std::max(j.wantedUntil, fc::nowSec() + 2);  // also if its page has been left by now
+        }
       wake_.notify_all();
     };
     if (stop_ || !visible || o.how == Outcome::Failed) {
@@ -315,6 +351,7 @@ void Live::hand() {
     if (stop_) break;
     if (!but.empty()) turn(Changing::Done, but, false);
     else if (seen || o.how == Outcome::Already) turn(Changing::Done, o.text);
+    else if (looked && scans(c)) turn(Changing::Unsure, done ? "The console accepted the command, but the access point hasn't started scanning." : o.text);
     else if (looked) turn(Changing::Unsure, done ? "The console accepted the change but still reports the previous setting." : o.text.substr(0, o.text.find(". ")) + " and still reports the previous setting.");
     else turn(Changing::Unsure, done ? "The console accepted the change, but its settings couldn't be read again to check it." : o.text);
   }
@@ -357,7 +394,7 @@ std::vector<AirSample> Live::air(const std::string& mac, Band b, double from) co
 
 double Live::pace(const Job& j) const {
   if (!visible_) return j.hidden;
-  return j.wantedUntil > fc::nowSec() ? std::min(j.every, j.wantedEvery) : j.every;
+  return j.wantedUntil > fc::nowSec() && j.wantedEvery > 0 ? std::min(j.every, j.wantedEvery) : j.every;
 }
 
 void Live::work() {
@@ -422,6 +459,11 @@ void Live::took(Job& j, const fc::HttpReply& r, const fc::JsonDoc& doc, double a
         p.risen = p.errors - it->second.second;
       }
   next->index();
+  if (j.name == "neighbours" || j.name == "around") {
+    const bool whole = j.name == "around";
+    const bool isNew = past_.hood.look(whole ? *next->around : next->neighbours, whole, t);
+    if (past_.hood.since) keepHood(*next, isNew);
+  }
   record(*next, j.name, t);
   if (j.name == "devices" || j.name == "gateway")
     for (Device& d : next->devices)

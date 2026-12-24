@@ -94,6 +94,8 @@ struct Device {
   std::vector<Port> ports;
   std::vector<Radio> radios;
   std::vector<Vap> vaps;
+  bool quickScan = true;   // it can measure one band and keep its clients
+  bool scanRadio = false;  // it has a radio only for scanning, so that a full scan leaves its Wi-Fi on
   bool online() const { return state == 1 || state == 4 || state == 5; }
   const Port* port(int idx) const {
     for (const Port& p : ports)
@@ -136,6 +138,7 @@ struct Wan {
 
 struct Network {
   std::string id, name, subnet, address, purpose, zoneId, domain, dhcpFrom, dhcpTo;
+  std::string ext;  // its id in the official API
   int vlan = 1, hue = 0;
   bool on = true, dhcp = false, internet = true, isolated = false, mdns = false, igmp = false, guest = false, ipv6 = false;
   int pool = 0, clients = 0;
@@ -154,6 +157,13 @@ struct Zone {
   std::string ext;
   std::vector<std::string> networks;
 };
+/** When something applies: on some days of the week, from one time to another. */
+struct Hours {
+  uint8_t days = 127;       // a bit for each, Monday first
+  int from = 0, until = 0;  // minutes after midnight. The same twice is the whole day; an end before the beginning is on the next day
+  bool always() const { return days == 127 && from == until; }
+  bool operator==(const Hours&) const = default;
+};
 struct Match {
   std::string zoneId;
   enum What : uint8_t { Any, Ips, Networks, Clients, Macs, Domains, Apps, Regions, Other } what = Any;
@@ -165,8 +175,10 @@ struct Match {
   bool operator==(const Match&) const = default;
 };
 struct Policy {
-  std::string id, name, action, protocol, ip, states, schedule, icmp;  // action: ALLOW, BLOCK, REJECT; ip: BOTH, IPV4, IPV6
-  std::string origin;  // the id it goes by in the log of flows
+  std::string id, name, action, protocol, ip, states, icmp;  // action: ALLOW, BLOCK, REJECT; ip: BOTH, IPV4, IPV6
+  std::string schedule;  // "Every day, 21:00\xE2\x80\x9306:00"; empty for always
+  std::string origin;    // the id it goes by in the log of flows
+  std::string note;      // what somebody wrote about it
   int index = 0;
   bool on = true, builtin = false, answers = false, protocolNot = false, log = false, ipsec = false;
   bool reports = false, canReport = false;  // what it matches is listed among the flows
@@ -184,21 +196,65 @@ struct Forward {
   double bytes = 0, packets = 0, lease = 0;
 };
 
+/** What intrusion prevention watches, and what it does. */
+struct Guard {
+  std::string mode;                   // "ips" stops what it finds, "ids" only reports it, "disabled"
+  std::vector<std::string> networks;  // the ids of those it watches
+  int categories = 0;                 // of threats it looks for
+  bool on() const { return !mode.empty() && mode != "disabled"; }
+  bool stops() const { return on() && mode != "ids"; }
+};
+/** Traffic it leaves alone: from or to one address, for one signature or for all of them. */
+struct Exclusion {
+  int64_t signature = 0;       // 0 for every signature
+  int gid = 1;                 // together with this, a signature's number
+  std::string name, category;  // of the signature
+  enum Way : uint8_t { Both, Source, Destination } way = Both;
+  std::string mode, value;     // "ip" and an address, "subnet", or "network" and its id. Both empty for all traffic
+  /** Whether it is about the same. What the signature is called doesn't matter. */
+  bool same(const Exclusion& o) const { return signature == o.signature && (!signature || gid == o.gid) && way == o.way && mode == o.mode && value == o.value; }
+};
+/** Countries that are blocked as a whole, or the only ones that aren't. */
+struct Regions {
+  bool on = false, only = false;  // only: the listed ones are allowed, and all others blocked
+  std::string way;                // "both", "ingress", "egress"
+  std::vector<std::string> codes;
+};
+/** Kinds of websites that are blocked for some networks or clients. */
+struct ContentFilter {
+  std::string id, name, schedule;
+  bool on = true, ads = false;
+  std::vector<std::string> networks, clients, categories, blocked, allowed;  // ids, MACs, and domains for the last two
+};
+
 struct Neighbour {
+  struct Ear {
+    std::string ap;
+    int signal = -100;
+    double seen = 0;
+  };
   std::string ssid, bssid, security, maker, by;  // by: the access point that hears it best
   Band band = Band::None;
   int channel = 0, width = 20, signal = -100;
   double seen = 0;
   bool unifi = false;
+  std::vector<Ear> heard;  // by which access points, loudest first
 };
+struct Neighbourhood;
 struct ScanChannel {
-  int channel = 0, width = 20, busy = 0, others = 0, neighbours = 0;
+  int channel = 0, width = 20, busy = 0;  // busy: percent of the time
+  int noise = 0;                          // interference, dBm. 0: not measured
 };
-struct Scan {
+struct Scan {  // what an access point found on one band
   std::string ap;
   Band band = Band::None;
   double at = 0;
   std::vector<ScanChannel> channels;
+};
+struct Scanning {  // an access point that is at it right now
+  std::string ap;
+  bool full = false;  // every band at every width, not only one band as it is used
+  Band band = Band::None;
 };
 
 struct LinePoint {
@@ -249,8 +305,15 @@ struct Net {
   std::vector<Policy> policies;
   std::map<std::pair<std::string, std::string>, Verdict> grid;  // by zone ids, from and to
   std::vector<Forward> forwards;
-  std::vector<Neighbour> neighbours;
+  Guard guard;
+  std::vector<Exclusion> exclusions;
+  Regions regions;
+  std::vector<ContentFilter> filters;
+  std::vector<Neighbour> neighbours;                       // heard in the last day
+  std::shared_ptr<const std::vector<Neighbour>> around;    // the same for the last 30 days, which is as long as the console keeps them
+  std::shared_ptr<const Neighbourhood> hood;               // what this PC remembers about them: see air.h
   std::vector<Scan> scans;
+  std::vector<Scanning> scanning;
   std::vector<LinePoint> line;  // the last day of the internet line, every five minutes
   std::vector<SpeedTest> speeds;
   std::vector<Alert> alerts;
@@ -320,6 +383,10 @@ std::string nameless(const std::string& maker, const std::string& mac);
 std::string brandOf(const std::string& maker);
 /** "Fiber: packet loss detected" */
 std::string titleOf(const Net& n, const Alert& a);
+/** "Every day, 21:00\xE2\x80\x9306:00", "Monday to Friday"; nothing for always. */
+std::string hoursText(const Hours& h);
+/** "21:00", "9.30" or "7", as somebody typed it, in minutes after midnight. -1 for anything else. */
+int minutesOf(std::string_view typed);
 /** Where a client is plugged in or which access point it is on: "Study rack, port 7". */
 std::string placeOf(const Net& n, const Client& c);
 
@@ -340,7 +407,12 @@ void zones(Json data, Net& n);
 void grid(Json data, Net& n);
 void policies(Json data, Net& n);
 void forwards(Json data, Net& n);
+void guard(Json data, Net& n);
+void exclusions(Json data, Net& n);
+void regions(Json data, Net& n);
+void filters(Json data, Net& n);
 void neighbours(Json data, Net& n);
+void around(Json data, Net& n);
 void scans(Json data, Net& n);
 void line(Json data, Net& n);
 void speeds(Json data, Net& n);

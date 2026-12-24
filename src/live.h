@@ -6,6 +6,7 @@
 #include <set>
 #include <thread>
 
+#include "air.h"
 #include "change.h"
 #include "http.h"
 #include "model.h"
@@ -55,6 +56,7 @@ struct History {
   std::vector<Happening> log;
   std::map<std::pair<std::string, int>, Cable> cables;  // by device and port
   std::map<std::string, std::string> versions;          // by device, and "network" for UniFi Network itself
+  Neighbourhood hood;
 };
 
 /** Where answers come from: a console, or the demo. */
@@ -100,8 +102,8 @@ struct Link {  // how it is going with the console
 
 class Live {
  public:
-  /** `log` is the file that remembers what happened between runs; empty to keep nothing. `changed` is called from any thread. */
-  Live(std::unique_ptr<Source> source, const std::wstring& log, std::function<void()> changed);
+  /** `log` is the file that remembers what happened between runs, `hood` the one for the networks around; empty to keep nothing. `changed` is called from any thread. */
+  Live(std::unique_ptr<Source> source, const std::wstring& log, std::function<void()> changed, const std::wstring& hood = L"");
   ~Live();
   Live(const Live&) = delete;
   Live& operator=(const Live&) = delete;
@@ -117,6 +119,8 @@ class Live {
   /** Changes something on the console. One at a time: false, and nothing done, while another is under way. */
   bool change(const Change& c);
   std::shared_ptr<const Changing> changing() const;
+  /** Marks a neighbouring network as known, or takes that back. This stays on this PC. */
+  void know(const std::string& bssid, bool known);
   /** What the console remembers: usage and flows. */
   std::unique_ptr<Past> past;
 
@@ -160,16 +164,17 @@ class Live {
   void catchUp(const Net& n, double t);
   void watch(const Net& n, const Device& d, Port& p, double t);
   void newVersion(const std::string& mac, const std::string& name, const std::string& version);
+  void keepHood(Net& n, bool now);
   std::string knownLine() const;
   void note(Happening::Kind kind, int weight, const std::string& mac, const std::string& text, double t = 0, int port = 0, int was = 0);
 
   std::unique_ptr<Source> source_;
-  std::wstring logFile_;
+  std::wstring logFile_, hoodFile_;
   std::function<void()> changed_;
   mutable std::mutex mu_;
   std::condition_variable wake_;
   bool stop_ = false, visible_ = true;
-  double heldUntil_ = 0, beat_ = 1, keptAt_ = 0;
+  double heldUntil_ = 0, beat_ = 1, keptAt_ = 0, hoodAt_ = 0;
   std::vector<Job> jobs_;
   std::shared_ptr<const Net> net_;
   std::shared_ptr<const std::vector<Happening>> log_;

@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "air.h"
+#include "blocks.h"
 #include "health.h"
 #include "live.h"
 #include "rules.h"
@@ -70,8 +72,13 @@ static Net everything(Source& src) {
   ask("firewall-policies", read::policies);
   ask("stat/portforward", read::forwards);
   ask("stat/rogueap", read::neighbours);
+  ask("stat/rogueap?start=1000&end=9000000000", read::around);
   ask("stat/spectrum-scan", read::scans);
-  for (const char* part : {"forwards", "policies"}) n.fetched[part] = 1;
+  ask("get/setting/ips", read::guard);
+  ask("get/setting/ips_suppression", read::exclusions);
+  ask("get/setting/usg_geo", read::regions);
+  ask("content-filtering", read::filters);
+  for (const char* part : {"forwards", "policies", "guard", "exclusions", "regions", "filters"}) n.fetched[part] = 1;
   return n;
 }
 
@@ -198,7 +205,7 @@ static void reading() {
   CHECK(n.wlans.size() == 3 && n.wlans[0].bands.size() == 2 && n.wlans[2].open && n.wlans[0].security == "WPA2 and WPA3" && n.wlans[0].clients > 5);
   CHECK(n.line.size() == 288 && n.line.front().t < n.line.back().t && n.line.back().t < fc::unixNow() + 1);
   CHECK(n.alerts.size() == 2 && titleOf(n, n.alerts[0]) == "Internet: temporary internet disconnection");
-  CHECK(n.joins.troubles.size() == 4 && n.joins.troubles[0].times == 5 && n.neighbours.size() == 14 && n.scans.size() == 6);
+  CHECK(n.joins.troubles.size() == 4 && n.joins.troubles[0].times == 5 && n.neighbours.size() == 19 && n.around && n.around->size() == 30 && n.scans.size() == 6);
   CHECK(n.forwards.size() == 4 && n.forwards.back().upnp && n.zones.size() == 6 && n.policies.size() > 23 && n.console == "Rivera house");
   double down = 0;
   for (const Client& c : n.clients) down += c.online ? c.down : 0;
@@ -209,7 +216,7 @@ static void reading() {
                           "[{\"_id\":5,\"name\":null,\"data\":[{}],\"scans\":[{}],\"events\":3,\"ip_subnet\":\"x/99\"}]", "\"text\"", "12"}) {
     fc::JsonDoc d(odd);
     CHECK(d.ok());
-    for (auto f : {read::devices, read::gateway, read::clients, read::clientFacts, read::past, read::records, read::networks, read::wlans, read::zones, read::grid, read::policies, read::forwards, read::neighbours, read::scans, read::line, read::speeds, read::joins,
+    for (auto f : {read::devices, read::gateway, read::clients, read::clientFacts, read::past, read::records, read::networks, read::wlans, read::zones, read::grid, read::policies, read::forwards, read::neighbours, read::around, read::scans, read::line, read::speeds, read::joins,
                    read::wans, read::models, read::system, read::status}) {
       Net m = n;
       f(d.root(), m);
@@ -282,6 +289,16 @@ static void firewall() {
 
 static bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 
+using FlowList = std::vector<std::shared_ptr<const Flow>>;
+/** The newest flows that pass a filter. */
+static FlowList flowsOf(Source& src, const FlowFilter& f, double hours = 30) {
+  const double now = fc::unixNow();
+  const fc::JsonDoc d(src.ask("/proxy/network/v2/api/site/default/traffic-flows", flowQuery(f, now - hours * 3600, now, 1000, 1), 0).body);
+  FlowList v;
+  for (fc::Json x : d.root()["data"]) v.push_back(std::make_shared<const Flow>(flowFrom(x)));
+  return v;
+}
+
 /** Remembers what it was asked. */
 class Echo : public Source {
  public:
@@ -331,6 +348,21 @@ static void hiding() {
   CHECK(rows[1]["name"].str() == "Block internet: " + phone + " (" + at + ")" && fc::startsWith(rows[2]["name"].view(), "Block internet: ") && has(rows[2]["name"].str(), (" (" + at + ")").c_str()) && !rows[3]["name"].view().empty());
   CHECK(rows[7]["policies"][size_t(0)]["name"].str() == rows[1]["name"].str());
   CHECK(rows[8]["last_uplink_name"].str() == rows[8]["uplink"]["uplink_device_name"].str() && rows[8]["destination"]["domains"][size_t(0)].str().size() > 3 && !rows[8]["destination"]["id"]);
+  // Policies made out of a flow, the settings that block, and nothing that could be a key.
+  echo.other = R"x([{"name":"Allow Dana's phone to 8.8.4.4 TCP 443 (Linkglass)","description":"Created by Linkglass","destination":{"regions":["PT"],"web_domains":["dana.example.com"]}},{"region":"PT"},{"ip_filtering":{"countries":"PT,NL"}},{"utm_token":"hunter2","auth_token_x":"hunter2","radius_secret":"hunter2","adopt_password":"hunter2","allow_list":["dana.example.com"],"block_list":["games.example.com","other.example.com"],"dns_filters":[{"allowed_sites":["dana.example.com"],"blocked_sites":[]}]},{"mode":"ip","value":"8.8.4.4","direction":"src"},{"ip":"8.8.4.4"},{"description":"Dana's own"}])x";
+  const std::string made = src->get("/get/setting/ips", 0).body;
+  fc::JsonDoc g(made);
+  const fc::Json set = g.root();
+  for (const char* s : {"dana", "hunter2", "8.8.4.4", "example.com", "token", "secret", "password", "\"PT", "NL"}) CHECK(!has(made, s));
+  CHECK(fc::startsWith(set[size_t(0)]["name"].view(), "Allow ") && has(set[size_t(0)]["name"].str(), " (Linkglass)") && set[size_t(0)]["description"].str() == kMade && set[6]["description"].str().size() > 3 && set[6]["description"].str() != kMade);
+  const std::string pt = set[1]["region"].str();
+  CHECK(pt.size() == 2 && set[size_t(0)]["destination"]["regions"][size_t(0)].str() == pt && set[2]["ip_filtering"]["countries"].str().substr(0, 3) == pt + "," && set[2]["ip_filtering"]["countries"].str().size() == 5);
+  CHECK(set[3]["allow_list"][size_t(0)].str() == set[size_t(0)]["destination"]["web_domains"][size_t(0)].str() && set[3]["block_list"].size() == 2 && set[4]["value"].str() == set[5]["ip"].str() && !set[4]["value"].view().empty());
+  // What intrusion prevention found is nobody's secret, and the Blocked page goes by the words.
+  echo.other = R"x([{"policies":[{"type":"INTRUSION_PREVENTION","internal_type":"MALICIOUS_HOSTS","name":"Malicious Hosts","ips_category":"MALICIOUS_HOSTS"},{"type":"FIREWALL","name":"Dana's hosts"}]},{"policy_type":"INTRUSION_PREVENTION","policy_name":"ET SCAN Telnet"},{"policy_type":"FIREWALL","policy_name":"Dana's hosts"}])x";
+  fc::JsonDoc h(src->get("/traffic-flow-latest-statistics", 0).body);
+  const fc::Json said = h.root(), named = said[size_t(0)]["policies"];
+  CHECK(named[size_t(0)]["name"].str() == "Malicious Hosts" && said[1]["policy_name"].str() == "ET SCAN Telnet" && !has(fc::lower(named[1]["name"].str()), "dana") && named[1]["name"].str().size() > 3 && named[1]["name"].str() == said[2]["policy_name"].str());
   echo.other.clear();
   src->get("/stat/device/" + o["mac"].str(), 0);
   CHECK(echo.asked == "/stat/device/9c:05:d6:11:22:33");  // the console is asked about the real one
@@ -345,6 +377,21 @@ static void hiding() {
     for (const Client& c : n.clients)
       if (const Policy* p = blockOf(n, c.mac)) blocks += p->name == "Block internet: " + nameOf(c) + " (" + c.mac + ")" && !has(p->name, "TV") && tryConnection(n, {End::Client, c.mac}, {End::Internet}, "tcp", 443).decided == p->id;
     CHECK(blocks == 1);
+  }
+  {  // a policy Linkglass made for the demo, seen through it: it is still known as one of its own, and says no names
+    auto home = demoSource();
+    const Net was = demoNet();
+    FlowFilter f;
+    f.action = 1, f.mac = macNamed(was, "ATLAS"), f.way = 1;
+    const auto flows = flowsOf(*home, f);
+    CHECK(!flows.empty());
+    if (!flows.empty()) CHECK(apply(*home, was, blocking(was, *flows[0], {Blocking::Domain, Blocking::Client})).how == Outcome::Done);
+    auto hidden = maskedSource(std::move(home));
+    const Net n = everything(*hidden);
+    int own = 0;
+    for (const Policy& p : n.policies)
+      if (ours(p)) own += fc::startsWith(p.name, "Block ") && !has(p.name, "ATLAS") && !has(p.name, "example") && p.note == kMade && p.to.what == Match::Domains && !has(p.to.values.at(0), "example");
+    CHECK(own == 1 && n.told("filters") && n.filters.size() == 2 && n.exclusions.size() == 2);
   }
 
   // The demo, seen through it: other names, the same network.
@@ -497,6 +544,10 @@ static void changing() {
   CHECK(run({Change::Logging, vacuum.id, 0, true}).phase == Changing::Done && live.net()->policy(vacuum.id)->log);
   CHECK(sent().size() == 1 && fc::startsWith(sent()[0], "PATCH ") && has(sent()[0], " {\"loggingEnabled\":true}"));
   CHECK(run({Change::Reporting, vacuum.id, 0, false}).phase == Changing::Done && !live.net()->policy(vacuum.id)->reports);
+  const Change listed{Change::Reporting, vacuum.id, 0, true};
+  Net busy = *live.net();
+  for (Policy& p : busy.policies) p.hits = p.id == vacuum.id ? 70000 : p.hits;
+  CHECK(question(busy, listed) == "Enable flow logging for \xE2\x80\x9CVacuum stays home\xE2\x80\x9D?" && effects(*live.net(), listed) == std::vector<std::string>{"From now on, traffic that matches this policy is listed on the Blocked and Flows pages."} && effects(busy, listed).size() == 2 && has(effects(busy, listed)[1], "how far back the log goes"));
   Change c{Change::Policy, policyNamed("Allow All Traffic", "Home").id, 0, false};
   CHECK(barred(*live.net(), c) == "Built-in policies can't be disabled.");
   r = run(c);
@@ -610,6 +661,160 @@ static void changing() {
   }
   r = run({Change::Wifi, "wlan-1", 0, false});
   CHECK(r.phase == Changing::Done && r.text == "Other settings of this network changed too: hide_ssid.");
+}
+
+/** The networks around, what is remembered about them, and what scans of the channels found. */
+static void theAir() {
+  printf("the networks around\n");
+  const std::string hall = "02:00:5e:10:00:05", loft = "02:00:5e:10:00:06", kitchen = "02:00:5e:10:00:07";
+  auto put = [](Net& n, const std::string& json, void (*f)(fc::Json, Net&)) {
+    fc::JsonDoc d(json);
+    CHECK(d.ok());
+    f(d.root(), n), n.index();
+  };
+  Net n = demoNet();
+  {  // the rows of several access points are one network: the latest one says where it is, the loudest how well it is heard
+    Net m = n;
+    CHECK(n.device(hall)->vaps[0].bssid == "02:00:5e:30:04:00");  // one of their own among them is no neighbour
+    put(m, R"([{"essid":"Before","bssid":"02:00:5E:40:01:01","channel":1,"bw":20,"band":"ng","signal":-60,"ap_mac":"02:00:5e:10:00:05","last_seen":1000},
+      {"essid":"After","bssid":"02:00:5e:40:01:01","channel":11,"bw":40,"band":"ng","signal":-80,"ap_mac":"02:00:5e:10:00:06","last_seen":2000},
+      {"essid":"Before","bssid":"02:00:5e:40:01:01","channel":1,"bw":20,"band":"ng","signal":-50,"ap_mac":"02:00:5e:10:00:06","last_seen":900},
+      {"essid":"Rivera","bssid":"02:00:5e:30:04:00","channel":1,"ap_mac":"02:00:5e:10:00:06","last_seen":2000},{"essid":"No address","last_seen":2000},
+      {"bssid":"02:00:5e:40:01:02","channel":149,"signal":7,"bw":4000}])", read::neighbours);
+    CHECK(m.neighbours.size() == 2);
+    const Neighbour* a = nullptr;
+    const Neighbour* b = nullptr;
+    for (const Neighbour& o : m.neighbours) (o.bssid == "02:00:5e:40:01:01" ? a : b) = &o;
+    CHECK(a && a->ssid == "After" && a->channel == 11 && a->width == 40 && a->seen == 2000 && a->signal == -60 && a->by == hall && a->heard.size() == 2 && a->heard[1].ap == loft && a->heard[1].signal == -80);
+    CHECK(b && b->ssid.empty() && b->band == Band::G5 && b->width == 320 && b->signal == 0 && b->heard.size() == 1);
+  }
+  auto named = [&](const char* ssid, int channel) -> const Neighbour& {
+    for (const Neighbour& o : *n.around)
+      if (o.ssid == ssid && o.channel == channel) return o;
+    static const Neighbour none;
+    return none;
+  };
+  // Who shares a channel with whom: only what hears it counts.
+  auto shares = [&](const Neighbour& o) {
+    std::string s;
+    for (const OwnRadio& x : sharing(n, o)) s += x.device->name + " " + bandShort(x.radio->band) + ";";
+    return s;
+  };
+  CHECK(shares(named("Northwind", 149)) == "Loft 5;" && shares(named("Harbor View 5G", 36)) == "Hallway 5;" && shares(named("Unit 4", 60)).empty() && shares(named("Cedar Lane", 100)).empty());
+  CHECK(shares(named("", 4)) == "Kitchen 2.4;Hallway 2.4;" && shares(named("PrintServer", 6)).empty());  // where it is heard, the channel is another one
+  CHECK(namesake(n, named("Rivera", 6)) && !namesake(n, named("Harbor View", 1)) && !namesake(n, named("", 4)));
+
+  {  // since when they have been there
+    const double t = 1.7e9, day = 86400;
+    auto one = [](const char* bssid, double seen) {
+      Neighbour o;
+      o.bssid = bssid, o.seen = seen, o.heard = {{"ap", -70, seen}};
+      return o;
+    };
+    Neighbourhood h;
+    CHECK(!h.look({one("a", t)}, false, t) && h.all.empty());  // the list of one day says nothing about who is new
+    CHECK(h.look({one("a", t - 10), one("b", t - 20 * day)}, true, t) && h.since == t && !h.fresh("a", t) && h.met("b")->first == t - 20 * day);
+    CHECK(has(h.firstSeen("a"), " or earlier") && h.firstSeen("zz").empty());
+    CHECK(!h.look({one("a", t + 50), one("b", t - 20 * day)}, true, t + 100) && h.met("a")->last == t + 50 && h.met("a")->first == t - 10);
+    CHECK(h.look({one("a", t + 100), one("c", t + 160)}, false, t + 200) && h.fresh("c", t + 200) && h.met("c")->after == t + 100 && !has(h.firstSeen("c"), "earlier") && !h.fresh("c", t + 2 * day));
+    h.all["c"].known = true;
+    CHECK(!h.fresh("c", t + 200));
+    // The app was closed for a week: it came some time in between, and is only new if that was within a day.
+    CHECK(h.look({one("d", t + 7 * day), one("e", t + 5 * day)}, true, t + 7 * day + 5) && h.fresh("d", t + 7 * day + 5) && !h.fresh("e", t + 7 * day + 5) && fc::startsWith(h.firstSeen("d"), "Between "));
+    const Neighbourhood back = Neighbourhood::from(h.text());
+    CHECK(back.since == h.since && back.read == h.read && back.all.size() == h.all.size() && back.met("c")->known && back.met("d")->after == h.met("d")->after && back.met("e")->first == h.met("e")->first);
+    CHECK(Neighbourhood::from("").all.empty() && Neighbourhood::from("{\"networks\":{\"a\":[1]}}").all.empty() && Neighbourhood::from("{\"since\":5,\"networks\":{\"a\":7}}").met("a")->first == 0);
+    // What nobody has heard for months is forgotten, unless somebody marked it.
+    h.look({one("a", t + 200 * day)}, true, t + 200 * day);
+    CHECK(h.met("a") && h.met("c") && !h.met("b") && !h.met("d"));
+  }
+
+  // Scans: each band has its own time, and an access point can be at it.
+  put(n, R"([{"mac":"02:00:5e:10:00:05","spectrum_scan_timestamp":1700000000000,"spectrum_scanning":true,"scans":[{"radio":"ng","spectrum_table":[{"channel":1,"width":20,"utilization":130,"interference":-88},{"channel":6,"width":20,"utilization":20,"interference":7}]},
+      {"radio":"na","spectrum_table_time":1700000500,"spectrum_table":[{"channel":36,"width":80,"utilization":5}]}]},
+    {"mac":"02:00:5e:10:00:06","quick_scan_state":{"in_progress":true,"last_band":"na"},"scans":[{"radio":"ng","spectrum_table":[]}]},{"mac":"02:00:5e:10:00:07"}])", read::scans);
+  CHECK(n.scans.size() == 2 && scanOf(n, hall, Band::G2)->at == 1700000000 && scanOf(n, hall, Band::G5)->at == 1700000500 && !scanOf(n, loft, Band::G2) && !scanOf(n, hall, Band::G6));
+  CHECK(scanOf(n, hall, Band::G2)->channels[0].busy == 100 && scanOf(n, hall, Band::G2)->channels[0].noise == -88 && !scanOf(n, hall, Band::G2)->channels[1].noise);
+  CHECK(scanningOf(n, hall) && scanningOf(n, hall)->full && scanningOf(n, loft) && !scanningOf(n, loft)->full && scanningOf(n, loft)->band == Band::G5 && !scanningOf(n, kitchen));
+  CHECK(barred(n, scan(n, hall)) == "This access point is already scanning." && barred(n, scan(n, loft, Band::G2)) == "This access point is already scanning.");
+}
+
+/** Having an access point scan the channels. */
+static void scanning() {
+  printf("scanning the channels\n");
+  const std::string hall = "02:00:5e:10:00:05", loft = "02:00:5e:10:00:06", kitchen = "02:00:5e:10:00:07", rack = "02:00:5e:10:00:03";
+  Bench b;
+  auto net = [&] { return b.live.net(); };
+  auto scanned = [&] {
+    CHECK(waitFor([&] { b.live.want("scans", 1); return !net()->scans.empty(); }));
+  };
+  scanned();
+  Change c = scan(*net(), hall, Band::G5);
+  const double before = c.since;
+  CHECK(before > 0 && question(*net(), c) == "Start a quick 5 GHz scan on Hallway?" && verb(*net(), c) == "Start Scan" && effects(*net(), c).size() == 2 && has(effects(*net(), c)[0], "80 MHz wide"));
+  CHECK(!cutsOff(*net(), c, macNamed(*net(), "Ava's iPad")));
+  Changing r = b.run(c);
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.lastNote().first == "Hallway: 5 GHz quick scan started via Linkglass");
+  CHECK(b.sent() == std::vector<std::string>{R"(POST /proxy/network/api/s/default/cmd/devmgr {"cmd":"quick-scan","mac":"02:00:5e:10:00:05","scan-band":"na","scan-bw":80})"});
+  CHECK(scanningOf(*net(), hall) && !scanningOf(*net(), hall)->full && scanningOf(*net(), hall)->band == Band::G5 && barred(*net(), scan(*net(), hall)) == "This access point is already scanning." && barred(*net(), scan(*net(), loft)).empty());
+  r = b.run(c);  // already on its way
+  CHECK(r.phase == Changing::Failed && r.text == "This access point is already scanning. No scan was started." && b.sent().empty());
+  {  // the console has it already, only this app doesn't know
+    Net old = *net();
+    old.scanning.clear();
+    const Outcome o = apply(b.s, old, scan(old, hall, Band::G2));
+    CHECK(o.how == Outcome::Already && b.sent().empty());
+  }
+
+  // What can't be done, and why.
+  Net n = *net();
+  auto no = [&](const Change& x) { return barred(n, x); };
+  CHECK(no(scan(n, kitchen, Band::G2)) == "This access point doesn't support quick scans." && no(scan(n, kitchen)).empty() && no(scan(n, rack)) == "This device has no Wi-Fi radios." && no(scan(n, "02:00:5e:10:00:99")) == "The access point is no longer listed.");
+  CHECK(no(scan(n, loft, Band::G6)) == "The 6 GHz radio of this access point is off.");
+  for (Device& d : n.devices)
+    if (d.mac == loft) d.upWired = false, d.upMac = hall;
+  CHECK(has(no(scan(n, loft, Band::G5)), "wireless uplink") && has(no(scan(n, loft)), "wireless uplink"));
+  n.scanning.clear();
+  const std::string ipad = macNamed(n, "Ava's iPad");  // on the access point in the loft
+  CHECK(n.client(ipad)->at == loft && cutsOff(n, scan(n, loft), ipad) && cutsOff(n, scan(n, hall), ipad) && !cutsOff(n, scan(n, kitchen), ipad) && !cutsOff(n, scan(n, hall, Band::G5), ipad));
+  CHECK(meshedTo(n, hall).size() == 1 && has(fc::join(effects(n, scan(n, hall)), " "), "Loft is connected through it and goes offline too."));
+  for (Device& d : n.devices)
+    if (d.mac == hall) d.scanRadio = true;
+  CHECK(!cutsOff(n, scan(n, hall), ipad) && has(fc::join(effects(n, scan(n, hall)), " "), "its Wi-Fi stays on") && !has(fc::join(effects(n, scan(n, hall)), " "), "Its Wi-Fi is off"));
+
+  // Refused, unheard, and without an answer.
+  Live::settling = 2;
+  c = scan(*net(), loft, Band::G2);
+  b.meddle([](const std::string&, fc::HttpReply& a) { a.sent = true, a.status = 400, a.body = R"({"meta":{"rc":"error","msg":"api.err.InvalidTarget"},"data":[]})"; return true; });
+  r = b.run(c);
+  CHECK(r.phase == Changing::Failed && has(r.text, "The access point can't do this scan."));
+  b.meddle([](const std::string&, fc::HttpReply& a) { a.sent = true, a.status = 200, a.body = R"({"meta":{"rc":"ok"},"data":[]})"; return true; });  // it says so to anything
+  r = b.run(c);
+  CHECK(r.phase == Changing::Unsure && r.text == "The console accepted the command, but the access point hasn't started scanning." && has(b.lastNote().first, "not confirmed by the console"));
+  b.meddle([](const std::string&, fc::HttpReply& a) { a.sent = true; return true; });
+  r = b.run(c);
+  CHECK(r.phase == Changing::Unsure && b.sent().size() == 1);
+  b.meddle(nullptr);
+  r = b.run(c);
+  CHECK(r.phase == Changing::Done && b.sent().size() == 1 && has(b.sent()[0], "\"scan-band\":\"ng\",\"scan-bw\":20"));
+  // And when it is over there is something newer to look at.
+  CHECK(waitFor([&] { b.live.want("scans", 1); return !scanningOf(*net(), hall) && scanOf(*net(), hall, Band::G5) && scanOf(*net(), hall, Band::G5)->at > before + 60; }, 30));
+  CHECK(scanOf(*net(), hall, Band::G2)->at < before + 60);
+  Live::settling = 15;
+
+  // Marking a network as known, and that this is still so the next time.
+  const std::wstring file = fc::appDir() + L"\\around.json";
+  std::string bssid;
+  for (int run = 0; run < 2; run++) {
+    Live live(demoSource(), L"", nullptr, file);
+    CHECK(waitFor([&] { auto m = live.net(); return m->hood && m->around && !m->around->empty(); }));
+    if (!run) bssid = live.net()->around->front().bssid;
+    const auto* m = live.net()->hood->met(bssid);
+    CHECK(m && m->known == (run == 1));
+    live.know(bssid, true), live.know("nobody", true);
+    CHECK(live.net()->hood->met(bssid)->known && !live.net()->hood->met("nobody"));
+  }
+  DeleteFileW(file.c_str());
 }
 
 /** What a real console does that the demo doesn't: answers go missing, and other people change things too. */
@@ -1041,7 +1246,7 @@ static void aboutClients() {
 static void forms() {
   printf("policies about one address\n");
   Bench b;
-  const std::string tv = macNamed(*b.live.net(), "Living room TV"), other = "02:00:5e:20:00:09", as = "\"matching_target\":\"MAC\",\"matching_target_type\":\"ANY\",\"macs\":[\"" + tv + "\"]";
+  const std::string tv = macNamed(*b.live.net(), "Living room TV"), other = "02:00:5e:20:00:09", as = "\"matching_target\":\"MAC\",\"matching_target_type\":\"SPECIFIC\",\"macs\":[\"" + tv + "\"]";
   std::string big = tv;
   for (char& c : big) c = static_cast<char>(toupper(c));
   const Change block{Change::Internet, tv, 0, false}, allow{Change::Internet, tv, 0, true};
@@ -1093,6 +1298,429 @@ static void forms() {
   Changing r = b.run(block);
   CHECK(r.phase == Changing::Done && r.text.empty() && r.works && blockOf(*b.live.net(), tv)->index == 29000 && b.lastNote().first == "Living room TV: internet access blocked via Linkglass");
 }
+
+static const Policy& policyOf(const Change& c) { return c.rule->policy; }
+static std::string shortName(const Change& c) { return policyOf(c).name.substr(0, policyOf(c).name.rfind(" (Linkglass)")); }
+
+/** What was blocked and why, what blocks, and the policies that are made out of a flow. */
+static void blockedTraffic() {
+  printf("blocked traffic\n");
+  auto src = demoSource();
+  const Net n = everything(*src);
+  auto make = [](double t, Flow::Way way, const char* from, const char* to, int port, const char* type, const char* kind, const char* policy = "", const char* id = "") {
+    auto f = std::make_shared<Flow>();
+    f->id = fc::fmt("%.0f-%s-%d", t, from, port), f->t = t, f->way = way, f->blocked = true, f->protocol = "TCP", f->policyType = type, f->policyKind = kind, f->policy = policy, f->policyId = id;
+    (strlen(from) == 17 ? f->from.mac : f->from.ip) = from, (strlen(to) == 17 ? f->to.mac : f->to.ip) = to, f->to.port = port;
+    if (f->policyType == "INTRUSION_PREVENTION") f->threat = policy;
+    return f;
+  };
+  auto idOf = [&](const char* name, bool origin) {
+    for (const Policy& p : n.policies)
+      if (p.name == name) return origin ? p.origin : p.id;
+    return std::string();
+  };
+  const std::string vacuum = macNamed(n, "Robot vacuum"), atlas = macNamed(n, "ATLAS"), vault = macNamed(n, "VAULT");
+  auto why = [&](const char* type, const char* kind, const std::string& id = "") { return reasonOf(n, *make(1, Flow::Outgoing, "10.0.0.1", "10.0.0.2", 1, type, kind, "x", id.c_str())); };
+  CHECK(why("FIREWALL", "CONNTRACK") == Reason::BuiltIn && why("FIREWALL", "FIREWALL_POLICY", idOf("Vacuum stays home", false)) == Reason::Custom && why("FIREWALL", "FIREWALL_POLICY", idOf("Vacuum stays home", true)) == Reason::Custom);
+  CHECK(why("FIREWALL", "PREDEFINED_FIREWALL_RULE", idOf("Block All Traffic", true)) == Reason::BuiltIn && why("FIREWALL", "PREDEFINED_FIREWALL_RULE", "gone") == Reason::BuiltIn && why("FIREWALL", "FIREWALL_POLICY", "gone") == Reason::Custom);
+  CHECK(why("INTRUSION_PREVENTION", "SIGNATURE") == Reason::Threat && why("INTRUSION_PREVENTION", "MALICIOUS_HOSTS") == Reason::Threat && why("AD_BLOCKING", "") == Reason::Ads && why("CONTENT_FILTERING", "") == Reason::Content && why("PROTECTION", "GEO_IP") == Reason::Region && why("ZERO_DAY", "") == Reason::Protection && why("QOS", "") == Reason::Other && why("", "") == Reason::Other);
+  CHECK(reasonOf(n, FlowStats::Item{"", "SSH", 1, 1, "INTRUSION_PREVENTION"}) == Reason::Threat && reasonOf(n, FlowStats::Item{idOf("Vacuum stays home", true), "", 1, 1, "FIREWALL"}) == Reason::Custom && reasonOf(n, FlowStats::Item{"", "", 1, 1, "FIREWALL"}) == Reason::BuiltIn);
+  CHECK(std::string(reasonName(Reason::Threat)) == "Intrusion Prevention" && std::string(reasonName(Reason::Other)) == "Other" && static_cast<int>(Reason::Other) == kReasons - 1);
+
+  // Whoever knocks from outside is one line for each reason, however many ports they try. On the inside it is who wanted to go where.
+  FlowList list = {make(100, Flow::Incoming, "203.0.113.9", "192.0.2.61", 23, "INTRUSION_PREVENTION", "SIGNATURE", "Scan"), make(90, Flow::Incoming, "203.0.113.9", "192.0.2.61", 22, "INTRUSION_PREVENTION", "SIGNATURE", "Scan"),
+                   make(95, Flow::Incoming, "203.0.113.9", "192.0.2.61", 22, "INTRUSION_PREVENTION", "SIGNATURE", "Scan"), make(80, Flow::Incoming, "203.0.113.9", "192.0.2.61", 443, "FIREWALL", "CONNTRACK"),
+                   make(70, Flow::Incoming, "203.0.113.10", "192.168.1.10", 8096, "INTRUSION_PREVENTION", "SIGNATURE", "Scan"), make(120, Flow::Outgoing, vacuum.c_str(), "198.51.100.1", 443, "FIREWALL", "FIREWALL_POLICY", "V", "v"),
+                   make(110, Flow::Outgoing, vacuum.c_str(), "198.51.100.1", 8883, "FIREWALL", "FIREWALL_POLICY", "V", "v"), make(60, Flow::Outgoing, vacuum.c_str(), "198.51.100.1", 443, "FIREWALL", "FIREWALL_POLICY", "V", "v")};
+  auto open = make(200, Flow::Outgoing, vacuum.c_str(), "198.51.100.1", 443, "FIREWALL", "FIREWALL_POLICY");
+  open->blocked = false;
+  list.push_back(open);
+  auto four = make(90, Flow::Incoming, "203.0.113.9", "192.0.2.61", 22, "INTRUSION_PREVENTION", "SIGNATURE", "Scan");
+  four->count = 4, list[1] = four;
+  const std::vector<Group> g = grouped(n, list);
+  CHECK(g.size() == 5 && g[0].last->t == 120 && g[0].count == 2 && g[0].first == 60 && g[0].ports == std::vector<int>{443} && g[1].count == 1 && g[1].ports == std::vector<int>{8883});
+  CHECK(g[2].count == 6 && g[2].first == 90 && g[2].last->t == 100 && (g[2].ports == std::vector<int>{22, 23}) && g[2].reason == Reason::Threat && !g[2].forwarded && g[3].reason == Reason::BuiltIn && g[3].count == 1 && g[4].forwarded);
+  CHECK(grouped(n, {}).empty());
+
+  // Port forwards: as they are aimed at from outside, and where they lead.
+  CHECK(forwardedPorts(n) == (std::vector<int>{7777, 8096, 8123, 9308}));
+  CHECK(forwardOf(n, *list[4]) && forwardOf(n, *list[4])->name == "Jellyfin" && !forwardOf(n, *list[0]) && !forwardOf(n, *make(1, Flow::Outgoing, "192.168.1.10", "198.51.100.1", 8096, "", "")));
+  CHECK(forwardOf(n, *make(1, Flow::Incoming, "203.0.113.9", "192.0.2.61", 8123, "", "")) && !forwardOf(n, *make(1, Flow::Incoming, "203.0.113.9", "192.0.2.61", 9308, "", "")));  // that one is for UDP
+  {
+    Net x = n;
+    x.forwards[0].port = "7000-7400, 80", x.forwards[1].on = false, x.forwards[2].port = "0";
+    const auto ports = forwardedPorts(x);
+    CHECK(ports.front() == 80 && std::count_if(ports.begin(), ports.end(), [](int p) { return p >= 7000 && p < 7500; }) == 100 && !std::count(ports.begin(), ports.end(), 8096) && !std::count(ports.begin(), ports.end(), 0));
+  }
+
+  // The demo's own.
+  FlowFilter f;
+  f.action = 2;
+  std::map<Reason, int> by;
+  for (const char* type : {"", "AD_BLOCKING", "CONTENT_FILTERING"}) {
+    f.type = type;
+    for (const auto& x : flowsOf(*src, f)) by[reasonOf(n, *x)]++;
+  }
+  CHECK(by[Reason::Custom] > 100 && by[Reason::Threat] > 20 && by[Reason::Ads] > 20 && by[Reason::Content] > 0 && by.size() == 4);
+  f = {}, f.action = 2, f.way = 4;
+  int wrong = 0;
+  for (const auto& x : flowsOf(*src, f)) wrong += x->way == Flow::Incoming || !x->blocked;
+  f = {}, f.ports = {22, 8096}, f.type = "INTRUSION_PREVENTION";
+  int signs = 0, forwards = 0;
+  for (const auto& x : flowsOf(*src, f)) signs += x->signature > 0 && !x->category.empty(), forwards += forwardOf(n, *x) != nullptr, wrong += (x->to.port != 22 && x->to.port != 8096) || x->threat.empty() || !x->blocked;
+  CHECK(signs > 5 && forwards > 0 && wrong == 0);
+
+  // Policies that block without a word in the log, and everything that blocks.
+  const auto quiet = unlisted(n);
+  CHECK(quiet.size() == 6 && quiet[0]->hits == 9310 && quiet[1]->hits == 2240 && quiet[2]->name == "Known bad addresses" && quiet[3]->builtin && quiet[5]->name == "Kids' tablets after 21:00");
+  auto all = barriers(n);
+  auto find = [&](const std::string& name) {
+    for (const Barrier& b : all)
+      if (b.name == name) return b;
+    return Barrier{Barrier::Policy, "?"};
+  };
+  CHECK(all.size() > 20 && all[0].kind == Barrier::Policy && all.back().policy->builtin && find("Vacuum stays home").about == "Things to Internet: Any traffic from Robot vacuum" && find("Vacuum stays home").on);
+  CHECK(find("Intrusion Prevention").about == "12 threat categories on Home, Things and Guests" && find("Intrusion Prevention").on && find("Region Blocking").about == "No countries selected" && !find("Region Blocking").on);
+  CHECK(find("Ads").about == "Ads on Home and Guests" && find("Tablets").about == "2 categories and 1 domain on 2 clients" && find("Ads").kind == Barrier::Content);
+  {
+    Net x = n;
+    x.clients[0].blocked = true, x.guard.mode = "ids", x.regions = {true, true, "ingress", {"AQ", "BV"}}, x.filters.clear();
+    all = barriers(x);
+    CHECK(find(nameOf(x.clients[0])).kind == Barrier::Client && find("Region Blocking").about == "Traffic from all but 2 countries" && has(find("Intrusion Prevention").about, ". Detection only") && !find("Intrusion Prevention").on && find("Ads").id == "?");
+    x.guard.mode = "disabled";
+    all = barriers(x);
+    CHECK(find("Intrusion Prevention").about == "Known threats" && !find("Intrusion Prevention").on);
+    x.fetched.clear(), all = barriers(x);
+    CHECK(find("Intrusion Prevention").id == "?" && find("Region Blocking").id == "?");
+  }
+
+  // Where the two ends of a flow are, if the console doesn't say.
+  auto zone = [&](const Flow& x, bool source) { return zoneOf(n, x, source) ? zoneOf(n, x, source)->name : std::string("none"); };
+  auto x = make(1, Flow::Outgoing, vacuum.c_str(), "198.51.100.1", 443, "FIREWALL", "FIREWALL_POLICY", "V", "v");
+  CHECK(zone(*x, true) == "Things" && zone(*x, false) == "External");
+  x->from.zoneId = "zone-3";
+  CHECK(zone(*x, true) == "Cameras");
+  x->from = {}, x->from.networkId = "net-guests";
+  CHECK(zone(*x, true) == "Guests");
+  x = make(1, Flow::Local, "192.168.30.99", "192.168.1.1", 443, "FIREWALL", "CONNTRACK");
+  CHECK(zone(*x, true) == "Cameras" && zone(*x, false) == "Gateway");
+  x->from.ip = "fe80::1";
+  CHECK(zone(*x, true) == "none" && has(barred(n, allowing(n, *x)), "zone of this traffic is unknown"));
+  x = make(1, Flow::Incoming, "203.0.113.9", "02:00:5e:10:00:01", 22, "FIREWALL", "CONNTRACK");
+  CHECK(zone(*x, true) == "External" && zone(*x, false) == "Gateway");
+
+  // Letting a flow through, as narrow as it was.
+  f = {}, f.action = 2, f.mac = vacuum, f.ports = {8883};
+  const FlowList robot = flowsOf(*src, f);
+  CHECK(!robot.empty());
+  if (robot.empty()) return;
+  const std::string there = robot[0]->to.ip;
+  Change c = allowing(n, *robot[0]);
+  const Policy p = policyOf(c);
+  CHECK(c.kind == Change::Create && c.on && c.id == vacuum && p.action == "ALLOW" && !p.answers && p.ip == "IPV4" && p.protocol == "tcp" && p.from.what == Match::Macs && p.from.values == std::vector<std::string>{vacuum} && p.to.what == Match::Ips && p.to.values == std::vector<std::string>{there} && p.to.ports == "8883");
+  CHECK(p.name == "Allow Robot vacuum to " + there + " TCP 8883 (Linkglass)" && barred(n, c).empty() && invalid(n, c).empty() && unallowable(n, *robot[0]).empty());
+  CHECK(question(n, c) == "Allow this traffic?" && verb(n, c) == "Allow" && noted(n, c) == "Firewall policy " + shortName(c) + " created" && named(n, c, "The console isn't responding.") == "Firewall policy " + shortName(c) + ": the console isn't responding.");
+  const auto text = effects(n, c);
+  CHECK(text.size() == 3 && text[0] == "Creates the firewall policy \xE2\x80\x9C" + shortName(c) + "\xE2\x80\x9D, first in the list for Things to Internet." && has(text[2], "private MAC"));
+  c = allowing(n, *robot[0], Blocking::Domain);
+  CHECK(policyOf(c).to.what == Match::Domains && policyOf(c).to.values == std::vector<std::string>{"device.example.net"} && policyOf(c).ip == "BOTH" && shortName(c) == "Allow Robot vacuum to device.example.net TCP 8883");
+  Flow lookup = *robot[0];  // the domain of a lookup isn't where it goes
+  lookup.to.port = 53, lookup.protocol = "UDP";
+  CHECK(toDomain(*robot[0]) && !toDomain(lookup) && policyOf(allowing(n, lookup, Blocking::Domain)).to.what == Match::Ips && shortName(allowing(n, lookup, Blocking::Domain)) == "Allow Robot vacuum to " + there + " UDP 53");
+  lookup.to.port = 443, lookup.to.domain.clear();
+  CHECK(!toDomain(lookup));
+  x = make(1, Flow::Local, "02:00:5e:20:00:1a", "192.168.1.10", 445, "FIREWALL", "FIREWALL_POLICY", "B", "");
+  c = allowing(n, *x);
+  CHECK(policyOf(c).answers && policyOf(c).from.zoneId == "zone-2" && policyOf(c).to.zoneId == "zone-1");  // between two networks the answer has to be let through too
+  x = make(1, Flow::Incoming, "203.0.113.9", "192.0.2.61", 51820, "FIREWALL", "FIREWALL_POLICY", "B", "");
+  x->protocol = "UDP", x->to.mac = "02:00:5e:10:00:01";
+  c = allowing(n, *x);
+  CHECK(shortName(c) == "Allow 203.0.113.9 to Gateway UDP 51820" && policyOf(c).to.what == Match::Any && policyOf(c).to.ports == "51820" && policyOf(c).protocol == "udp" && policyOf(c).from.what == Match::Ips && has(fc::join(effects(n, c), " "), "opens your network"));
+  x->protocol = "ICMP", x->to.port = 0;
+  CHECK(shortName(allowing(n, *x)) == "Allow 203.0.113.9 to Gateway ICMP" && policyOf(allowing(n, *x)).ip == "IPV4" && policyOf(allowing(n, *x)).protocol == "icmp");
+  x->protocol = "IPv6-ICMP", x->from.ip = "2001:db8::9";
+  CHECK(policyOf(allowing(n, *x)).ip == "IPV6" && policyOf(allowing(n, *x)).protocol == "icmpv6");
+  x->protocol = "GRE";
+  CHECK(shortName(allowing(n, *x)) == "Allow 2001:db8::9 to Gateway" && policyOf(allowing(n, *x)).protocol == "all");
+  // Where a policy is of no use.
+  auto useless = [&](const char* type, const char* kind, const char* to = "10.0.0.2") { return unallowable(n, *make(1, Flow::Outgoing, "10.0.0.1", to, 1, type, kind)); };
+  CHECK(has(useless("INTRUSION_PREVENTION", "SIGNATURE"), "Intrusion prevention runs before") && has(useless("PROTECTION", "GEO"), "Region blocking runs") && has(useless("AD_BLOCKING", ""), "content filter") && has(useless("ZERO_DAY", ""), "wasn't blocked by a firewall policy") && has(useless("FIREWALL", "CONNTRACK", ""), "gives no address") && useless("FIREWALL", "CONNTRACK").empty());
+  {
+    Net y = n;
+    for (Policy& q : y.policies) q.states = "INVALID";
+    CHECK(has(unallowable(y, *make(1, Flow::Outgoing, "10.0.0.1", "10.0.0.2", 1, "FIREWALL", "FIREWALL_POLICY", "V", y.policies[0].id.c_str())), "no open connection"));
+  }
+
+  // Blocking more of the same.
+  f = {}, f.action = 1, f.mac = atlas, f.way = 1;
+  const FlowList mine = flowsOf(*src, f);
+  CHECK(mine.size() > 10 && whats(*mine[0]).size() == 4 && whos(n, *mine[0]).size() == 3);
+  const Flow& m = *mine[0];
+  Blocking how;
+  c = blocking(n, m, how);
+  CHECK(!c.on && c.id == atlas && policyOf(c).action == "BLOCK" && policyOf(c).protocol == "all" && policyOf(c).to.ports.empty() && shortName(c) == "Block " + m.to.ip + " for ATLAS" && barred(n, c).empty() && question(n, c) == "Block this traffic?" && verb(n, c) == "Block");
+  how = {Blocking::Domain, Blocking::Network, {31, 8 * 60, 15 * 60 + 30}};
+  c = blocking(n, m, how);
+  CHECK(shortName(c) == "Block " + m.to.domain + " for Home, Monday to Friday, 08:00-15:30" && c.id.empty() && policyOf(c).from.what == Match::Networks && policyOf(c).from.values == std::vector<std::string>{"net-home"} && policyOf(c).to.what == Match::Domains && policyOf(c).schedule == "Monday to Friday, 08:00\xE2\x80\x93" "15:30" && c.rule->hours == how.hours);
+  how = {Blocking::App, Blocking::Zone};
+  c = blocking(n, m, how, "Netflix");
+  CHECK(shortName(c) == "Block Netflix for Home" && policyOf(c).to.values == std::vector<std::string>{std::to_string(m.cat * 65536 + m.app)} && policyOf(c).from.what == Match::Any && policyOf(c).ip == "BOTH");
+  c = blocking(n, m, {Blocking::Country, Blocking::Client}, "Ireland");
+  CHECK(shortName(c) == "Block Ireland for ATLAS" && policyOf(c).to.what == Match::Regions && policyOf(c).to.values == std::vector<std::string>{m.to.region} && shortName(blocking(n, m, {Blocking::Country})) == "Block " + m.to.region + " for ATLAS");
+  x = make(1, Flow::Incoming, "203.0.113.9", "192.168.1.10", 8096, "FIREWALL", "FIREWALL_POLICY");
+  x->from.region = "NL", x->to.mac = vault;
+  CHECK((whats(*x) == std::vector<Blocking::What>{Blocking::Address, Blocking::Country}) && shortName(blocking(n, *x, {})) == "Block 203.0.113.9 to VAULT" && policyOf(blocking(n, *x, {})).from.what == Match::Ips && policyOf(blocking(n, *x, {})).to.what == Match::Ips && shortName(blocking(n, *x, {Blocking::Country, Blocking::Zone}, "Netherlands")) == "Block Netherlands to Home");
+  x->to.mac = "02:00:5e:10:00:01", x->to.ip = "192.0.2.61";
+  CHECK(whos(n, *x) == std::vector<Blocking::Who>{Blocking::Zone} && barred(n, blocking(n, *x, {Blocking::Address, Blocking::Zone})).empty());
+  x = make(1, Flow::Local, atlas.c_str(), "192.168.1.1", 443, "FIREWALL", "FIREWALL_POLICY");
+  CHECK(whats(*x) == std::vector<Blocking::What>{Blocking::Address} && has(barred(n, blocking(n, *x, {})), "could cut off the console"));
+  {
+    Net y = n;
+    y.consoleAt.push_back("192.168.1.10");
+    x = make(1, Flow::Local, vacuum.c_str(), "192.168.1.10", 443, "FIREWALL", "FIREWALL_POLICY");
+    CHECK(has(barred(y, blocking(y, *x, {})), "The console runs at this address") && barred(y, allowing(y, *x)).empty());
+    y.zones[1].ext.clear();
+    CHECK(has(barred(y, blocking(y, m, {})), "official API for firewall zones"));
+    y = n;
+    for (Network& w : y.networks) w.ext.clear();
+    CHECK(has(barred(y, blocking(y, m, {Blocking::Address, Blocking::Network})), "official API for this network") && barred(y, blocking(y, m, {})).empty());
+  }
+  how = {}, how.hours.days = 0;
+  CHECK(invalid(n, blocking(n, m, how)) == "Select at least one day.");
+  {  // a long name is cut, in one piece
+    Net y = n;
+    for (Client& k : y.clients)
+      if (k.mac == atlas) k.name = std::string(97, 'x') + "\xC3\xA9\xC3\xA9\xC3\xA9";
+    const std::string s = policyOf(blocking(y, m, {})).name;
+    CHECK(s.size() <= 122 && has(s, " (Linkglass)") && fc::utf8(fc::wide(s)) == s);
+  }
+
+  // Times.
+  CHECK(hoursText({}).empty() && hoursText({127, 21 * 60, 6 * 60}) == "Every day, 21:00\xE2\x80\x93" "06:00" && hoursText({96, 0, 0}) == "Saturday and Sunday" && hoursText({31, 0, 0}) == "Monday to Friday" && hoursText({124, 0, 0}) == "Wednesday to Sunday" && hoursText({97, 60, 120}) == "Saturday to Monday, 01:00\xE2\x80\x93" "02:00" && hoursText({21, 0, 0}) == "Monday, Wednesday and Friday" && hoursText({65, 0, 0}) == "Monday and Sunday" && hoursText({126, 0, 0}) == "Tuesday to Sunday" && hoursText({0, 0, 0}) == "Never" && hoursText({4, 0, 90}) == "Wednesday, 00:00\xE2\x80\x93" "01:30");
+  auto when = [](const char* schedule) {
+    Net y;
+    const fc::JsonDoc d(std::string(R"([{"_id":"p","name":"x","schedule":)") + schedule + "}]");
+    read::policies(d.root(), y);
+    return y.policies.empty() ? std::string("none") : y.policies[0].schedule;
+  };
+  CHECK(when(R"({"mode":"ALWAYS"})").empty() && when("null").empty() && when(R"({"mode":"EVERY_DAY","time_range_start":"21:00","time_range_end":"06:00"})") == hoursText({127, 21 * 60, 6 * 60}) && when(R"({"mode":"EVERY_WEEK","repeat_on_days":["mon","wed"],"time_all_day":true,"time_range_start":"09:00","time_range_end":"12:00"})") == "Monday and Wednesday");
+  CHECK(when(R"({"mode":"EVERY_WEEK","repeat_on_days":["sat","sun"],"time_range_start":"09:00","time_range_end":"12:00"})") == "Saturday and Sunday, 09:00\xE2\x80\x93" "12:00" && when(R"({"mode":"EVERY_DAY"})") == "At set times" && when(R"({"mode":"SOMETHING_NEW"})") == "At set times");
+  CHECK(minutesOf("21:00") == 1260 && minutesOf("9.30") == 570 && minutesOf(" 7 ") == 420 && minutesOf("0:05") == 5 && minutesOf("23:59") == 1439 && minutesOf("24:00") == 0);
+  for (const char* s : {"", "x", ":", "7:", ":30", "7:5", "7:60", "25", "24:01", "123", "-1", "1:2:3", "7:00pm"}) CHECK(minutesOf(s) == -1);
+  int tablets = 0;
+  for (const Policy& q : n.policies) tablets += q.name == "Kids' tablets after 21:00" && q.schedule == "Every day, 21:00\xE2\x80\x93" "07:00";
+  CHECK(tablets == 1);
+}
+
+/** Making policies out of flows, and taking them away again. */
+static void creating() {
+  printf("creating policies\n");
+  Bench b;
+  const std::string at = "/proxy/network/integration/v1/sites/site-1/firewall/policies";
+  auto net = [&] { return b.live.net(); };
+  auto lost = [&](bool on) {
+    std::lock_guard<std::mutex> lk(b.s.mu);
+    b.s.lost = on;
+  };
+  const std::string vacuum = macNamed(*net(), "Robot vacuum"), atlas = macNamed(*net(), "ATLAS");
+  FlowFilter f;
+  f.action = 2, f.mac = vacuum, f.ports = {8883};
+  const FlowList robot = flowsOf(*b.s.house, f);
+  f = {}, f.action = 1, f.mac = atlas, f.way = 1;
+  const FlowList mine = flowsOf(*b.s.house, f);
+  CHECK(!robot.empty() && !mine.empty());
+  if (robot.empty() || mine.empty()) return;
+  const Flow &x = *robot[0], &m = *mine[0];
+  const Change allow = allowing(*net(), x);
+  const std::string name = shortName(allow);
+  const size_t before = net()->policies.size();
+  Changing r = b.run(allow);
+  auto out = b.sent();
+  const std::string body = R"({"enabled":true,"name":"Allow Robot vacuum to )" + x.to.ip + R"j( TCP 8883 (Linkglass)","description":"Created by Linkglass","action":{"type":"ALLOW","allowReturnTraffic":false},"source":{"zoneId":"zone-ext-2","trafficFilter":{"type":"MAC_ADDRESS","macAddressFilter":{"macAddresses":["02:00:5e:20:00:1a"]}}},"destination":{"zoneId":"zone-ext-0","trafficFilter":{"type":"IP_ADDRESS","ipAddressFilter":{"type":"IP_ADDRESSES","matchOpposite":false,"items":[{"type":"IP_ADDRESS","value":")j" + x.to.ip + R"("}]},"portFilter":{"type":"PORTS","matchOpposite":false,"items":[{"type":"PORT_NUMBER","value":8883}]}}},"ipProtocolScope":{"ipVersion":"IPV4","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"TCP"},"matchOpposite":false}},"loggingEnabled":false,"reportFlowEnabled":true})";
+  CHECK(r.phase == Changing::Done && r.text.empty() && r.works && out.size() == 2 && out[0] == "POST " + at + " " + body);
+  CHECK(out.size() == 2 && has(out[1], ("PUT " + at + "/ordering?sourceFirewallZoneId=zone-ext-2&destinationFirewallZoneId=zone-ext-0 {\"orderedFirewallPolicyIds\":{\"beforeSystemDefined\":[\"of-pol-own-1\",").c_str()));
+  const auto after = net();
+  const Policy* p = twinOf(*after, *allow.rule);
+  CHECK(p && ours(*p) && p->on && p->note == kMade && after->policies.size() == before + 1 && barred(*after, allow) == "This policy already exists." && b.lastNote().first == "Firewall policy " + name + " created via Linkglass");
+  if (!p) return;
+  const Trial t = tryConnection(*after, {End::Client, vacuum}, {End::Address, x.to.ip}, "tcp", 8883);
+  CHECK(t.answer == Trial::Allowed && t.decided == p->id && tryConnection(*after, {End::Client, vacuum}, {End::Address, x.to.ip}, "tcp", 443).answer == Trial::Blocked);
+
+  // Somebody disabled it: it is enabled, and no second one is made.
+  const std::string id = p->id;
+  CHECK(b.run({Change::Policy, id, 0, false}).phase == Changing::Done && barred(*net(), allow).empty() && has(effects(*net(), allow)[0], "Enables the firewall policy \xE2\x80\x9C") && noted(*net(), allow) == "Firewall policy " + name + " enabled");
+  r = b.run(allow), out = b.sent();
+  CHECK(r.phase == Changing::Done && r.text.empty() && out.size() == 1 && has(out[0], "PUT ") && has(out[0], "\"enabled\":true") && net()->policies.size() == before + 1 && net()->policy(id)->on);
+  {  // It is on the console, but not known here yet, as after an answer that got lost.
+    Net old = *net();
+    std::erase_if(old.policies, [&](const Policy& q) { return q.id == id; });
+    old.index();
+    {
+      std::lock_guard<std::mutex> lk(b.s.mu);
+      b.s.sent.clear();
+    }
+    CHECK(barred(old, allow).empty() && apply(b.s, old, allow).how == Outcome::Already && b.sent().empty());
+  }
+
+  // Blocking, some of it at certain times.
+  const Change night = blocking(*net(), m, {Blocking::Domain, Blocking::Network, {127, 22 * 60, 6 * 60}});
+  r = b.run(night), out = b.sent();
+  CHECK(r.phase == Changing::Done && r.text.empty() && out.size() == 2 && out[0] == "POST " + at + R"( {"enabled":true,"name":"Block )" + m.to.domain + R"j( for Home, every day, 22:00-06:00 (Linkglass)","description":"Created by Linkglass","action":{"type":"BLOCK"},"source":{"zoneId":"zone-ext-1","trafficFilter":{"type":"NETWORK","networkFilter":{"networkIds":["net-ext-0"],"matchOpposite":false}}},"destination":{"zoneId":"zone-ext-0","trafficFilter":{"type":"DOMAIN","domainFilter":{"type":"DOMAINS","domains":[")j" + m.to.domain + R"("]}}},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6"},"loggingEnabled":false,"reportFlowEnabled":true,"schedule":{"mode":"EVERY_DAY","timeFilter":{"startTime":"22:00","stopTime":"06:00"}}})");
+  {
+    const auto now = net();
+    const Policy* q = twinOf(*now, *night.rule);
+    CHECK(q && q->schedule == "Every day, 22:00\xE2\x80\x93" "06:00" && b.lastNote().first == "Firewall policy Block " + m.to.domain + " for Home, every day, 22:00-06:00 created via Linkglass");
+  }
+  const std::string both = "\"ipProtocolScope\":{\"ipVersion\":\"IPV4_AND_IPV6\"},\"loggingEnabled\":false,\"reportFlowEnabled\":true";
+  const std::pair<Blocking, std::string> others[] = {
+      {{Blocking::App, Blocking::Zone, {}}, "\"source\":{\"zoneId\":\"zone-ext-1\"},\"destination\":{\"zoneId\":\"zone-ext-0\",\"trafficFilter\":{\"type\":\"APPLICATION\",\"applicationFilter\":{\"applicationIds\":[" + std::to_string(m.cat * 65536 + m.app) + "]}}}," + both + "}"},
+      {{Blocking::Country, Blocking::Client, {5, 0, 0}}, "\"trafficFilter\":{\"type\":\"REGION\",\"regionFilter\":{\"regions\":[\"" + m.to.region + "\"]}}}," + both + ",\"schedule\":{\"mode\":\"EVERY_WEEK\",\"repeatOnDays\":[\"MONDAY\",\"WEDNESDAY\"]}}"},
+      {{Blocking::Address, Blocking::Client, {64, 60, 90}}, "\"schedule\":{\"mode\":\"EVERY_WEEK\",\"repeatOnDays\":[\"SUNDAY\"],\"timeFilter\":{\"startTime\":\"01:00\",\"stopTime\":\"01:30\"}}}"}};
+  for (const auto& [how, part] : others) {
+    const Change c = blocking(*net(), m, how, "Something");
+    r = b.run(c), out = b.sent();
+    CHECK(r.phase == Changing::Done && r.text.empty() && out.size() == 2 && has(out[0], part.c_str()) && twinOf(*net(), *c.rule) && barred(*net(), c) == "This policy already exists.");
+  }
+  CHECK(!twinOf(*net(), *blocking(*net(), m, {}).rule));  // the one for Sundays is another
+
+  // What Linkglass made, it can delete. Nothing else.
+  std::vector<Change> made;
+  for (const Policy& q : net()->policies)
+    if (ours(q)) made.push_back(removal(q));
+  CHECK(made.size() == 5);
+  const Change alien = removal(b.policyNamed("Vacuum stays home", "Things"));
+  CHECK(has(barred(*net(), alien), "only deletes policies it created") && b.run(alien).phase == Changing::Failed && b.sent().empty());
+  for (const Change& c : made) {
+    CHECK(has(question(*net(), c), "Delete policy \xE2\x80\x9C") && !has(question(*net(), c), "(Linkglass)") && effects(*net(), c).size() == 2 && verb(*net(), c) == "Delete");
+    r = b.run(c), out = b.sent();
+    CHECK(r.phase == Changing::Done && r.text.empty() && out.size() == 1 && has(out[0], ("DELETE " + at + "/of-" + c.id).c_str()) && !net()->policy(c.id) && has(b.lastNote().first, " deleted via Linkglass"));
+  }
+  CHECK(net()->policies.size() == before && barred(*net(), made[0]) == "The policy is no longer listed.");
+
+  // When it goes wrong.
+  const double settling = Live::settling;
+  Live::settling = 2;
+  b.meddle([](const std::string&, fc::HttpReply& a) { a.sent = true, a.status = 400, a.body = R"({"statusCode":400,"message":"no"})"; return true; });
+  r = b.run(allow);
+  CHECK(r.phase == Changing::Failed && has(r.text, "The console rejected the change (error 400): no") && b.sent().size() == 1 && !twinOf(*net(), *allow.rule));
+  b.meddle([](const std::string& what, fc::HttpReply& a) { a.sent = true, a.status = 500; return has(what, "/ordering"); });
+  r = b.run(allow);
+  CHECK(r.phase == Changing::Done && r.text == "The policy is on the console, but \xE2\x80\x9CVacuum stays home\xE2\x80\x9D comes before it and still blocks this traffic." && !r.works && twinOf(*net(), *allow.rule) && has(b.lastNote().first, "(another policy still blocks it)"));
+  b.meddle(nullptr);
+  r = b.run(allow), out = b.sent();  // once more, and only its place is still to do
+  CHECK(r.phase == Changing::Done && r.text.empty() && r.works && out.size() == 1 && has(out[0], "/ordering") && has(b.lastNote().first, " moved to the top of the list via Linkglass"));
+  CHECK(b.run(removal(*twinOf(*net(), *allow.rule))).phase == Changing::Done);
+  lost(true);  // it does as it is told, and nobody hears of it
+  r = b.run(allow), out = b.sent();
+  CHECK(r.phase == Changing::Done && r.text.empty() && out.size() == 2 && has(out[0], "POST ") && has(out[1], "/ordering") && twinOf(*net(), *allow.rule));
+  if (const Policy* q = twinOf(*net(), *allow.rule)) {
+    r = b.run(removal(*q));
+    CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && !twinOf(*net(), *allow.rule));
+  }
+  lost(false);
+  // The console writes the address in a way nobody has seen yet: it goes by the name then, and no second one is made.
+  b.twist([](const std::string&, fc::HttpReply& a) { a.body = replaced(a.body, "\"matching_target\":\"MAC\"", "\"matching_target\":\"MAC_ADDRESS\""), a.body = replaced(a.body, "\"macs\":[", "\"hardware\":["); return true; });
+  r = b.run(allow);
+  CHECK(r.phase == Changing::Done && r.text.empty() && !twinOf(*net(), *allow.rule) && barred(*net(), allow) == "A policy with this name already exists. Check it on the Firewall page.");
+  r = b.run(allow);
+  CHECK(r.phase == Changing::Failed && b.sent().empty());
+  b.twist(nullptr);
+  Live::settling = settling;
+}
+
+/** What intrusion prevention leaves alone: two lists that are only saved as a whole. */
+static void exclusions() {
+  printf("exclusions\n");
+  Exclusion e;
+  auto typed = [&](const char* s) {
+    e = {};
+    return targeted(s, e) ? e.mode + " " + e.value : std::string("no");
+  };
+  CHECK(typed(" 192.0.2.1 ") == "ip 192.0.2.1" && typed("192.0.2.77/24") == "subnet 192.0.2.0/24" && typed("192.0.2.1/32") == "ip 192.0.2.1" && typed("2001:DB8:0::1") == "ip 2001:db8::1" && typed("2001:db8::77/64") == "subnet 2001:db8::/64" && typed("10.0.0.0/8") == "subnet 10.0.0.0/8");
+  for (const char* s : {"", "x", "192.0.2", "192.0.2.300", "192.0.2.1/", "192.0.2.1/33", "0.0.0.0/0", "10.0.0.0/7", "192.0.2.1/2x", "192.0.2.1-192.0.2.9", "::/0", "example.com", "192.0.2.1 192.0.2.2"}) CHECK(typed(s) == "no");
+
+  Bench b;
+  auto net = [&] { return b.live.net(); };
+  Flow f;
+  f.threat = "SSH brute force attempt", f.category = "scan", f.signature = 9000101, f.from.ip = "203.0.113.7", f.to.ip = "192.0.2.61", f.policyType = "INTRUSION_PREVENTION";
+  const Change address = exclusion(f, Exclusion::Source);
+  CHECK(barred(*net(), address) == "Loading intrusion prevention settings.");
+  CHECK(waitFor([&] { b.live.want("exclusions", 5); return net()->told("exclusions"); }) && net()->exclusions.size() == 2);
+  const std::string put = "PUT /proxy/network/api/s/default/set/setting/ips_suppression ";
+  auto ran = [&](const Change& x) {
+    const Changing r = b.run(x);
+    const auto out = b.sent();
+    CHECK(r.phase == Changing::Done && r.text.empty() && out.size() == 1 && fc::startsWith(out[0], put));
+    return out.empty() ? std::string() : out[0].substr(put.size());
+  };
+  auto off = [](Change x) {
+    x.on = false;
+    return x;
+  };
+  const std::string head = R"({"_id":"set-spared","site_id":"site-1","alerts":[{"id":9000140,"gid":1,"signature":"Outdated TLS version","category":"policy","type":"track","tracking":[{"mode":"ip","value":"192.168.1.10","direction":"src"}]})", white = R"(],"whitelist":[{"mode":"ip","value":"198.51.100.250","direction":"both"})";
+  const std::string from = R"({"mode":"ip","value":"203.0.113.7","direction":"src"})", dest = R"({"mode":"ip","value":"192.0.2.61","direction":"dest"})", ssh = R"(,{"id":9000101,"gid":1,"signature":"SSH brute force attempt","category":"scan","type":)", rest = white + "," + from + "]}";
+  CHECK(question(*net(), address) == "Exclude 203.0.113.7 from intrusion prevention?" && verb(*net(), address) == "Exclude" && has(effects(*net(), address)[0], "Traffic from 203.0.113.7 is no longer checked for threats."));
+  CHECK(question(*net(), listing({}, true)) == "Exclude an address from intrusion prevention?" && invalid(*net(), listing({}, true)) == "Enter an IP address or subnet.");
+  CHECK(ran(address) == head + rest);
+  CHECK(barred(*net(), address) == "This address is already excluded." && b.lastNote().first == "Intrusion prevention: 203.0.113.7 excluded via Linkglass" && barred(*net(), exclusion(f, Exclusion::Destination)).empty());
+  // A signature: for one address, for a second one, then for all.
+  const Change one = suppression(f, Exclusion::Destination), two = suppression(f, Exclusion::Source), all = suppression(f);
+  CHECK(question(*net(), one) == "Suppress signature \xE2\x80\x9CSSH brute force attempt\xE2\x80\x9D for 192.0.2.61?" && question(*net(), all) == "Suppress signature \xE2\x80\x9CSSH brute force attempt\xE2\x80\x9D?" && verb(*net(), all) == "Suppress");
+  CHECK(ran(one) == head + ssh + "\"track\",\"tracking\":[" + dest + "]}" + rest && barred(*net(), one) == "This signature is already suppressed.");
+  CHECK(ran(two) == head + ssh + "\"track\",\"tracking\":[" + dest + "," + from + "]}" + rest && net()->exclusions.size() == 5);
+  CHECK(question(*net(), off(two)) == "Stop suppressing signature \xE2\x80\x9CSSH brute force attempt\xE2\x80\x9D for 203.0.113.7?" && ran(off(two)) == head + ssh + "\"track\",\"tracking\":[" + dest + "]}" + rest);
+  CHECK(ran(all) == head + ssh + "\"all\",\"tracking\":[" + dest + "]}" + rest);
+  CHECK(barred(*net(), two) == "This signature is already suppressed for all traffic." && barred(*net(), all) == "This signature is already suppressed." && b.lastNote().first == "Intrusion prevention: signature \xE2\x80\x9CSSH brute force attempt\xE2\x80\x9D suppressed via Linkglass");
+  CHECK(ran(off(all)) == head + rest && barred(*net(), off(all)) == "This exclusion is no longer listed.");
+  CHECK(ran(one) == head + ssh + "\"track\",\"tracking\":[" + dest + "]}" + rest && ran(off(one)) == head + rest);  // without an address it would do nothing, and goes
+  CHECK(question(*net(), off(address)) == "Remove the exclusion of 203.0.113.7?" && ran(off(address)) == head + white + "]}" && net()->exclusions.size() == 2);
+  f.signature = 0;
+  CHECK(has(barred(*net(), suppression(f)), "gives no number for this signature") && barred(*net(), exclusion(f, Exclusion::Source)).empty());
+  // Typed by hand.
+  Exclusion hand;
+  CHECK(invalid(*net(), listing(hand, true)) == "Enter an IP address or subnet.");
+  hand.value = "192.0.2.5/24";
+  CHECK(has(invalid(*net(), listing(hand, true)), "such as 192.0.2.0/24") && targeted("192.0.2.5/24", hand) && invalid(*net(), listing(hand, true)).empty());
+  CHECK(has(ran(listing(hand, true)), R"(,{"mode":"subnet","value":"192.0.2.0/24","direction":"both"}]})") && ran(listing(hand, false)) == head + white + "]}");
+  hand = {}, hand.mode = "network", hand.value = "net-guests";
+  CHECK(question(*net(), listing(hand, true)) == "Exclude Guests from intrusion prevention?" && invalid(*net(), listing(hand, true)).empty());
+
+  // What is in there that isn't known here stays as it is. A list that has never been used may be missing.
+  std::string text;
+  const auto ok = [](fc::HttpReply& a) { a.sent = true, a.status = 200, a.body = R"({"meta":{"rc":"ok"},"data":[]})"; };
+  auto with = [&](const std::string& section) {
+    b.twist(nullptr);
+    text = R"({"meta":{"rc":"ok"},"data":[)" + section + "]}";
+    b.meddle([&](const std::string& what, fc::HttpReply& a) { return text = R"({"meta":{"rc":"ok"},"data":[)" + what.substr(what.find('{')) + "]}", ok(a), true; });
+    b.twist([&](const std::string& path, fc::HttpReply& a) { if (has(path, "ips_suppression")) a.body = text; return true; });
+    const double since = fc::unixNow();
+    b.live.refresh();
+    CHECK(waitFor([&] { b.live.want("exclusions", 5); return net()->fetched.at("exclusions") > since + 0.05; }));
+  };
+  f.signature = 9000101;
+  const std::string deep = R"({"_id":"a","new":{"deep":[1,null,true,"x\"y"]},"whitelist":[{"mode":"ip","value":"192.0.2.9","direction":"both","note":"mine"}],"alerts":[{"id":9000101,"gid":1,"type":"track","extra":7,"tracking":[{"mode":"network","value":"net-home","direction":"src"})", tail = R"(]},{"id":9000101,"gid":3,"type":"all","tracking":[]}]})";
+  with(deep + tail);
+  CHECK(ran(two) == deep + "," + from + tail);
+  with(R"({"_id":"a","whitelist":[]})");
+  CHECK(ran(two) == R"({"_id":"a","whitelist":[],"alerts":[{"id":9000101,"gid":1,"signature":"SSH brute force attempt","category":"scan","type":"track","tracking":[)" + from + "]}]}");
+  with(R"({"_id":"a","alerts":[]})");
+  CHECK(ran(address) == R"({"_id":"a","alerts":[],"whitelist":[)" + from + "]}");
+  // A console that keeps these somewhere else: nothing is sent.
+  with(R"({"_id":"a"})");
+  Changing r = b.run(address);
+  CHECK(r.phase == Changing::Failed && has(r.text, "gave no usable answer. Nothing was changed.") && b.sent().empty());
+  with(R"({"_id":"a","alerts":[],"whitelist":[]})");
+  b.meddle([](const std::string&, fc::HttpReply& a) { a.sent = true, a.status = 400, a.body = R"({"meta":{"rc":"error","msg":"api.err.Invalid"},"data":[]})"; return true; });
+  r = b.run(address);
+  CHECK(r.phase == Changing::Failed && has(r.text, "The console rejected the change") && b.sent().size() == 1);
+  // It takes the entry, and drops another one with it.
+  with(R"({"_id":"a","alerts":[],"whitelist":[{"mode":"ip","value":"192.0.2.9","direction":"both"}]})");
+  b.meddle([&](const std::string&, fc::HttpReply& a) { return text = R"({"data":[{"alerts":[],"whitelist":[)" + from + "]}]}", ok(a), true; });
+  r = b.run(address);
+  CHECK(r.phase == Changing::Done && r.text == "Other exclusions changed too.");
+  b.twist(nullptr), b.meddle(nullptr);
+}
+
 
 static void history() {
   printf("history\n");
@@ -1244,7 +1872,7 @@ static void history() {
   v = list(f, 60);
   for (const auto& x : v->list)
     if (!x->blocked || x->way != Flow::Incoming || x->bytes) CHECK(false && "blocked and incoming");
-  CHECK(v->list.size() >= 60 && v->list[0]->policy == "Block everything else" || v->list[0]->threat == "SSH brute force attempt");
+  CHECK(v->list.size() >= 60 && (v->list[0]->policy == "Block everything else" || !v->list[0]->threat.empty()));
   f = {}, f.region = "NL";
   v = list(f, 60);
   for (const auto& x : v->list)
@@ -1276,10 +1904,10 @@ static void history() {
   }
   CHECK(waitFor([&] { return past.stats(0)->at > 0; }));
   const auto st = past.stats(0);
-  CHECK(st->clients.size() == 10 && st->clients[0].n >= st->clients[9].n && !st->regions.empty() && st->regions[0].n >= st->regions.back().n && st->allowed[0] > st->blocked[0] && st->blocked[0] > 0 && !st->policies.empty() && !st->destinations.empty() && !st->apps.empty());
+  CHECK(st->clients.size() > 10 && st->clients.size() <= 30 && st->clients[0].n >= st->clients[9].n && !st->stopped.empty() && st->stopped[0].n >= st->stopped.back().n && !st->policies[0].type.empty() && !st->regions.empty() && st->regions[0].n >= st->regions.back().n && st->allowed[0] > st->blocked[0] && st->blocked[0] > 0 && !st->policies.empty() && !st->destinations.empty() && !st->apps.empty());
 
   // What is asked, word for word, and what odd answers are read as.
-  f = {}, f.mac = atlas, f.action = 2, f.risk = 1, f.way = 3, f.service = "DNS", f.port = 53, f.text = "a\"b";
+  f = {}, f.mac = atlas, f.action = 2, f.risk = 1, f.way = 3, f.service = "DNS", f.ports = {53}, f.text = "a\"b";
   const std::string whole = R"({"timestampFrom":1766440000000,"timestampTo":1766443600500,"pageNumber":0,"pageSize":200,"skip_count":true,"action":["blocked"],"risk":["medium","high"],"direction":["local"],"source_mac":["02:00:5e:20:00:03"],"service":["DNS"],"destination_port":[53],"search_text":"a\"b"})";
   CHECK(flowQuery(f, 1766440000, 1766443600.5, 200, 1) == whole);
   f = {}, f.region = "DE", f.risk = 2;
@@ -1313,6 +1941,12 @@ static void history() {
     const fc::JsonDoc d(odd);
     const Flow x = flowFrom(d.root());
     CHECK(x.bytes == 0 && x.from.mac.empty() && x.policy.empty() && x.count == 1);
+  }
+  {  // what intrusion prevention found: by its signature, or because the address is on a list and there is no signature
+    const fc::JsonDoc a(R"({"policies":[{"type":"INTRUSION_PREVENTION","internal_type":"SIGNATURE","name":"Scan","ips_category":"SCAN"}],"ips":{"signature":"Telnet login scan","signature_id":9000102,"category_name":"scan"}})");
+    const fc::JsonDoc b(R"({"policies":[{"type":"INTRUSION_PREVENTION","internal_type":"MALICIOUS_HOSTS","name":"Malicious Hosts","ips_category":"MALICIOUS_HOSTS"}]})");
+    const Flow x = flowFrom(a.root()), y = flowFrom(b.root());
+    CHECK(x.threat == "Telnet login scan" && x.signature == 9000102 && x.category == "scan" && y.threat == "Malicious Hosts" && !y.signature && y.category == "MALICIOUS_HOSTS");
   }
 }
 
@@ -1616,6 +2250,32 @@ static int real(const char* envPath) {
     const double yes = v->allowed[0] + v->allowed[1] + v->allowed[2], no = v->blocked[0] + v->blocked[1] + v->blocked[2];
     printf("statistics %d: after %.1f s, some allowed %d, some blocked %d, %zu clients, %zu destinations, %zu regions, %zu policies, %zu apps %s\n", k, took, yes > 0, no > 0, v->clients.size(), v->destinations.size(), v->regions.size(), v->policies.size(), v->apps.size(), v->error.c_str());
   }
+  // What is blocked, and what could be done about it. (Nothing is sent.)
+  waitFor([&] {
+    n = live.net();
+    int there = 0;
+    for (const char* part : {"guard", "exclusions", "regions", "filters"}) live.want(part, 5), there += n->told(part) || n->missing.count(part);
+    return there == 4;
+  }, 15);
+  printf("intrusion prevention: known %d, on %d, blocks %d, %zu networks of %zu, %d categories, %zu exclusions; region blocking on %d, %zu countries; %zu content filters\n", n->told("guard"), n->guard.on(), n->guard.stops(), n->guard.networks.size(), n->networks.size(), n->guard.categories, n->exclusions.size(), n->regions.on, n->regions.codes.size(), n->filters.size());
+  int kinds[5] = {}, reasons[kReasons] = {}, inside = 0, forwarded = 0, several = 0, able[6] = {}, attempts = 0;
+  for (const Barrier& b : barriers(*n)) kinds[b.kind]++;
+  printf("what blocks: %d policies, %d clients, %d protections, %d content filters; %zu policies block without flow logging; %zu ports are forwarded\n", kinds[Barrier::Policy], kinds[Barrier::Client], kinds[Barrier::Threats] + kinds[Barrier::Region], kinds[Barrier::Content], unlisted(*n).size(), forwardedPorts(*n).size());
+  FlowFilter stopped;
+  stopped.action = 2;
+  std::shared_ptr<const Flows> f;
+  const double took = timed([&] { return f = past.flows(stopped, false, true), !f->error.empty() || f->end || (f->back > 0 && f->back < fc::unixNow() - 86400); }, 120);
+  const std::vector<Group> groups = grouped(*n, f->list);
+  for (const Group& g : groups) {
+    const Flow& x = *g.last;
+    reasons[static_cast<int>(g.reason)]++, inside += x.way != Flow::Incoming, forwarded += g.forwarded, several += g.count > 1, attempts += g.count;
+    able[0] += unallowable(*n, x).empty() && barred(*n, allowing(*n, x)).empty(), able[1] += barred(*n, exclusion(x, Exclusion::Source)).empty(), able[2] += barred(*n, exclusion(x, Exclusion::Destination)).empty(), able[3] += barred(*n, suppression(x)).empty();
+    able[4] += barred(*n, blocking(*n, x, {Blocking::Address, whos(*n, x)[0]})).empty(), able[5] += zoneOf(*n, x, true) && zoneOf(*n, x, false);
+  }
+  printf("blocked: %zu flows after %.1f s, back %.1f h, %zu groups (%d of several, %d attempts), %d from inside, %d on a forwarded port %s\n", f->list.size(), took, (fc::unixNow() - f->back) / 3600, groups.size(), several, attempts, inside, forwarded, f->error.c_str());
+  for (int k = 0; k < kReasons; k++)
+    if (reasons[k]) printf("  %s: %d groups\n", reasonName(static_cast<Reason>(k)), reasons[k]);
+  printf("could be allowed %d, source excluded %d, destination excluded %d, signature suppressed %d, address blocked %d; both zones known %d\n", able[0], able[1], able[2], able[3], able[4], able[5]);
   return 0;
 }
 
@@ -1632,9 +2292,14 @@ int main(int argc, char** argv) {
   firewall();
   hiding();
   changing();
+  theAir();
+  scanning();
   disturbed();
   aboutClients();
   forms();
+  blockedTraffic();
+  creating();
+  exclusions();
   history();
   keepingUp();
   DeleteFileW((dir + L"\\log.txt").c_str()), RemoveDirectoryW(dir.c_str());

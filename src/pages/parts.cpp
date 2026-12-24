@@ -8,6 +8,7 @@ const char* I_CLIENTS = "M5.5 7.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4zM1.8 1
 const char* I_WIFI = "M1.800 6.200a9 9 0 0 1 12.400 0M4 8.700a5.800 5.800 0 0 1 8 0M6.100 11.100a2.700 2.700 0 0 1 3.800 0M8 13.200h.01";
 const char* I_NETWORKS = "M6 2.500h4v3H6zM1.800 10.500h4v3h-4zM10.200 10.500h4v3h-4zM8 5.500V8M3.800 10.500V8h8.400v2.500";
 const char* I_FIREWALL = "M8 1.800l5 1.800v4c0 3.200-2.100 5.500-5 6.600-2.900-1.100-5-3.400-5-6.600v-4z";
+const char* I_BLOCKED = "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM3.800 3.800l8.400 8.400";
 const char* I_EVENTS = "M3 4h.01M3 8h.01M3 12h.01M5.800 4H13M5.800 8H13M5.800 12H13";
 const char* I_GEAR = "M8 10.200a2.200 2.200 0 1 0 0-4.400 2.200 2.200 0 0 0 0 4.400zM8 1.800v1.700M8 12.500v1.700M1.800 8h1.700M12.500 8h1.700M3.600 3.600l1.200 1.200M11.200 11.200l1.200 1.200M3.600 12.400l1.200-1.200M11.200 4.800l1.200-1.200";
 const char* I_SWITCH = "M1.800 5h12.400v6H1.800zM4 8h1M6.500 8h1M9 8h1M11.500 8h.5";
@@ -52,6 +53,20 @@ std::string amount(double b) {
   while (b >= 999.5 && u < 5) b /= 1000, u++;
   return fc::fmt(u == 0 || b >= 99.95 ? "%.0f %s" : "%.1f %s", b, unit[u]);
 }
+std::string roughly(double n) { return n >= 1e6 ? fc::fmt("%.1f M", n / 1e6) : n >= 1e4 ? fc::fmt("%.0f k", n / 1e3) : n >= 1e3 ? fc::fmt("%.1f k", n / 1e3) : fc::fmt("%.0f", n); }
+std::string withCommas(int64_t n) {
+  std::string s = std::to_string(n);
+  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) s.insert(i, ",");
+  return s;
+}
+std::string titled(std::string s) {
+  for (size_t i = 0; i < s.size(); i++) {
+    if (s[i] == '_' || s[i] == '-') s[i] = ' ';
+    const int c = static_cast<unsigned char>(s[i]);
+    s[i] = static_cast<char>(!i || s[i - 1] == ' ' ? toupper(c) : tolower(c));
+  }
+  return s;
+}
 float heat(double v) { return static_cast<float>(std::clamp(std::log10(1 + std::max(0.0, v) / 125000) / 3.6, 0.0, 1.0)); }
 uint32_t speedColor(int mbps) { return mbps >= 10000 ? pal::cyan : mbps >= 2500 ? pal::teal : mbps >= 1000 ? pal::green : mbps > 0 ? pal::warn : pal::faint; }
 uint32_t bandColor(net::Band b) { return b == net::Band::G6 ? pal::teal : b == net::Band::G5 ? pal::cyan : pal::violet; }
@@ -59,6 +74,15 @@ uint32_t hueOf(const net::Network* w) {
   // In this order neighbours can be told apart with any kind of colour vision.
   static const uint32_t hues[] = {pal::blue, pal::orange, pal::teal, pal::violet, pal::up, pal::cyan, pal::down, pal::green};
   return w ? hues[w->hue % std::size(hues)] : pal::soft;
+}
+uint32_t airColor(const std::string& mac) {
+  static const uint32_t hues[] = {pal::cyan, pal::violet, pal::teal, pal::orange, pal::up, pal::blue, pal::green, pal::down};
+  size_t i = 0;
+  for (const net::Device& d : N->devices) {
+    if (d.mac == mac) return hues[i % std::size(hues)];
+    i += !d.radios.empty();
+  }
+  return pal::soft;
 }
 uint32_t signalColor(int v) { return v <= -80 ? pal::warn : pal::cyan; }
 std::string dbm(int v) { return v < 0 ? "\xE2\x88\x92" + std::to_string(-v) + "\xC2\xA0""dBm" : "Unknown"; }
@@ -117,15 +141,21 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
     float x1 = r.r();
     if (f.run && f.act) {
       const float bw = buttonW(f.act, B_TOOL) - 6;
-      if (button({x1 - bw, y + 1, bw, 21}, f.act, B_TOOL)) f.run();
+      const R b{x1 - bw, y + 1, bw, 21};
+      if (button(b, f.act, B_TOOL, f.no.empty())) f.run();
+      if (!f.no.empty() && hover(b)) tip(f.no);
       x1 -= bw + 10;
+    }
+    if (f.on) {
+      if (toggle(x1, cy, *f.on)) f.run();
+      x1 -= 42;
     }
     if (f.change) {
       if (f.act) {
         const float bw = buttonW(f.act, B_TOOL) - 6;
         changeButton({x1 - bw, y + 1, bw, 21}, *f.change, f.act, B_TOOL), x1 -= bw + 10;
       } else {
-        const std::string no = f.no ? f.no : net::barred(*N, *f.change);
+        const std::string no = !f.no.empty() ? f.no : net::barred(*N, *f.change);
         if (toggle(x1, cy, !f.change->on, no.empty())) ask(*f.change);
         if (!no.empty() && hover({x1 - 36, y, 40, kLine})) tip(no);
         x1 -= 42;
@@ -157,11 +187,44 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
   }
   return y;
 }
-float factPanel(const R& at, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw) {
-  const float h = 34 + facts({0, 0, 0, 0}, f, false) + 10;
+float factPanel(const R& at, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw, std::string_view note) {
+  const float nh = note.empty() ? 0 : para({0, 0, at.w - 32, 0}, F_SMALL, {}, note, 17, false) + 6, h = 34 + facts({0, 0, 0, 0}, f, false) + nh + 10;
   if (!draw) return at.y + h;
-  facts(panel({at.x, at.y, at.w, h}, title, color, sub), f);
+  const float y = facts(panel({at.x, at.y, at.w, h}, title, color, sub), f);
+  if (nh > 0) para({at.x + 16, y + 3, at.w - 32, nh}, F_SMALL, col(pal::dim), note, 17);
   return at.y + h;
+}
+void topPanel(const R& r, const char* title, uint32_t color, std::string_view sub, const std::vector<Top>& v, const std::string& none, const char* unit) {
+  constexpr float kRow = 24;
+  panel(r, title, color, sub);
+  if (v.empty()) {
+    const R in_{r.x, r.y + 30, r.w, r.h - 34};
+    if (!none.empty()) return textC(in_.cx(), in_.cy(), F_BODY, col(pal::dim), fit(F_BODY, none, r.w - 24), 1), void();
+    Dyn turns;
+    moving();
+    return spinner(in_.cx(), in_.cy(), 8, acc(pal::cyan));
+  }
+  float y = r.y + 36;
+  for (const Top& t : v) {
+    const R row{r.x + 8, y, r.w - 16, kRow};
+    if (row.b() > r.b() - 4) break;
+    y += kRow;
+    if (t.act && hover(row)) rfill(row, 5, col(pal::row)), cursor(IDC_HAND);
+    if (hover(row)) {
+      std::vector<TipLine> l = {{t.name, col(pal::text), F_SMALLB}};
+      if (!t.note.empty()) l.push_back({t.note, col(pal::text3)});
+      l.push_back({withCommas(static_cast<int64_t>(t.n)) + " " + unit + (t.blocked > 0 ? ", " + withCommas(static_cast<int64_t>(t.blocked)) + " blocked" : ""), col(pal::dim)});
+      tip(l);
+    }
+    const float nw = r.w * 0.5f, x = r.x + 16 + nw + 8, room = r.r() - 62 - x;
+    textC(r.x + 16, row.cy(), F_BODY, col(pal::text), fit(F_BODY, t.name, nw));
+    const float part = static_cast<float>(t.n / std::max(1.0, v[0].n)), no = static_cast<float>(t.blocked / std::max(1.0, t.n));
+    bar({x, row.cy() - 3, room, 6}, part, acc(color));
+    if (no > 0 && no < 1 && room * part * no > 1) rfill({x + room * part * (1 - no), row.cy() - 3, room * part * no, 6}, 3, col(pal::bad));
+    else if (no >= 1) bar({x, row.cy() - 3, room, 6}, part, col(pal::bad));
+    textC(r.r() - 16, row.cy(), F_BODY, col(pal::text3), roughly(t.n), 2);
+    if (t.act && clicked(row)) t.act();
+  }
 }
 void empty(const R& r, std::string_view title, std::string_view s) {
   const float w = std::min(r.w - 24, 380.f), h = para({0, 0, w, 0}, F_BODY, col(pal::dim), s, 19, false);
@@ -408,6 +471,32 @@ void curve(const R& r, double t0, double t1, float top, size_t n, const std::fun
   if (const float g = glow(); g > 0 && c.alpha > 0.6f) poly(p, acc(c.color, 0.15f * g), c.width + 4.5f);
   poly(p, acc(c.color, c.alpha, 0.35f), c.width);
   popClip();
+}
+
+std::string timeOf(double t, bool seconds) {
+  static const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  const fc::Wall w = fc::wallOf(t), n = fc::wallOf(fc::unixNow());
+  return w.day == n.day && w.month == n.month ? fc::clockOf(t, seconds) : fc::fmt("%d %s ", w.day, months[std::clamp(w.month, 1, 12) - 1]) + fc::clockOf(t);
+}
+
+// ---- filters and details -----------------------------------------------------------------------
+static const char* const kCross = "M4.800 4.800l6.400 6.400M11.200 4.800l-6.400 6.400";
+int picker(const R& r, const char* label, const std::string& value) {
+  const bool hov = hover(r), set = !value.empty();
+  rfill(r, 7, set ? acc(pal::cyan, 0.13f) : col(pal::panel));
+  rstroke(r, 7, set ? acc(pal::cyan, 0.5f) : col(hov ? pal::borderHover : pal::border));
+  textC(r.x + 10, r.cy(), F_SMALL, col(set || hov ? pal::text : pal::dim), fit(F_SMALL, set ? value : label, r.w - 32));
+  const R x{r.r() - 24, r.y, 24, r.h};
+  icon(set ? kCross : "M4.5 6.500l3.500 3.500 3.500-3.500", x.x + 5, r.cy() - 7, 14, col(hover(x) && set ? pal::text : pal::soft), 1.4f);
+  if (hov) cursor(IDC_HAND);
+  if (!clicked(r)) return 0;
+  return set && x.has(in.mx, in.my) ? 2 : 1;
+}
+bool closed(float right, float y) {
+  const R x{right - 34, y + 6, 24, 24};
+  if (hover(x)) rfill(x, 6, col(pal::btnHover)), cursor(IDC_HAND), tip("Close (Esc)");
+  icon(kCross, x.x + 4, x.y + 4, 16, col(hover(x) ? pal::text : pal::dim), 1.4f);
+  return clicked(x);
 }
 
 // ---- tables ----------------------------------------------------------------------------------

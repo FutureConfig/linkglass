@@ -69,15 +69,19 @@ bool silent() {
 // ---- the console ------------------------------------------------------------------------------
 /** Where what happened on a console is kept. */
 std::wstring eventsFile(const std::string& cert) { return fc::appDir() + L"\\events-" + fc::wide(cert.substr(0, 12)) + L".jsonl"; }
+/** And since when the networks around it have been there. */
+std::wstring aroundFile(const std::string& cert) { return fc::appDir() + L"\\around-" + fc::wide(cert.substr(0, 12)) + L".json"; }
 void sameConsole(const std::string& was, const std::string& is) {
-  if (g_keep) MoveFileExW(eventsFile(was).c_str(), eventsFile(is).c_str(), 0);
+  if (!g_keep) return;
+  MoveFileExW(eventsFile(was).c_str(), eventsFile(is).c_str(), 0);
+  MoveFileExW(aroundFile(was).c_str(), aroundFile(is).c_str(), 0);
 }
 void openConsole(const std::string& host, int port, const std::string& cert, const std::string& key) {
   live.reset();
-  const std::wstring log = g_keep ? eventsFile(cert) : L"";
+  const bool keep = g_keep && !g_mask;
   auto source = net::consoleSource(host, port, cert, key);
   if (g_mask) source = net::maskedSource(std::move(source));
-  live = std::make_unique<net::Live>(std::move(source), g_mask ? L"" : log, [] { poke(); });
+  live = std::make_unique<net::Live>(std::move(source), keep ? eventsFile(cert) : L"", [] { poke(); }, keep ? aroundFile(cert) : L"");
   cfg.refused = false;
   jump(Page::Overview);
 }
@@ -177,12 +181,17 @@ bool inView() {
 void openByName(const std::string& s) {
   const size_t colon = s.find(':');
   const std::string page = s.substr(0, colon), name = colon == std::string::npos ? "" : s.substr(colon + 1);
-  static const std::pair<const char*, Page> pages[] = {{"overview", Page::Overview}, {"device", Page::Device}, {"clients", Page::Clients}, {"wifi", Page::Wifi}, {"networks", Page::Networks}, {"firewall", Page::Firewall}, {"events", Page::Events}, {"flows", Page::Flows}, {"traffic", Page::Traffic}};
+  static const std::pair<const char*, Page> pages[] = {{"overview", Page::Overview}, {"device", Page::Device}, {"clients", Page::Clients}, {"wifi", Page::Wifi}, {"networks", Page::Networks}, {"firewall", Page::Firewall}, {"blocked", Page::Blocked}, {"events", Page::Events}, {"flows", Page::Flows}, {"traffic", Page::Traffic}};
   std::string id;
-  for (const net::Device& d : N->devices)
-    if (d.name == name) id = d.mac;
-  for (const net::Client& c : N->clients)
-    if (nameOf(c) == name) id = c.mac;
+  if (!name.empty()) {  // without one it is the page itself: a hidden network has no name either
+    for (const net::Device& d : N->devices)
+      if (d.name == name) id = d.mac;
+    for (const net::Client& c : N->clients)
+      if (nameOf(c) == name) id = c.mac;
+    if (page == "wifi" && N->around)
+      for (const net::Neighbour& o : *N->around)
+        if (o.ssid == name || o.bssid == name) id = o.bssid;
+  }
   for (auto& [word, p] : pages)
     if (page == word) jump(p, id);
 }
@@ -201,6 +210,7 @@ void content() {
     case Page::Wifi: wifiPage(area); break;
     case Page::Networks: networksPage(area); break;
     case Page::Firewall: firewallPage(area); break;
+    case Page::Blocked: blockedPage(area); break;
     case Page::Events: eventsPage(area); break;
     case Page::Flows: flowsPage(area); break;
     case Page::Traffic: trafficPage(area); break;
@@ -208,8 +218,8 @@ void content() {
   if (keyWith('K', true)) openFind();
   if (key(VK_F5) && live) live->refresh();
   if (key(VK_ESCAPE) || key(VK_BROWSER_BACK) || keyWith(VK_LEFT, false, true)) goBack();
-  static const Page numbered[] = {Page::Overview, Page::Clients, Page::Wifi, Page::Networks, Page::Firewall, Page::Events, Page::Flows, Page::Traffic};
-  for (int i = 0; i < 8; i++)
+  static const Page numbered[] = {Page::Overview, Page::Clients, Page::Wifi, Page::Networks, Page::Firewall, Page::Blocked, Page::Events, Page::Flows, Page::Traffic};
+  for (int i = 0; i < 9; i++)
     if (keyWith('1' + i, true)) jump(numbered[i]);
 }
 void over() {

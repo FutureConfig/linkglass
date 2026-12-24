@@ -14,7 +14,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows11&logoColor=white" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/C%2B%2B20-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++20, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-about%202.5%20MB-00D5FF" alt="Single exe of about 2.5 MB">
+  <img src="https://img.shields.io/badge/single%20exe-about%203%20MB-00D5FF" alt="Single exe of about 3 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
@@ -50,9 +50,13 @@ open next to your work all day.
 - **It shows where the traffic went.** Usage by client and app for as long as the
   console keeps it, up to 90 days, and the console's log of connections: who opened
   them, where they went, and which policy allowed or blocked them.
+- **It shows what was blocked and why.** Every attempt in that log is listed with the
+  policy, filter or signature that stopped it. If it was something you need, you can
+  allow it from the same page.
 - **It can change things when you want it to.** Restart a device, power-cycle a
-  port, turn off a Wi-Fi network, rename or block a client, give it a fixed IP. This
-  is off until you allow it, and you confirm every change. See
+  port, scan the Wi-Fi channels, turn off a Wi-Fi network, rename or block a client,
+  give it a fixed IP, allow or block traffic. This is off until you allow it, and you
+  confirm every change. See
   [How it talks to your console](#how-it-talks-to-your-console).
 
 ## See it in ten seconds
@@ -75,12 +79,20 @@ the way it was.
     <td align="center"><sub>Wi-Fi channels and channel utilisation</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshot-flows.png" alt="The Flows page: top clients, destinations, policies and countries above a list of connections, with the details of one of them on the right"></td>
+    <td width="50%"><img src="docs/screenshot-flows.png" alt="The Flows page: top clients, destinations and blocking policies above a list of connections, with the details of one of them on the right"></td>
     <td width="50%"><img src="docs/screenshot-traffic.png" alt="The Traffic page: usage per hour as bars, a table of clients with their top app, download and upload, and a list of apps on the right"></td>
   </tr>
   <tr>
     <td align="center"><sub>Flows: every connection the console has logged</sub></td>
     <td align="center"><sub>Traffic history by client and app</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshot-blocked.png" alt="The Blocked page: how much was blocked for which reason, a list of the attempts, and on the right the details of one of them with buttons to exclude the address, suppress the signature or block the source"></td>
+    <td width="50%"><img src="docs/screenshot-neighbours.png" alt="A table of the Wi-Fi networks nearby with their channel, width, manufacturer, security and signal, and the details of one of them on the right"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Blocked traffic and the reason for it</sub></td>
+    <td align="center"><sub>Neighbouring Wi-Fi networks</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshot-firewall.png" alt="The Firewall page: a matrix of zones, the policies between two of them in order, and a simulated connection with the policy that decides it"></td>
@@ -143,26 +155,38 @@ panels left empty.
   is on Wi-Fi, and block it from the network or only from the internet.
 - **Wi-Fi**: your channels and the neighbouring ones in one picture, with advice on
   where there is more room; channel utilisation for every radio; the weakest
-  signals; failed connection attempts; and a switch for each Wi-Fi network.
+  signals; failed connection attempts; and a switch for each Wi-Fi network. A second
+  tab lists every network your access points have heard in the last 30 days, with its
+  channel, manufacturer, security and signal. Mark the ones you know, and new ones
+  stand out. The third tab has the utilisation and interference measured on every
+  channel, and starts a new scan: a quick one of one band, or a full one, which
+  disconnects the access point's clients for 5 to 10 minutes.
 - **Networks**: VLANs, address ranges and a map of every IP address: in use,
   offline, free or reserved.
 - **Firewall**: which zone can reach which, every policy in the order it is
   evaluated, policies that can never match, and a connection test that says which
   policy would decide. No traffic is sent for that; it goes by the policies. Custom
-  policies can be enabled and disabled here, and logging and flow reporting switched
-  for any policy.
+  policies can be enabled and disabled here, and syslog and flow logging switched for
+  any policy.
+- **Blocked**: the traffic that was stopped, by reason, client and policy, with
+  attempts on a forwarded port marked. From there you can allow what a policy blocked,
+  exclude an address from intrusion prevention or suppress a signature. Policies that
+  block without flow logging are listed as well, because their traffic is missing from
+  the log. The Rules tab has everything that blocks in one table: policies, blocked
+  clients, intrusion prevention, region blocking and content filters.
 - **Events**: everything that happened, by day, including the changes you made from
   here, with filters.
 - **Flows**: the connections the console has logged, new ones as they come in. Each
   has its source and destination, the app, the policy that allowed or blocked it,
   its risk and the amount of data. Filter by name, address, domain, client, country,
   service or port. The figures above the list cover the last hour, day, week or
-  month.
+  month. You can block the address, domain, app or country of a flow, for one client
+  or all of them, at any time or only at certain hours.
 - **Traffic**: usage over 24 hours, 7, 30 or 90 days, for everybody or one client,
   with the share of each app.
 
 **Ctrl+K** finds any device, client, port, network or address from anywhere.
-**Ctrl+F** goes to the filter on a page that has one, **Ctrl+1** to **Ctrl+8** open
+**Ctrl+F** goes to the filter on a page that has one, **Ctrl+1** to **Ctrl+9** open
 the pages, and **Esc** goes back.
 
 ## How it talks to your console
@@ -182,14 +206,20 @@ the pages, and **Esc** goes back.
   accepted the request.
 - **Devices and the firewall go through UniFi's published API.** That covers restarting
   a device, power-cycling a PoE port, enabling and disabling custom firewall policies,
-  and switching logging and flow reporting for any policy. Blocking a client from the
+  and switching syslog and flow logging for any policy. Blocking a client from the
   internet creates a policy named after it, for the firewall zone the client is in, and
   allowing it again deletes that policy. If you have edited the policy in UniFi, the app
   leaves it alone.
+- **Allowing and blocking traffic creates policies you can see.** Each one has
+  "(Linkglass)" at the end of its name and goes to the top of the custom policies for
+  its two zones, so that it is evaluated before the others. You can delete it on the
+  Blocked or the Firewall page. Policies you made yourself can be disabled from here,
+  but not deleted or edited.
 - **It won't cut itself off.** Linkglass refuses to block the PC it runs on, or the
   client the console runs on if that isn't the gateway.
-- **Clients and Wi-Fi go through the API behind UniFi's own web interface.** The
-  published one can't rename, reconnect or block a client or give it a fixed IP, and
+- **Clients, Wi-Fi and intrusion prevention go through the API behind UniFi's own web
+  interface.** The published one can't rename, reconnect or block a client, give it a
+  fixed IP, scan the channels or exclude an address from intrusion prevention, and
   turning a Wi-Fi network on or off through it can reset some of the network's advanced
   settings. The other API is undocumented, so a UniFi update can break these changes. If
   the console refuses one, you see its error.
@@ -214,8 +244,10 @@ the pages, and **Esc** goes back.
 What it keeps, in `%LOCALAPPDATA%\Linkglass`: `settings.json` with the console's
 name and address, its certificate's fingerprint, the encrypted key, whether changes
 are allowed and how you left the window; one `events-….jsonl` for each console with
-what happened in the last 30 days and how fast each cable ran, as text; and a small
-log of the app's own errors. Delete any of them to start that one afresh.
+what happened in the last 30 days and how fast each cable ran, as text; one
+`around-….json` for each console with the hardware addresses of the neighbouring
+Wi-Fi networks, when each was first heard and which ones you marked as known; and a
+small log of the app's own errors. Delete any of them to start that one afresh.
 
 ## Pictures you can share
 
@@ -258,6 +290,8 @@ No third-party code: only what comes with Windows and its SDK.
 | `src/past.*` | Usage by client and app, and the log of flows, fetched as far back as a page needs them |
 | `src/change.*` | Everything that changes something: what it is called, what it affects, what is sent, and whether it worked |
 | `src/rules.*` | Reads the firewall the way the gateway does, for the connection test |
+| `src/blocks.*` | What was blocked and by what, and the policy or exclusion that would change that |
+| `src/air.*` | The neighbouring Wi-Fi networks: since when they are there, and which channels they share with yours |
 | `src/health.*` | What is worth a look |
 | `src/mask.cpp` | The stand-ins behind `--mask` |
 | `src/demo.cpp` | The invented house behind `--demo`: it answers like a console, so all the rest runs as usual |
