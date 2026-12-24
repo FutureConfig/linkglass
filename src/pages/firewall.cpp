@@ -126,13 +126,31 @@ void grid(const R& r, const std::vector<const net::Zone*>& z, const std::pair<st
 
 // ---- the policies of a pair --------------------------------------------------------------------------------------
 enum class Show : uint8_t { Either, Pair, Mine };  // either: with a switch
+/** Who one end of a policy is about, in full. */
+std::string endText(const net::Match& m) {
+  std::vector<std::string> v;
+  for (const std::string& s : m.values) {
+    const net::Client* c = m.what == net::Match::Clients || m.what == net::Match::Macs ? N->client(fc::lower(s)) : nullptr;
+    const net::Network* w = m.what == net::Match::Networks ? N->network(s) : nullptr;
+    v.push_back(c ? nameOf(*c) : w ? w->name : s);
+  }
+  return (m.not_ ? "all except " : "") + fc::listOf(v);
+}
+Rows policyRows(const std::vector<const Policy*>& v, const std::vector<bool>& dead) {
+  Rows o = {{"Name", "Status", "Action", "Source Zone", "Source", "Destination Zone", "Destination", "Match", "IP Version", "Schedule", "Hits", "Last Hit", "Type", "Syslog Logging", "Flow Logging", "Description"}};
+  for (size_t i = 0; i < v.size(); i++) {
+    const Policy& p = *v[i];
+    o.push_back({p.name, !p.on ? "Disabled" : dead[i] ? "Shadowed" : "Enabled", actionWord(p.action), zoneName(*N, p.from.zoneId), p.from.what == net::Match::Any ? "Any" : endText(p.from), zoneName(*N, p.to.zoneId), p.to.what == net::Match::Any ? "Any" : endText(p.to), net::describe(*N, p), p.ip == "BOTH" ? "Both" : p.ip == "IPV6" ? "IPv6" : "IPv4", p.schedule, p.hits >= 0 ? std::to_string(p.hits) : "", stamp(p.hits ? p.lastHit : 0), p.builtin ? "Built-in" : "Custom", p.log ? "On" : "Off", p.canReport ? p.reports ? "On" : "Off" : "", p.note});
+  }
+  return o;
+}
 void policies(const R& r, const std::pair<std::string, std::string>& on, Show show = Show::Either) {
   card(r, 12, col(pal::panel), col(pal::border));
-  float sw = 0;
+  float sw = 26;  // the button at the end
   if (show == Show::Either) {
     const std::vector<std::string> names = {"Selected Zones", "All Custom"};
-    sw = segmentedW(names);
-    const int hit = segmented(r.r() - 12 - sw, r.y + 5, names, g_list);
+    sw += segmentedW(names) + 8;
+    const int hit = segmented(r.r() - 10 - sw, r.y + 5, names, g_list);
     if (hit >= 0) g_list = hit, g_table.scroll = {}, dirty(2);
   }
   const bool mine = show == Show::Mine || (show == Show::Either && g_list);
@@ -148,6 +166,7 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
     v = net::between(*N, on.first, on.second);
   }
   const std::vector<bool> dead = mine ? std::vector<bool>(v.size()) : net::neverRead(v);
+  if (!v.empty()) exportButton(r.r() - 10, r.y + 18, mine ? "custom policies" : "policies " + zoneName(*N, on.first) + " to " + zoneName(*N, on.second), [&] { return policyRows(v, dead); });
 
   Table& t = show == Show::Mine ? g_mine : g_table;
   t.sort = -1;
@@ -382,7 +401,15 @@ float forwards(const R& at, float least, bool draw) {
   const float h = std::max(least, 36 + (v.empty() ? 64 : v.size() * kRow) + 10);
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "PORT FORWARDS", pal::orange, v.empty() ? "" : "Open to the internet. Click to test.");
+  panel(r, "PORT FORWARDS", pal::orange, v.empty() ? "" : "Open to the internet. Click to test.", 30);
+  if (!v.empty()) exportButton(r.r() - 10, r.y + 18, "port forwards", [&] {
+    Rows o = {{"Name", "Status", "Protocol", "Port", "Source", "Forward IP", "Forward Port", "Client", "Created By", "Received (bytes)"}};
+    for (const net::Forward& f : v) {
+      const std::string who = net::whoHas(*N, f.to);
+      o.push_back({f.name, f.on ? "Enabled" : "Disabled", f.proto == "tcp_udp" ? "TCP/UDP" : fc::upper(f.proto), f.port, f.from.empty() || f.from == "any" ? "Any" : f.from, f.to, f.toPort.empty() ? f.port : f.toPort, who == f.to ? "" : who, f.upnp ? "UPnP" : "Admin", plain(std::floor(f.bytes))});
+    }
+    return o;
+  });
   if (v.empty()) {
     const R room{r.x, r.y + 30, r.w, r.h - 30};
     if (!untold(room, "forwards", "port forwards")) empty(room, "No port forwards", "");
@@ -415,7 +442,7 @@ void side(const R& r, bool withForwards) {
     if (x.id == g_policy) p = &x;
   auto parts = [&](float y, bool draw) {
     const float top = y;
-    if (p) y = factPanel({r.x, y, r.w, 0}, fit(F_CAPS, fc::upper(p->name.empty() ? "Policy" : p->name), r.w - 32), pal::blue, "", policyFacts(*p), draw) + kGap;
+    if (p) y = factPanel({r.x, y, r.w, 0}, fc::upper(p->name.empty() ? "Policy" : p->name), pal::blue, "", policyFacts(*p), draw) + kGap;
     return trial({r.x, y, r.w, 0}, withForwards || !draw ? 0 : r.h - (y - top), draw) + (withForwards ? kGap : 0);
   };
   const float top = parts(0, false), need = top + (withForwards ? forwards({0, 0, r.w, 0}, 0, false) : 0);
@@ -430,21 +457,12 @@ void side(const R& r, bool withForwards) {
 
 std::vector<Fact> policyFacts(const net::Policy& p) {
   std::vector<Fact> f;
-  auto end = [&](const net::Match& m) {
-    std::vector<std::string> v;
-    for (const std::string& s : m.values) {
-      const net::Client* c = m.what == net::Match::Clients || m.what == net::Match::Macs ? N->client(fc::lower(s)) : nullptr;
-      const net::Network* w = m.what == net::Match::Networks ? N->network(s) : nullptr;
-      v.push_back(c ? nameOf(*c) : w ? w->name : s);
-    }
-    return (m.not_ ? "all except " : "") + fc::listOf(v);
-  };
   f.push_back({"Action", actionWord(p.action), p.action == "ALLOW" ? pal::green : pal::badText});
   f.push_back({"Source Zone", zoneName(*N, p.from.zoneId), pal::text, std::nullopt});
-  if (p.from.what != net::Match::Any) f.push_back({"Source", p.from.values.empty() ? "Matching list" : end(p.from)});
+  if (p.from.what != net::Match::Any) f.push_back({"Source", p.from.values.empty() ? "Matching list" : endText(p.from)});
   if (!p.from.macs.empty()) f.push_back({"Source MAC Address", fc::listOf(p.from.macs)});
   f.push_back({"Destination Zone", zoneName(*N, p.to.zoneId)});
-  if (p.to.what != net::Match::Any) f.push_back({"Destination", p.to.values.empty() ? "Matching list" : end(p.to)});
+  if (p.to.what != net::Match::Any) f.push_back({"Destination", p.to.values.empty() ? "Matching list" : endText(p.to)});
   f.push_back({"Match", net::describe(*N, p)});
   if (p.ip != "BOTH") f.push_back({"IP Version", p.ip == "IPV6" ? "IPv6" : "IPv4"});
   if (!p.schedule.empty()) f.push_back({"Schedule", p.schedule});

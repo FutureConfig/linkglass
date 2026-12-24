@@ -132,6 +132,7 @@ bool isThisPc(const net::Client& c) {
 }
 
 // ---- settings ----------------------------------------------------------------------------------
+static constexpr std::pair<const char*, int> kTell[] = {{"internet", TELL_INTERNET}, {"devices", TELL_DEVICES}, {"links", TELL_LINKS}, {"threats", TELL_THREATS}, {"clients", TELL_CLIENTS}};
 void loadSettings() {
   std::string text;
   if (!fc::readFile(settingsFile(), text)) return;
@@ -142,6 +143,12 @@ void loadSettings() {
   cfg.hdr = std::clamp(j["hdr"].i(2), 0, 3);
   cfg.span = std::clamp(j["span"].i(60), 60, 86400);
   cfg.changes = j["changes"].flag();
+  if (const fc::Json t = j["notifications"]) {
+    cfg.tell = 0;
+    for (const fc::Json one : t)
+      for (auto& [name, bit] : kTell)
+        if (one.str() == name) cfg.tell |= bit;
+  }
   if (const fc::Json w = j["window"]; w.size() == 5) {
     cfg.place.length = sizeof cfg.place;
     cfg.place.rcNormalPosition = {w[0].i(), w[1].i(), w[2].i(), w[3].i()};
@@ -153,7 +160,10 @@ void loadSettings() {
 void saveSettings() {
   if (!g_keep) return;
   fc::JsonOut j;
-  j.obj().s("host", cfg.host).n("port", cfg.port).s("certificate", cfg.cert).s("key", cfg.key).s("console", cfg.console).n("hdr", cfg.hdr).n("span", cfg.span).b("changes", cfg.changes);
+  j.obj().s("host", cfg.host).n("port", cfg.port).s("certificate", cfg.cert).s("key", cfg.key).s("console", cfg.console).n("hdr", cfg.hdr).n("span", cfg.span).b("changes", cfg.changes).arr("notifications");
+  for (auto& [name, bit] : kTell)
+    if (cfg.tell & bit) j.s("", name);
+  j.end();
   if (cfg.placed) {
     const RECT& r = cfg.place.rcNormalPosition;
     j.arr("window").n("", r.left).n("", r.top).n("", r.right).n("", r.bottom).n("", cfg.place.showCmd == SW_SHOWMAXIMIZED).end();
@@ -181,7 +191,7 @@ bool inView() {
 void openByName(const std::string& s) {
   const size_t colon = s.find(':');
   const std::string page = s.substr(0, colon), name = colon == std::string::npos ? "" : s.substr(colon + 1);
-  static const std::pair<const char*, Page> pages[] = {{"overview", Page::Overview}, {"device", Page::Device}, {"clients", Page::Clients}, {"wifi", Page::Wifi}, {"networks", Page::Networks}, {"firewall", Page::Firewall}, {"blocked", Page::Blocked}, {"events", Page::Events}, {"flows", Page::Flows}, {"traffic", Page::Traffic}};
+  static const std::pair<const char*, Page> pages[] = {{"overview", Page::Overview}, {"device", Page::Device}, {"clients", Page::Clients}, {"history", Page::History}, {"wifi", Page::Wifi}, {"ports", Page::Ports}, {"networks", Page::Networks}, {"firewall", Page::Firewall}, {"blocked", Page::Blocked}, {"logs", Page::Logs}, {"flows", Page::Flows}, {"traffic", Page::Traffic}};
   std::string id;
   if (!name.empty()) {  // without one it is the page itself: a hidden network has no name either
     for (const net::Device& d : N->devices)
@@ -191,7 +201,12 @@ void openByName(const std::string& s) {
     if (page == "wifi" && N->around)
       for (const net::Neighbour& o : *N->around)
         if (o.ssid == name || o.bssid == name) id = o.bssid;
+  } else if (page == "history") {  // whoever has moved about most
+    int most = -1;
+    for (const net::Client& c : N->clients)
+      if (c.online && c.roams > most) most = c.roams, id = c.mac;
   }
+  if (id.empty() && (page == "ports" || page == "networks" || page == "logs" || page == "traffic" || (page == "wifi" && name == "history"))) id = name;  // one of its tabs
   for (auto& [word, p] : pages)
     if (page == word) jump(p, id);
 }
@@ -207,20 +222,22 @@ void content() {
     case Page::Overview: overview(area); break;
     case Page::Device: devicePage(area); break;
     case Page::Clients: clientsPage(area); break;
+    case Page::History: historyPage(area); break;
     case Page::Wifi: wifiPage(area); break;
+    case Page::Ports: portsPage(area); break;
     case Page::Networks: networksPage(area); break;
     case Page::Firewall: firewallPage(area); break;
     case Page::Blocked: blockedPage(area); break;
-    case Page::Events: eventsPage(area); break;
+    case Page::Logs: logsPage(area); break;
     case Page::Flows: flowsPage(area); break;
     case Page::Traffic: trafficPage(area); break;
   }
   if (keyWith('K', true)) openFind();
   if (key(VK_F5) && live) live->refresh();
   if (key(VK_ESCAPE) || key(VK_BROWSER_BACK) || keyWith(VK_LEFT, false, true)) goBack();
-  static const Page numbered[] = {Page::Overview, Page::Clients, Page::Wifi, Page::Networks, Page::Firewall, Page::Blocked, Page::Events, Page::Flows, Page::Traffic};
-  for (int i = 0; i < 9; i++)
-    if (keyWith('1' + i, true)) jump(numbered[i]);
+  static const Page numbered[] = {Page::Overview, Page::Clients, Page::Wifi, Page::Ports, Page::Networks, Page::Firewall, Page::Blocked, Page::Logs, Page::Flows, Page::Traffic};
+  for (int i = 0; i < 10; i++)
+    if (keyWith('0' + (i + 1) % 10, true)) jump(numbered[i]);
 }
 void over() {
   setLayer(1);
@@ -251,6 +268,7 @@ void render() {
       if (live) live->visible(visible);
     }
     takeInput();
+    notifications();
     if (!visible) {
       wait(200);
       continue;
@@ -345,6 +363,10 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (!background && (GetCapture() == h || (GetCursorPos(&p) && WindowFromPoint(p) == h))) SetCursor(LoadCursorW(nullptr, g_cursor));
       return 0;
     }
+    case WM_APP_FRONT:
+      if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+      SetForegroundWindow(h);
+      return 0;
     case WM_DPICHANGED: {
       const RECT* r = reinterpret_cast<const RECT*>(lp);
       SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -395,7 +417,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---- for tests and pictures -------------------------------------------------------------------------
-/** Plays a script into the window: "wait 2; view device:Core; move 300 200; click 300 200; key ctrl+k; type sam; shot a.png; quit". */
+/** Plays a script into the window: "wait 2; view device:Core; move 300 200; click 300 200; key ctrl+k; type sam; shot a.png; save a.csv; quit". */
 void drive(std::string script) {
   fc::nameThread(L"script");
   auto number = [](const std::vector<std::string>& w, size_t i) { return i < w.size() ? static_cast<float>(atof(w[i].c_str())) : 0.f; };
@@ -454,6 +476,13 @@ void drive(std::string script) {
       poke();
       for (int i = 0; i < 500 && !done; i++) Sleep(10);
       captureNextFrame(L"", nullptr);
+    } else if (w[0] == "save") {  // where the next table goes: "save a.csv" and then a click, or "save sessions: a.csv"
+      const size_t name = rest.find(": ");
+      wchar_t full[MAX_PATH] = L"";
+      GetFullPathNameW(fc::wide(name == std::string::npos ? rest : rest.substr(name + 2)).c_str(), MAX_PATH, full, nullptr);
+      exportTo(full, name == std::string::npos ? "" : rest.substr(0, name));
+    } else if (w[0] == "notify") {
+      letNotify();
     } else if (w[0] == "stats") {
       fc::writeFileAtomic(fc::wide(rest), fc::fmt("still %.2f ms, moving %.2f ms, total %.2f ms, %.0f fps, %.0fx%.0f at %.2f\n", timing.still, timing.moving, timing.total, timing.fps, G.W, G.H, G.scale));
     } else if (w[0] == "quit") PostMessageW(g_hwnd, WM_CLOSE, 0, 0);

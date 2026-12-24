@@ -82,6 +82,26 @@ std::string listOf(const std::vector<std::string>& v) {
   return out;
 }
 std::string plural(long long n, const char* one, const char* many) { return fmt("%lld %s", n, n == 1 ? one : many); }
+std::string csv(const std::vector<std::vector<std::string>>& rows) {
+  std::string out = "\xEF\xBB\xBF";  // tells Excel that it is UTF-8
+  for (const std::vector<std::string>& row : rows) {
+    for (size_t i = 0; i < row.size(); i++) {
+      std::string s = row[i];
+      char* end = nullptr;
+      strtod(s.c_str(), &end);
+      // A name that begins like a formula would be run as one, and anybody can name their phone. A negative number is fine.
+      if (!s.empty() && strchr("=+-@\t\r", s[0]) && end != s.c_str() + s.size()) s.insert(0, "'");
+      if (s.find_first_of(",\"\r\n") != std::string::npos || (!s.empty() && (s.front() == ' ' || s.back() == ' '))) {
+        std::string q = "\"";
+        for (char c : s) q += c == '"' ? "\"\"" : std::string(1, c);
+        s = q + "\"";
+      }
+      out += (i ? "," : "") + s;
+    }
+    out += "\r\n";
+  }
+  return out;
+}
 
 // ---- JSON ------------------------------------------------------------------------------------
 JsonDoc::JsonDoc(std::string text) : text_(std::move(text)) {
@@ -418,15 +438,28 @@ std::string clockOf(double t, bool seconds) {
   Wall w = wallOf(t);
   return seconds ? fmt("%02d:%02d:%02d", w.hour, w.minute, w.second) : fmt("%02d:%02d", w.hour, w.minute);
 }
+static int dayNumber(const Wall& w) {  // days since some fixed day, by the calendar
+  const int y = w.year - (w.month < 3), m = w.month + (w.month < 3 ? 9 : -3);
+  return 365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + w.day;
+}
+double midnight(double now, int back) {
+  const Wall w = wallOf(now);
+  const int day = dayNumber(w) - back;
+  double t = std::floor(now) - w.hour * 3600 - w.minute * 60 - w.second - back * 86400.0;
+  if (dayNumber(wallOf(t)) >= day && dayNumber(wallOf(t - 1)) < day) return t;
+  // The clocks were changed in between, in some countries at midnight itself: look for the first second of that day.
+  double before = t - 7200;
+  for (t += 7200; t - before > 1;) {
+    const double half = std::floor((before + t) / 2);
+    (dayNumber(wallOf(half)) >= day ? t : before) = half;
+  }
+  return t;
+}
 std::string dayOf(double t) {
   static const char* const days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
   static const char* const months[] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
-  auto number = [](const Wall& w) {  // days since some fixed day, by the calendar
-    int y = w.year - (w.month < 3), m = w.month + (w.month < 3 ? 9 : -3);
-    return 365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + w.day;
-  };
   Wall w = wallOf(t), n = wallOf(unixNow());
-  int d = number(n) - number(w);
+  int d = dayNumber(n) - dayNumber(w);
   if (d == 0) return "Today";
   if (d == 1) return "Yesterday";
   if (d > 1 && d < 7) return days[w.weekday];

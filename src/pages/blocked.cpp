@@ -13,6 +13,7 @@ using net::Group;
 using net::Reason;
 
 int g_tab = 0, g_period = 1, g_scope = 0, g_type = 0, g_kind = 0;
+bool g_whole = false;   // the whole period is wanted, for a file
 bool g_narrow = false;  // in a narrow window: intrusion prevention instead of the rules
 std::string g_mac;      // only what this client is part of
 std::shared_ptr<const net::Flows> g_flows;
@@ -373,6 +374,17 @@ float filters(const R& r, bool draw) {
   return shelf.height();
 }
 
+Rows groupRows() {
+  Rows o = {{"First Seen", "Last Seen", "Direction", "Source", "Source IP", "Source MAC", "Source Country", "Destination", "Destination IP", "Destination Domain", "Destination Country", "Protocol", "Destination Ports", "Forwarded", "Reason", "Policy", "Signature", "Risk", "Attempts"}};
+  auto land = [](const Flow::Side& s) { return s.region.empty() ? "" : countryName(s.region); };
+  for (const Group& g : g_groups) {
+    const Flow& f = *g.last;
+    std::vector<std::string> ports;
+    for (int p : g.ports) ports.push_back(std::to_string(p));
+    o.push_back({stamp(g.first), stamp(f.t), wayName(f.way), endName(f.from), f.from.ip, f.from.mac, land(f.from), endName(f.to), f.to.ip, f.to.domain, land(f.to), f.protocol, fc::join(ports, " "), g.forwarded ? "Yes" : "No", net::reasonName(g.reason), f.policy, f.threat == f.policy ? "" : f.threat, f.risk > 1 ? "High" : f.risk ? "Medium" : "Low", std::to_string(g.count)});
+  }
+  return o;
+}
 void list(const R& r, double from) {
   const net::Flows& s = *g_flows;
   int attempts = 0;
@@ -380,8 +392,14 @@ void list(const R& r, double from) {
   for (const Group& g : g_groups) attempts += g.count, oldest = std::min(oldest, g.first);
   std::string sub = g_groups.empty() ? "" : withCommas(attempts) + (attempts == 1 ? " attempt since " : " attempts since ") + timeOf(s.end || s.back <= from ? oldest : std::max(s.back, from), false);
   if (!s.error.empty() && !g_groups.empty()) sub += ". " + s.error;
-  panel(r, "BLOCKED TRAFFIC", pal::bad, sub);
-  if ((g_scope || g_type || !g_mac.empty()) && link(r.r() - 16 - textW(F_SMALL, "Clear Filters"), r.y + 10, F_SMALL, "Clear Filters", acc(pal::cyan))) g_scope = g_type = 0, g_mac.clear(), again();
+  const bool filtered = g_scope || g_type || !g_mac.empty();
+  panel(r, "BLOCKED TRAFFIC", pal::bad, sub, filtered ? 110.f : 30.f);
+  const float before = exportButton(r.r() - 10, r.y + 18, "blocked traffic", groupRows, [&] {
+    g_whole = !s.end && s.back > from && s.error.empty() && s.list.size() < 10000;
+    const double now_ = fc::unixNow();
+    return g_whole ? static_cast<float>(std::clamp(std::max((now_ - s.back) / (now_ - from), s.list.size() / 10000.), 0., 0.99)) : 1.f;
+  });
+  if (filtered && link(before - 8 - textW(F_SMALL, "Clear Filters"), r.y + 10, F_SMALL, "Clear Filters", acc(pal::cyan))) g_scope = g_type = 0, g_mac.clear(), again();
   Table& t = g_table;
   const bool wide = r.w > 820, wider = r.w > 1060;
   t.cols = {{"", 2}, {"Last Seen", 10}, {"Source", 20}, {"Destination", 17}, {"Ports", 20.5f}, {wider ? "Reason" : "", wider ? 14.f : 0.f}, {wide ? "Policy or Signature" : "Policy", 20.5f}, {"Attempts", r.w > 760 ? 9.f : 11.f, 2}};
@@ -492,7 +510,7 @@ void traffic(const R& a) {
   if (g_scope == 3 && net::forwardedPorts(*N).empty()) g_scope = 0;
   const double from = fc::unixNow() - kSpans[g_period];
   // What is in sight, and enough before it to count by. The rest comes when somebody scrolls down to it.
-  const bool more = !g_flows || (g_flows->back > from && (g_flows->list.size() < 2000 || g_groups.size() * kRow < g_table.scroll.target + G.H + 400));
+  const bool more = std::exchange(g_whole, false) || !g_flows || (g_flows->back > from && (g_flows->list.size() < 2000 || g_groups.size() * kRow < g_table.scroll.target + G.H + 400));
   latest(g_flows, live->past->flows(asked(), true, more));
   gather(from);
   const Group* one = nullptr;
@@ -631,7 +649,7 @@ void rulesList(const R& r, const std::vector<Barrier>& all) {
     if (g_kind && builtin != (g_kind == 2)) continue;
     v.push_back(&b), on += b.on;
   }
-  panel(r, "BLOCKING RULES", pal::bad, on < static_cast<int>(v.size()) ? std::to_string(v.size() - on) + " disabled" : "");
+  panel(r, "BLOCKING RULES", pal::bad, on < static_cast<int>(v.size()) ? std::to_string(v.size() - on) + " disabled" : "", 30);
   Table& t = g_rules;
   const bool wide = r.w > 760, wider = r.w > 960;
   t.cols = {{"Name", 24}, {wide ? "Type" : "", wide ? 13.f : 0.f}, {"Blocks", 33}, {"State", 10}, {"Hits", 9, 2, true}, {wider ? "Last Hit" : "", wider ? 11.f : 0.f, 0, true}, {wide ? "Flow Log" : "", wide ? 8.f : 0.f}};
@@ -644,6 +662,11 @@ void rulesList(const R& r, const std::vector<Barrier>& all) {
       const int k = t.sort == 0 ? compareText(a->name, b->name) : t.sort == 1 ? compareText(kindOf(*a), kindOf(*b)) : t.sort == 2 ? compareText(a->about, b->about) : t.sort == 3 ? compareText(stateOf(*a), stateOf(*b)) : t.sort == 4 ? diff(hits(a), hits(b)) : t.sort == 5 ? diff(seen(a), seen(b)) : diff(a->policy ? a->policy->reports : -1, b->policy ? b->policy->reports : -1);
       return t.desc ? k > 0 : k < 0;
     });
+  if (!v.empty()) exportButton(r.r() - 10, r.y + 18, "blocking rules", [&] {
+    Rows o = {{"Name", "Type", "Blocks", "State", "Hits", "Last Hit", "Flow Logging"}};
+    for (const Barrier* b : v) o.push_back({b->name, kindOf(*b), b->about, stateOf(*b), b->policy && b->policy->hits >= 0 ? std::to_string(b->policy->hits) : "", stamp(seen(b)), b->policy && b->policy->canReport ? b->policy->reports ? "On" : "Off" : ""});
+    return o;
+  });
   const R room{r.x + 8, r.y + 58, r.w - 12, r.h - 64};
   if (v.empty()) {
     if (untold(room, "policies", "policies")) return;

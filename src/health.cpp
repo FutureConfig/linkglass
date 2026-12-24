@@ -14,6 +14,73 @@ std::pair<int, int> spanOf(Band b, int channel, int width) {
   return {low, low + std::max(20, width)};
 }
 
+bool held(const Port& p) { return p.stp == "blocking" || p.stp == "discarding"; }
+Tree spanningTree(const Net& n) {
+  Tree t;
+  struct Link {
+    const Device* to;
+    int port, there;
+  };
+  std::map<const Device*, std::vector<Link>> links;
+  std::map<std::string, int> said;
+  int priority = -1;
+  auto joins = [](const Device& d) { return d.online() && (d.kind == Kind::Gateway || d.kind == Kind::Switch || d.stpPriority >= 0) && !d.ports.empty(); };
+  t.equal = true;
+  for (const Device& d : n.devices) {
+    if (!joins(d)) continue;
+    links[&d];
+    if (const Device* up = n.device(d.upMac); up && up != &d && d.upWired && joins(*up)) links[&d].push_back({up, d.ownPort, d.upPort}), links[up].push_back({&d, d.upPort, d.ownPort});
+    if (d.stpPriority < 0) continue;
+    if (t.bridges++) t.equal &= d.stpPriority == priority;
+    priority = d.stpPriority;
+    if (!d.stpRoot.empty()) said[d.stpRoot]++;
+  }
+  if (t.bridges < 2) t.equal = false;
+  if (!t.bridges) return t;
+  // What the switches say, or else what the rules make of it: the lowest priority, then the lowest address.
+  for (const auto& [mac, times] : said)
+    if (t.rootMac.empty() || times > said[t.rootMac]) t.rootMac = mac;
+  if (t.rootMac.empty()) {
+    const Device* best = nullptr;
+    for (const auto& [d, l] : links)
+      if (d->stpPriority >= 0 && (!best || std::pair{d->stpPriority, d->mac} < std::pair{best->stpPriority, best->mac})) best = d;
+    t.rootMac = best->mac;
+  }
+  t.root = n.device(t.rootMac);
+  if (t.root && !links.count(t.root)) t.root = nullptr;
+
+  auto away = [&](const Device* from, const std::function<void(const Device*, int)>& visit) {
+    std::deque<std::pair<const Device*, int>> next = {{from, 0}};
+    std::set<const Device*> seen = {from};
+    while (!next.empty()) {
+      const auto [d, steps] = next.front();
+      next.pop_front(), visit(d, steps);
+      for (const Link& l : links[d])
+        if (seen.insert(l.to).second) next.push_back({l.to, steps + 1});
+    }
+  };
+  if (const Device* gate = n.gateway(); gate && links.count(gate)) {
+    int best = 1000;
+    size_t most = 0;
+    away(gate, [&](const Device* d, int steps) {  // of two that are equally close, the one that more hangs off
+      if (d->stpPriority < 0 || steps > best || (steps == best && links[d].size() <= most)) return;
+      best = steps, most = links[d].size(), t.nearest = d;
+    });
+  }
+  std::set<const Device*> done;
+  const std::function<void(const Device*, const Device*, int, int, int)> down = [&](const Device* d, const Device* up, int depth, int port, int upPort) {
+    if (!done.insert(d).second) return;
+    t.nodes.push_back({d, up, depth, port, upPort, d->stpPriority >= 0});
+    std::vector<Link> l = links[d];
+    std::stable_sort(l.begin(), l.end(), [](const Link& a, const Link& b) { return a.port < b.port; });
+    for (const Link& x : l) down(x.to, d, depth + 1, x.there, x.port);
+  };
+  if (t.root) down(t.root, nullptr, 0, 0, 0);
+  for (const Device& d : n.devices)
+    if (links.count(&d)) down(&d, nullptr, 0, 0, 0);
+  return t;
+}
+
 std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, double now) {
   std::vector<Check> v;
   auto add = [&](std::string name, std::string value, int level = 0, std::string why = "", Check::Where where = Check::Nowhere, std::string id = "", int port = 0) {
@@ -77,14 +144,14 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
   if (!gone.empty()) add("Devices", fc::listOf(gone) + (gone.size() == 1 ? " is offline" : " are offline"), 2, "", Check::OnDevice, goneId);
 
   // Cables: slower than they were, slower than two UniFi devices should be, or damaging what they carry.
-  int slow = 0, bad = 0, held = 0;
+  int slow = 0, bad = 0, closed = 0;
   Check slowest{"Link Speeds", "Normal", "", 0}, worst{"Port Errors", "None", "", 0};
   int64_t most = 0;
   for (const Device& d : n.devices)
     for (const Port& p : d.ports) {
       if (!p.up) continue;
       const std::string name = d.name + ", port " + std::to_string(p.idx);
-      held += p.stp == "blocking" || p.stp == "discarding";
+      closed += held(p);
       if (p.risen > most) most = p.risen, worst = {"Port Errors", name + ": " + std::to_string(p.risen) + " in the last hour", "Usually caused by a damaged cable, a loose connector or a failing module.", p.risen > 20, Check::OnDevice, d.mac, p.idx};
       bad += p.risen > 20;
       const bool drop = p.was > p.speed;
@@ -99,7 +166,8 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
   if (bad > 1) worst.value += fc::fmt(", and %d more ports", bad - 1);
   if (!n.devices.empty()) v.push_back(slowest), v.push_back(worst);
   if (budget > 0) add("PoE", fc::fmt("%.0f of %.0f W", used, budget), strained != nullptr, strained ? strained->name + " is close to its PoE limit." : "", Check::OnDevice, strained ? strained->mac : "");
-  if (held) add("Spanning Tree", fc::plural(held, "port", "ports") + " blocked to prevent a loop");
+  if (const Tree t = spanningTree(n); t.bridges > 1 && t.root) add("Spanning Tree", "Root: " + t.root->name + (closed ? ", " + fc::plural(closed, "port", "ports") + " blocked to prevent a loop" : ""), t.poor(), t.poor() ? "All switches have the same priority, so the one with the lowest MAC address became the root. " + t.nearest->name + " is closer to the gateway." : "", Check::OnTree);
+  else if (closed) add("Spanning Tree", fc::plural(closed, "port", "ports") + " blocked to prevent a loop", 0, "", Check::OnTree);
 
   // Wi-Fi.
   std::vector<const Client*> weak;

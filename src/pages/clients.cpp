@@ -56,6 +56,19 @@ void clientIcon(const net::Client& c, float cx, float cy) {
 }
 
 // ---- the list ---------------------------------------------------------------------------------------
+}  // namespace
+Rows clientRows(const std::vector<std::string>& macs) {
+  Rows v = {{"Name", "Status", "Connected To", "Network", "Wi-Fi", "Band", "Signal (dBm)", "Link Speed (Mbps)", "IP Address", "MAC Address", "Download (Mbps)", "Upload (Mbps)", "24 h Usage (bytes)", "Connected Since", "Last Seen", "Vendor", "Device Type"}};
+  for (const std::string& m : macs) {
+    const net::Client* c = N->client(m);
+    if (!c) continue;
+    const net::Network* w = N->network(c->networkId);
+    const bool air = c->online && !c->wired;
+    v.push_back({nameOf(*c), c->blocked ? "Blocked" : c->online ? "Online" : "Offline", placeOf(*N, *c), w ? w->name : c->network, c->wired ? "" : c->ssid, air ? net::bandName(c->band) : "", air && c->signal ? std::to_string(c->signal) : "", c->online && c->linkMbps ? std::to_string(c->linkMbps) : "", c->ip, c->mac, c->online ? megabits(c->down) : "", c->online ? megabits(c->up) : "", plain(std::floor(c->dayBytes)), stamp(c->online ? c->since : 0), stamp(c->online ? 0 : c->seen), c->maker, deviceType(*c)});
+  }
+  return v;
+}
+namespace {
 void list(const R& r) {
   std::vector<std::string> words;
   for (const std::string& s : fc::split(fc::lower(g_filter.value()), ' '))
@@ -94,8 +107,9 @@ void list(const R& r) {
   for (const std::string& m : rows)
     if (const net::Client* c = N->client(m)) down += c->down, up += c->up;
   const float used = 26 + field;
-  if (r.w - used > 330) text(r.x + used, r.y + 14, F_SMALL, col(pal::dim), words.empty() ? std::to_string(rows.size()) + " clients" : fc::plural(static_cast<long long>(rows.size()), "match", "matches"));
-  if (r.w - used > 230) downUp(r.r() - 16, r.y + 12, down, up, F_BOLD);
+  if (r.w - used > 360) text(r.x + used, r.y + 14, F_SMALL, col(pal::dim), words.empty() ? std::to_string(rows.size()) + " clients" : fc::plural(static_cast<long long>(rows.size()), "match", "matches"));
+  const float before = exportButton(r.r() - 10, r.y + 22, "clients", [&] { return clientRows(rows); });
+  if (r.w - used > 260) downUp(before - 8, r.y + 12, down, up, F_BOLD);
 
   // The columns there is room for.
   std::vector<int> cols = {Name, Place, Signal, Down, Up};
@@ -258,11 +272,14 @@ float apps(const R& at, const net::Client& c, bool draw) {
 float path(const R& at, const net::Client& c, bool draw) {
   const Way w = trace(*N, c.mac);
   if (w.hops.empty()) return at.y - kGap;
-  constexpr float kRow = 38;
+  constexpr float kRow = 42;
   const float h = 38 + 30 + kRow * w.hops.size() + 6;
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "NETWORK PATH", pal::cyan, "");
+  static std::shared_ptr<const net::PathTimes> times;
+  latest(times, live->past->path(c.mac));
+  const bool timed = std::any_of(times->hops.begin(), times->hops.end(), [](const net::PathTimes::Hop& p) { return p.gateway >= 0; });
+  panel(r, "NETWORK PATH", pal::cyan, timed ? "Latency to the gateway" : "");
   const float x = r.x + 29;
   float y = r.y + 38 + 15;
   auto stop = [&](float cy, const char* ico, bool own) {
@@ -299,9 +316,19 @@ float path(const R& at, const net::Client& c, bool draw) {
     y += kRow;
     stop(y, p.ico, false);
     const bool net = p.ico == I_GLOBE;
+    // The link is what leads here, so it is told beside the line, and what the device measures beside the device.
     const std::string how = p.air ? std::string(net::bandName(p.air->band)) + ", " + dbm(p.air->signal) : p.mbps ? net::speedName(p.mbps) : "";
     const bool narrow = !p.air && p.mbps && p.mbps == w.slowest && w.slowest < 1000;
-    const float hw = textC(r.r() - 16, y, F_SMALL, col(narrow || (p.air && p.air->signal <= -80) ? pal::warn : pal::dim), how, 2);
+    textC(x + 24, y - kRow / 2, F_NOTE, col(narrow || (p.air && p.air->signal <= -80) ? pal::warn : pal::soft), how);
+    const net::PathTimes::Hop* took = net ? nullptr : times->hop(p.open.id);
+    const double ms = net ? N->line1() ? N->line1()->latency : 0 : took ? took->gateway : -1;
+    const float hw = ms > 0 ? textC(r.r() - 16, y, F_SMALL, col(pal::text3), fc::fmt(ms < 9.95 ? "%.1f ms" : "%.0f ms", ms), 2) : 0;
+    if (ms > 0 && hover({r.r() - 22 - hw, y - 10, hw + 12, 20})) {
+      std::vector<TipLine> l = {{net ? "Gateway to the internet" : p.name + " to the gateway", col(pal::text), F_SMALLB}, {fc::fmt("%.1f ms", ms) + (took && took->jitter >= 0 ? fc::fmt(", jitter %.1f ms", took->jitter) : ""), col(pal::text3)}};
+      if (took && took->next >= 0 && took->next != took->gateway) l.push_back({fc::fmt("%.1f ms to the next device", took->next), col(pal::text3)});
+      if (!net && ms >= 5) l.push_back({"Switches answer these tests with low priority. Traffic passes faster.", col(pal::dim)});
+      tip(l);
+    }
     const std::string name = net ? N->line1() && !N->line1()->isp.empty() ? N->line1()->isp : "Internet" : p.name + (p.port ? ", port " + std::to_string(p.port) : "");
     const std::string s = fit(F_BODY, name, r.w - 78 - hw);
     if (link(x + 24, y - lineH(F_BODY) / 2, F_BODY, s, col(pal::text2))) {
@@ -399,6 +426,7 @@ void side(const R& r) {
   auto parts = [&](float y, bool draw) {
     y = who({r.x, y, r.w, 0}, *c, draw) + kGap;
     y = apps({r.x, y, r.w, 0}, *c, draw) + kGap;
+    y = placesPanel({r.x, y, r.w, 0}, c->mac, g_span == 3 ? 7 : g_span == 4 ? 30 : 1, true, draw) + kGap;
     if (c->online) y = path({r.x, y, r.w, 0}, *c, draw) + kGap;
     return factPanel({r.x, y, r.w, 0}, "DETAILS", pal::teal, "", about(*c), draw) + kGap;
   };

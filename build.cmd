@@ -35,9 +35,9 @@ if not exist build\obj mkdir build\obj
 if not exist build\gen mkdir build\gen
 set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W4 /wd4100 /wd4127 /wd4324 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Ishared /Isrc /Ibuild\gen
 set SHARED=shared\util.cpp shared\http.cpp
-set CORE=src\read.cpp src\demo.cpp src\live.cpp src\mask.cpp src\rules.cpp src\health.cpp src\past.cpp src\change.cpp src\air.cpp src\blocks.cpp
+set CORE=src\read.cpp src\demo.cpp src\live.cpp src\mask.cpp src\rules.cpp src\health.cpp src\past.cpp src\record.cpp src\change.cpp src\air.cpp src\blocks.cpp
 set LIBS=user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib advapi32.lib bcrypt.lib crypt32.lib winhttp.lib iphlpapi.lib ws2_32.lib
-set GFXLIBS=d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dxguid.lib windowscodecs.lib comctl32.lib wtsapi32.lib
+set GFXLIBS=d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dxguid.lib windowscodecs.lib comctl32.lib wtsapi32.lib runtimeobject.lib
 
 if "%1"=="test" goto :test
 

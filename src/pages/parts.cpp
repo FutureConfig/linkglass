@@ -24,6 +24,9 @@ const char* I_LEAVE = "M6.500 3H3.500v10h3M7.500 8h6M11 5.500L13.500 8 11 10.500
 const char* I_CHANGED = "M2.500 5h4.500M11.500 5h2M2.500 11h2M9 11h4.500M9.200 3v4M6.800 9v4";
 const char* I_FLOWS = "M2 8h3.500c2.200 0 2.200-4 4.400-4H14M5.500 8c2.200 0 2.200 4 4.400 4H14M12 2.200L14 4l-2 1.800M12 10.200l2 1.800-2 1.800";
 const char* I_TRAFFIC = "M3 13V8.500M6.300 13V3.500M9.700 13V6.500M13 13V9.800";
+const char* I_PORTS = "M2.500 2.500h11v11h-11zM5 11V6.500h6V11M6.800 6.500V5h2.400v1.500";
+const char* I_EXPORT = "M8 2.500v7M5.200 6.800L8 9.600l2.800-2.800M3 10.500V13h10v-2.500";
+const char* I_ADMIN = "M8 7.500a2.500 2.500 0 1 0 0-5 2.500 2.500 0 0 0 0 5zM3 13.500c.3-2.600 2.300-4 5-4s4.700 1.400 5 4";
 const char* I_SPEED = "M2.500 11.500a5.800 5.800 0 1 1 11 0M8 10.500l2.800-3.800";
 
 // ---- figures ----------------------------------------------------------------------------------
@@ -91,16 +94,38 @@ std::string portName(const net::Device& d, int idx) {
   const net::Port* p = d.port(idx);
   return d.name + ", port " + std::to_string(idx) + (p && !p->name.empty() ? " (" + p->name + ")" : "");
 }
+std::string deviceName(const std::string& mac) {
+  const net::Device* d = N->device(mac);
+  return d ? d->name : net::nameless("", mac);
+}
+std::string nameFor(const std::string& mac, std::string_view said) {
+  if (const net::Device* d = N->device(mac)) return d->name;
+  std::string s;
+  for (const net::Client* c : {N->client(mac), N->record(mac)})
+    if (c && s.empty()) {
+      s = nameOf(*c);
+      if (!said.empty() && s == net::nameless(c->maker, c->mac)) s.clear();
+    }
+  if (!s.empty()) return s;
+  const auto f = N->facts.find(mac);
+  return f != N->facts.end() && !f->second.name.empty() ? f->second.name : said.empty() ? net::nameless("", mac) : std::string(said);
+}
+std::optional<View> viewFor(const std::string& mac) {
+  if (N->device(mac)) return View{Page::Device, mac};
+  if (N->client(mac)) return View{Page::Clients, mac};
+  return N->record(mac) ? std::optional(View{Page::History, mac}) : std::nullopt;
+}
+std::string amounts(double down, double up) { return "\xE2\x86\x93 " + amount(down) + "  \xE2\x86\x91 " + amount(up); }
 int compareText(const std::string& a, const std::string& b) {
   if (a.empty() != b.empty()) return a.empty() ? 1 : -1;
   return fc::compareNatural(a, b);
 }
 
 // ---- pieces -----------------------------------------------------------------------------------
-R panel(const R& r, std::string_view title, uint32_t color, std::string_view sub) {
+R panel(const R& r, std::string_view title, uint32_t color, std::string_view sub, float keep) {
   card(r, 12, col(pal::panel), col(pal::border));
-  const float w = text(r.x + 16, r.y + 10, F_CAPS, acc(color), title);
-  if (!sub.empty()) text(r.x + 16 + w + 9, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, sub, r.w - w - 41));
+  const float w = text(r.x + 16, r.y + 10, F_CAPS, acc(color), fit(F_CAPS, title, r.w - 32 - keep));
+  if (!sub.empty()) text(r.x + 16 + w + 9, r.y + 10, F_SMALL, col(pal::dim), fit(F_SMALL, sub, r.w - w - 41 - keep));
   return {r.x + 16, r.y + 34, r.w - 32, r.h - 46};
 }
 void downUp(float right, float y, double down, double up, int font) {
@@ -135,9 +160,12 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
   }
   static std::string copied;
   static double copiedAt = -1e9;
+  float widest = 0;  // so that all the bars are in line
+  for (const Fact& f : all)
+    if (f.part >= 0) widest = std::max(widest, textW(F_BODY, f.value));
   for (const Fact& f : all) {
     if (f.head && &f != &all[0]) fill({r.x, y + kApart / 2, r.w, 1}, col(pal::border)), y += kApart;
-    const float cy = y + kLine / 2, nw = textC(r.x, cy, f.head ? F_BOLD : F_BODY, col(f.head ? pal::text : pal::dim), fit(f.head ? F_BOLD : F_BODY, f.name, r.w * 0.62f));
+    const float cy = y + kLine / 2, nw = textC(r.x, cy, f.head ? F_BOLD : F_BODY, col(f.head ? pal::text : pal::dim), fit(f.head ? F_BOLD : F_BODY, f.name, r.w * 0.62f - (f.part >= 0 ? 40 : 0)));
     float x1 = r.r();
     if (f.run && f.act) {
       const float bw = buttonW(f.act, B_TOOL) - 6;
@@ -161,7 +189,7 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
         x1 -= 42;
       }
     }
-    const float room = x1 - r.x - nw - 14 - (f.part >= 0 ? 66 : 0) - (f.net ? 15 : 0);
+    const float end = x1, room = x1 - r.x - nw - 14 - (f.part >= 0 ? 66 : 0) - (f.net ? 15 : 0);
     const std::string s = fit(F_BODY, f.value, room);
     const float w = textW(F_BODY, s);
     const R hit{x1 - w - 4, y, w + 8, kLine};
@@ -182,7 +210,7 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
     }
     x1 -= w + 10;
     if (f.net) rfill({x1 - 5, cy - 4, 8, 8}, 2, acc(hueOf(f.net))), x1 -= 15;
-    if (f.part >= 0) bar({x1 - 54, cy - 2.5f, 54, 5}, f.part, f.part > 0.9f ? acc(pal::warn) : acc(pal::cyan));
+    if (f.part >= 0) bar({std::min(x1, std::max(end - widest - 10, r.x + nw + 64)) - 54, cy - 2.5f, 54, 5}, f.part, f.part > 0.9f ? acc(pal::warn) : acc(pal::cyan));
     y += kLine;
   }
   return y;
@@ -299,7 +327,7 @@ Faceplate faceplate(const net::Device& d, float copper, float fiber, float high,
 Plugged plugged(const net::Device& d, int idx) {
   if (d.kind == net::Kind::Gateway)
     for (const net::Wan& w : N->wans)
-      if (w.port == idx) return {w.name, {Page::Device, d.mac}, "", true};
+      if (w.port == idx) return {w.name, {Page::Device, d.mac}, "", true, false, true};
   for (const net::Device& x : N->devices)
     if (x.upMac == d.mac && x.upPort == idx && x.mac != d.mac) return {x.name, {Page::Device, x.mac}, "", true};
   if (const net::Device* up = N->device(d.upMac); up && idx == d.ownPort) return {up->name, {Page::Device, up->mac}, "", true};
@@ -511,7 +539,7 @@ bool Table::head(const R& r) {
     if (!*c.name) continue;
     const R h{xs[i], r.y, xs[i + 1] - xs[i], 24};
     const bool on = sort == static_cast<int>(i), hov = !fixed && hover(h);
-    const std::string s = fit(F_SMALL, std::string(c.name) + (on ? desc ? " \xE2\x96\xBE" : " \xE2\x96\xB4" : ""), h.w - 12);
+    const std::string s = fit(F_SMALL, std::string(c.name) + (on ? desc ? " \xE2\x96\xBE" : " \xE2\x96\xB4" : ""), h.w - (on ? 4 : 12));
     textC(c.align == 2 ? h.r() - 8 : c.align == 1 ? h.cx() : h.x + 8, h.cy(), F_SMALL, col(on || hov ? pal::text2 : pal::dim), s, c.align);
     if (hov) cursor(IDC_HAND);
     if (!fixed && clicked(h)) {
@@ -648,7 +676,7 @@ void happenings(const R& r, Scroll* s, const std::string& key, const std::functi
   popClip();
 }
 View happeningView(const net::Happening& h) {
-  if (h.mac.empty()) return {h.kind == net::Happening::Line && N->gateway() ? Page::Device : Page::Events, N->gateway() ? N->gateway()->mac : ""};
+  if (h.mac.empty()) return {h.kind == net::Happening::Line && N->gateway() ? Page::Device : Page::Logs, N->gateway() ? N->gateway()->mac : ""};
   if (N->device(h.mac)) return {Page::Device, h.mac};
   return {Page::Clients, h.mac};
 }

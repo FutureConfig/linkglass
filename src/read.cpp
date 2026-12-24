@@ -16,10 +16,17 @@ const char* bandShort(Band b) {
   static const char* n[] = {"", "2.4", "5", "6"};
   return n[static_cast<int>(b)];
 }
+Band bandOf(std::string_view r) {
+  return r == "ng" || r == "2g" ? Band::G2 : r == "na" || r == "5g" ? Band::G5 : r == "6e" || r == "6g" ? Band::G6 : Band::None;
+}
 std::string speedName(int mbps) {
   if (mbps <= 0) return "";
   if (mbps < 1000) return fc::fmt("%d Mbps", mbps);
   return mbps % 1000 ? fc::fmt("%.1f Gbps", mbps / 1000.0) : fc::fmt("%d Gbps", mbps / 1000);
+}
+std::string leaseText(double s) {
+  const long long n = static_cast<long long>(s);
+  return n % 86400 == 0 ? fc::plural(n / 86400, "day", "days") : n % 3600 == 0 ? fc::plural(n / 3600, "hour", "hours") : fc::spanOf(s);
 }
 std::string stateName(const Device& d) {
   switch (d.state) {
@@ -155,9 +162,6 @@ double when(Json j) {  // the console writes some times in seconds and some in m
   double t = j.num();
   return t > 1e11 ? t / 1000 : t;
 }
-Band bandOf(std::string_view r) {
-  return r == "ng" || r == "2g" ? Band::G2 : r == "na" || r == "5g" ? Band::G5 : r == "6e" || r == "6g" ? Band::G6 : Band::None;
-}
 
 Media mediaOf(std::string_view m) {
   if (m == "SFP") return Media::Sfp;
@@ -216,7 +220,9 @@ Port port(Json p) {
   o.tagged = tag == "block_all" || fwd == "native" ? Port::NoneOf : tag == "custom" ? Port::Some : Port::All;
   o.excluded = p["excluded_networkconf_ids"].strings();
   o.isolated = p["isolation"].flag();
-  o.stp = p["stp_state"].str();
+  o.stp = p["stp_state"].str(), o.stpRole = p["stp_role"].str(), o.stpCost = p["stp_pathcost"].i();
+  for (Json c : p["stp_state_change_count"]) o.stpChanges += c["change_count"].i();
+  o.anomalies = p["anomalies"].i();
   o.role = p["network_name"].str();
   Json last = p["last_connection"];
   o.seenMac = fc::lower(last["mac"].view());
@@ -244,6 +250,7 @@ Port port(Json p) {
 void radios(Json d, Device& o) {
   for (Json r : d["radio_table"]) {
     Radio a;
+    a.name = r["name"].str();
     a.band = bandOf(r["radio"].view());
     a.channel = r["channel"].i();
     a.width = r["ht"].i();
@@ -327,6 +334,8 @@ Device device(Json d, const Net& n) {
   o.tx = up["tx_bytes-r"].num();
   o.clients = d["num_sta"].i();
   o.experience = d["satisfaction"].i(-1);
+  if (d["stp_priority"]) o.stpPriority = d["stp_priority"].i(-1);
+  o.stpVersion = d["stp_version"].str(), o.stpRoot = fc::lower(d["root_switch"].view());
   o.quickScan = !d["wifi_caps2"].isNum() || (d["wifi_caps2"].i64() & 128) != 0;
   for (Json r : d["scan_radio_table"]) o.scanRadio |= r["radio"].view() == "scan";
   for (Json p : d["port_table"])
@@ -635,8 +644,10 @@ void records(Json data, Net& n) {
 
 void networks(Json data, Net& n) {
   std::vector<Network> all;
+  n.links.clear();
   for (Json w : data) {
     const std::string purpose = w["purpose"].str();
+    n.links[w["_id"].str()] = w["name"].str();
     if (purpose == "wan") {
       sold(n, w["wan_networkgroup"].str("WAN"), w);
       dress(n);
@@ -856,6 +867,32 @@ void forwards(Json data, Net& n) {
     n.forwards.push_back(std::move(o));
   }
   std::stable_sort(n.forwards.begin(), n.forwards.end(), [](const Forward& a, const Forward& b) { return a.upnp < b.upnp; });
+}
+
+void leases(Json data, Net& n) {
+  n.leases.clear();
+  for (Json l : data.isArr() ? data : data["dhcp_lease_info"]) {
+    Lease o;
+    o.mac = fc::lower(l["mac"].view()), o.ip = l["ip"].str(), o.networkId = l["network_id"].str();
+    for (const char* k : {"display_name", "name", "hostname"})
+      if (o.name.empty()) o.name = l[k].str();
+    o.until = when(l["lease_expiration_time"] ? l["lease_expiration_time"] : l["lease_expiry"]);
+    o.fixed = l["use_fixedip"].flag();
+    o.known = l["status"] || l["state"];  // a UniFi device has a state instead
+    o.online = l["status"].view() == "online" || l["state"].view() == "CONNECTED";
+    if (!o.mac.empty() || !o.ip.empty()) n.leases.push_back(std::move(o));
+  }
+}
+void routes(Json data, Net& n) {
+  n.routes.clear();
+  for (Json r : data.isArr() ? data : data["items"]) {
+    Route o;
+    o.to = r["destination"].str(), o.kind = r["origin"].str(), o.table = r["table"].str(), o.note = r["description"].str();
+    if (fc::startsWith(o.note, "WAN_DEFAULT_GATEWAY")) o.note = "Default gateway of the connection";
+    o.distance = r["distance"].i(-1), o.drop = r["type"].view() == "blackhole";
+    for (Json h : r["nexthops"]) o.hops.push_back({h["gateway"].str(), h["interface"].str(), h["in_use"].flag(true), h["weight"].i()});
+    n.routes.push_back(std::move(o));
+  }
 }
 
 void guard(Json data, Net& n) {
