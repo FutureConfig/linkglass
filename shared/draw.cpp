@@ -55,6 +55,19 @@ struct IconEntry {
 std::unordered_map<const char*, IconEntry> g_icons;
 ComPtr<ID2D1LinearGradientBrush> g_grad;
 
+// Direct2D and the rest are part of Windows, so which versions there are depends on the PC. This asks for each version of an
+// interface in turn, the latest first, down to the one the code needs.
+template <class... Newer, class Need, class Make>
+bool newest(ComPtr<Need>& out, Make make) {
+  auto ask = [&]<class T>(T*) {
+    ComPtr<T> got;
+    if (FAILED(make(IID_PPV_ARGS(&got)))) return false;
+    out = got;
+    return true;
+  };
+  return (ask(static_cast<Newer*>(nullptr)) || ... || ask(static_cast<Need*>(nullptr)));
+}
+
 bool emit() { return g_dyn == (g_pass == 1); }
 
 float decode(float c) { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
@@ -102,7 +115,7 @@ void detectHdr() {
   float peak = 80, sdr = 80;
   double hz = 60;
   ComPtr<IDXGIFactory1> f;
-  if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) {
+  if (newest<IDXGIFactory8, IDXGIFactory7, IDXGIFactory6>(f, [](REFIID id, void** p) { return CreateDXGIFactory2(0, id, p); })) {
     long best = -1;
     ComPtr<IDXGIAdapter1> a;
     for (UINT ai = 0; f->EnumAdapters1(ai, &a) == S_OK; ai++, a.Reset()) {
@@ -251,11 +264,17 @@ void dropDevice() {
 }
 
 bool createDevice() {
-  D3D_FEATURE_LEVEL fl;
-  const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, &g_ctx);
-  if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, &g_ctx);
-  if (FAILED(hr)) return false;
+  // Without a list, Direct3D stops at feature level 11.0 whatever the graphics chip can do.
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
+                                      D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_9_3,  D3D_FEATURE_LEVEL_9_2,  D3D_FEATURE_LEVEL_9_1};
+  auto make = [&](D3D_DRIVER_TYPE type) {
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(nullptr, type, nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &g_d3d, nullptr, &g_ctx);
+    if (hr == E_INVALIDARG)  // a Windows that doesn't know one of the levels turns down the whole list
+      hr = D3D11CreateDevice(nullptr, type, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, &g_ctx);
+    return hr;
+  };
+  if (FAILED(make(D3D_DRIVER_TYPE_HARDWARE)) && FAILED(make(D3D_DRIVER_TYPE_WARP))) return false;
   ComPtr<IDXGIDevice1> dxgi;
   ComPtr<IDXGIAdapter> adapter;
   ComPtr<IDXGIFactory2> factory;
@@ -285,19 +304,22 @@ bool createDevice() {
   D3D11_BUFFER_DESC bd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
   if (FAILED(g_d3d->CreateBuffer(&bd, nullptr, &g_params))) return false;
 
-  if (!G.factory && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&G.factory)))) return false;
+  if (!G.factory && !newest<ID2D1Factory8, ID2D1Factory7>(G.factory, [](REFIID id, void** p) { return D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, id, p); })) return false;
   if (FAILED(G.factory->CreateDevice(dxgi.Get(), &g_dev)) || FAILED(g_dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &G.dc)) ||
       FAILED(G.dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &G.brush)))
     return false;
   if (!G.round)
     G.factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &G.round);
   if (!G.dw) {
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(G.dw.GetAddressOf()))) || !createFonts()) return false;
+    auto shared = [](REFIID id, void** p) { return DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, id, reinterpret_cast<IUnknown**>(p)); };
+    if (!newest<IDWriteFactory8, IDWriteFactory7, IDWriteFactory6>(G.dw, shared) || !createFonts()) return false;
   }
   // Smoothed without colour, which suits every panel, OLED ones too. Gamma 2.2 and no contrast is what leaves the letters'
   // coverage alone on a floating-point picture (measured: at 1 or the usual 1.8, light text comes out thin); letters() does the rest.
-  ComPtr<IDWriteRenderingParams> plain;
-  if (SUCCEEDED(G.dw->CreateCustomRenderingParams(2.2f, 0, 0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &plain))) G.dc->SetTextRenderingParams(plain.Get());
+  // The 1 is Windows' usual contrast for greyscale text, as it was when this was measured.
+  ComPtr<IDWriteRenderingParams3> plain;
+  if (SUCCEEDED(G.dw->CreateCustomRenderingParams(2.2f, 0, 1, 0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC, DWRITE_GRID_FIT_MODE_DEFAULT, &plain)))
+    G.dc->SetTextRenderingParams(plain.Get());
   G.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   G.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   return createTargets();
@@ -330,7 +352,8 @@ bool savePng(const std::wstring& path) {
   ComPtr<IWICBitmapEncoder> enc;
   ComPtr<IWICBitmapFrameEncode> fr;
   WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
-  return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && SUCCEEDED(wic->CreateStream(&s)) &&
+  auto make = [](REFIID id, void** p) { return CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, id, p); };
+  return newest<IWICImagingFactory3, IWICImagingFactory2>(wic, make) && SUCCEEDED(wic->CreateStream(&s)) &&
          SUCCEEDED(s->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) && SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
          SUCCEEDED(enc->Initialize(s.Get(), WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && SUCCEEDED(fr->Initialize(nullptr)) &&
          SUCCEEDED(fr->SetSize(d.Width, d.Height)) && SUCCEEDED(fr->SetPixelFormat(&pf)) &&

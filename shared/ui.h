@@ -15,7 +15,7 @@
 #include <d2d1_3.h>
 #include <d3d11_1.h>
 #include <dwrite_3.h>
-#include <dxgi1_6.h>
+#include <dxgi1_7.h>
 #include <wrl/client.h>
 
 namespace ui {
@@ -78,7 +78,7 @@ struct Gfx {
   HWND hwnd = nullptr;
   ComPtr<ID2D1Factory1> factory;
   ComPtr<ID2D1DeviceContext> dc;
-  ComPtr<IDWriteFactory> dw;
+  ComPtr<IDWriteFactory3> dw;
   ComPtr<ID2D1SolidColorBrush> brush;
   ComPtr<ID2D1StrokeStyle> round;
   float scale = 1;     // pixels per DIP
