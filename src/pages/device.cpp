@@ -456,6 +456,20 @@ std::vector<Fact> deviceFacts(const net::Device& d) {
   if (d.uptime > 0 && d.online()) f.push_back({"Uptime", fc::spanOf(d.uptime)});
   return f;
 }
+/** What can be set for it. */
+std::vector<Fact> deviceSettings(const net::Device& d) {
+  using C = net::Change;
+  std::vector<Fact> f;
+  f.push_back({"Name", d.given.empty() ? "None" : d.given, d.given.empty() ? pal::dim : pal::text});
+  f.back().change = C{C::Title, d.mac}, f.back().act = "Rename";
+  if (!d.led.empty()) {  // the console has no such setting for the others
+    f.push_back({"LED", d.led == "on" ? "On" : d.led == "off" ? "Off" : "Site Default"});
+    f.back().act = "Edit", f.back().no = net::barred(*N, C{C::Led, d.mac}), f.back().run = [mac = d.mac] { editLed(mac); };
+  }
+  f.push_back({"Locate", d.locating ? "LED flashing" : "Off", d.locating ? pal::text : pal::dim});
+  f.back().change = C{C::Locate, d.mac, 0, !d.locating};
+  return f;
+}
 std::vector<Fact> lineFacts() {
   std::vector<Fact> f;
   for (const net::Wan& w : N->wans) {
@@ -517,16 +531,28 @@ void speedTests(const R& r) {
   std::vector<net::SpeedTest> s;
   for (const net::SpeedTest& v : N->speeds)
     if (key.empty() || v.wan == key) s.push_back(v);
-  panel(r, "SPEED TESTS", pal::down, s.empty() ? "" : "Last " + std::to_string(std::min<size_t>(s.size(), 60)));
+  panel(r, "SPEED TESTS", pal::down);
+  float x = r.x + 16 + textW(F_CAPS, "SPEED TESTS") + 10;
+  if (N->testing) {
+    Dyn turns;
+    moving(), spinner(x + 6, r.y + 18, 5, acc(pal::cyan));
+    x += 18 + text(x + 18, r.y + 10, F_SMALL, col(pal::dim), "Running");
+  } else {
+    const float w = buttonW("Run Test", B_TOOL) - 6;
+    changeButton({x, r.y + 8, w, 21}, net::speedTest(*N), "Run Test", B_TOOL), x += w;
+  }
+  // The last result is beside that where there is room for it, and otherwise under it.
+  const bool beside = r.r() - x > 226;
   float down = 0;
   if (keys.size() > 1) {
-    const int cur = static_cast<int>(std::find(keys.begin(), keys.end(), key) - keys.begin()), hit = segmented(r.r() - 12 - segmentedW(names), r.y + 36, names, cur);
+    const int cur = static_cast<int>(std::find(keys.begin(), keys.end(), key) - keys.begin()), hit = segmented(beside ? r.r() - 12 - segmentedW(names) : r.x + 12, r.y + 36, names, cur);
     if (hit >= 0) key = keys[hit], dirty(2);
     down = 12;
   }
+  if (!beside && !s.empty()) down = 12, downUp(r.r() - 16, r.y + 34, s.back().down * 125000, s.back().up * 125000, F_BOLD);
   const R g{r.x + 12, r.y + 38 + down, r.w - 24, r.h - 50 - down};
   if (s.empty()) return empty(g, "", "No speed tests yet");
-  downUp(r.r() - 16, r.y + 8, s.back().down * 125000, s.back().up * 125000);
+  if (beside) downUp(r.r() - 16, r.y + 8, s.back().down * 125000, s.back().up * 125000);
   const size_t first = s.size() > 60 ? s.size() - 60 : 0, n = s.size() - first;
   float peak = 1;
   for (size_t i = first; i < s.size(); i++) peak = std::max({peak, static_cast<float>(s[i].down), static_cast<float>(s[i].up)});
@@ -762,6 +788,7 @@ void side(const R& r, const net::Device& d) {
     }
     if (gate)
       if (const std::vector<Fact> f = lineFacts(); !f.empty()) y = factPanel({r.x, y, r.w, 0}, "INTERNET", pal::down, "", f, draw) + kGap;
+    y = factPanel({r.x, y, r.w, 0}, "SETTINGS", pal::orange, "", deviceSettings(d), draw) + kGap;
     y = factPanel({r.x, y, r.w, 0}, "DETAILS", pal::cyan, "", own, draw) + kGap;
     if (ap) y = wifiNames({r.x, y, r.w, 0}, d, draw) + kGap;
     return y;

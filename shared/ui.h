@@ -172,6 +172,11 @@ float lineH(int font);
 std::string fit(int font, std::string_view s, float maxW);
 /** Wrapped text; returns the height used. `leading` is the distance between lines. */
 float para(const R& r, int font, const Color& c, std::string_view s, float leading = 18.f, bool draw = true, bool centred = false);
+/** Where things are in text that para() wraps at `w`: which character is at a point, and where one begins. They count as Windows does, in UTF-16. */
+size_t paraIndex(float w, int font, std::string_view s, float leading, float x, float y);
+Pt paraPoint(float w, int font, std::string_view s, float leading, size_t index);
+/** What some of it covers, a box for each line. */
+std::vector<R> paraRange(float w, int font, std::string_view s, float leading, size_t from, size_t count);
 
 // ---- input ----------------------------------------------------------------------------------
 struct Click {
@@ -255,6 +260,7 @@ struct TextField {
   bool focused = false, password = false;
   double blink = 0;
   float scroll = 0;
+  float goal = -1;  // where the arrow keys stay when they go up and down through several lines
   std::string value() const { return fc::utf8(w); }
   void set(const std::string& s) {
     w = fc::wide(s);
@@ -268,6 +274,8 @@ struct TextField {
 };
 /** Returns true if the text changed. Esc and Enter are left to the caller. */
 bool textField(TextField& f, const R& r, std::string_view placeholder, bool search = false, std::string_view hint = {});
+/** The same for several lines, up to `most` characters. Enter begins another line; with Ctrl it is left to the caller. */
+bool textArea(TextField& f, const R& r, std::string_view placeholder, size_t most = 1000);
 
 struct Scroll {
   float pos = 0, target = 0, max = 0;

@@ -71,7 +71,8 @@ struct Vap {
 
 struct Device {
   std::string id, mac, name, code, model, ip, version, nextVersion;
-  std::string ext;  // its id in the official API; a zone has one too
+  std::string given;  // the name somebody gave it, or empty: then it goes by its model
+  std::string ext;    // its id in the official API; a zone has one too
   Kind kind = Kind::Other;
   int state = 1;  // the console's own number: 1 is connected
   bool upgradable = false;
@@ -99,6 +100,8 @@ struct Device {
   std::vector<Port> ports;
   std::vector<Radio> radios;
   std::vector<Vap> vaps;
+  std::string led;         // its status LED: "on", "off", or "default" for what the site is set to. Empty: it doesn't say
+  bool locating = false;   // the LED flashes, so that somebody can find it
   bool quickScan = true;   // it can measure one band and keep its clients
   bool scanRadio = false;  // it has a radio only for scanning, so that a full scan leaves its Wi-Fi on
   bool online() const { return state == 1 || state == 4 || state == 5; }
@@ -111,6 +114,8 @@ struct Device {
 
 struct Client {
   std::string mac, id, name, host, ip, fixedIp, dns, maker, model, networkId, network, ssid, at;  // at: the device it hangs off
+  std::string note, lock, limit;  // lock: the MAC of the only access point it may use. limit: the id of its speed limit; empty for the default one
+  int64_t type = 0;               // the device type somebody chose for it, by its number in UniFi's catalogue
   bool wired = true, guest = false, online = true, blocked = false;
   bool kept = false;  // it is listed because it is blocked, or was a moment ago, not because it was here in the last day
   int port = 0, vlan = 0, linkMbps = 0;
@@ -128,6 +133,7 @@ struct Client {
 
 struct Wan {
   std::string key, name, ip, isp, type, ifname;  // key: "WAN", "WAN2"
+  std::string country;                           // where its address is registered: "DE"
   bool up = false, active = false;
   int port = 0, speed = 0;
   double down = 0, upl = 0;
@@ -195,10 +201,50 @@ struct Verdict {
   std::string action;  // what the console's own grid says for a pair of zones
   int policies = 0;
 };
+/** A port that the gateway passes on from the internet to somebody inside. */
 struct Forward {
-  std::string name, proto, port, to, toPort, from, wan;
-  bool on = true, upnp = false, log = false;
+  std::string id, name, proto, port, to, toPort;  // proto: "tcp", "udp", "tcp_udp". Ports as the console writes them: "443", "8000-8100"
+  std::string from, wan;                          // from: "any", or the address or subnet that alone gets through. wan: "wan", "wan2", "both"
+  bool on = true, upnp = false, log = false;      // upnp: a program inside has asked for it, and only that can change it
+  bool listed = false;                            // who gets through is on a list of addresses that is kept elsewhere
   double bytes = 0, packets = 0, lease = 0;
+  /** Whether what people set is the same. */
+  bool same(const Forward& o) const { return name == o.name && proto == o.proto && port == o.port && to == o.to && toPort == o.toPort && from == o.from && wan == o.wan && log == o.log && listed == o.listed; }
+};
+/** A name that the gateway's DNS answers for itself, or a domain it asks another server about. */
+struct DnsRecord {
+  enum Type : uint8_t { A, Aaaa, Cname, Mx, Txt, Srv, Forward, Other } type = A;
+  std::string id, domain, value;  // value: an address, another name, or a text
+  std::string service, protocol;  // of an SRV record: "_sip", "_tcp"
+  int ttl = 0, priority = 0, weight = 0, port = 0;
+  bool on = true;
+  bool same(const DnsRecord& o) const { return type == o.type && domain == o.domain && value == o.value && service == o.service && protocol == o.protocol && ttl == o.ttl && priority == o.priority && weight == o.weight && port == o.port; }
+};
+/** How the official API writes one: "A_RECORD", and what it calls the value. */
+struct DnsForm {
+  const char *type, *value;
+};
+DnsForm formOf(DnsRecord::Type t);
+/** "A", "MX", "Forward" */
+const char* typeName(DnsRecord::Type t);
+/** The name it answers for. That of an SRV record has the service before the domain: "_sip._tcp.home.arpa" */
+std::string nameOf(const DnsRecord& r);
+/** Traffic that goes another way than the rest: a policy-based route. */
+struct Detour {
+  std::string id, name, link;  // link: the connection or VPN it goes over, by its id in the settings
+  enum What : uint8_t { All, Domains, Addresses, Regions } what = All;
+  std::vector<std::string> values;             // the domains, addresses or countries it is about
+  std::vector<std::string> clients, networks;  // whose traffic: MACs, and ids
+  bool on = true, everyone = false;
+  bool strict = false;  // the kill switch: without that connection, the traffic is stopped
+  bool same(const Detour& o) const { return name == o.name && link == o.link && what == o.what && values == o.values && clients == o.clients && networks == o.networks && everyone == o.everyone && strict == o.strict; }
+};
+/** How fast a client may be over Wi-Fi. */
+struct SpeedLimit {
+  std::string id, name;
+  int down = -1, up = -1;  // kbit/s. -1: as fast as it can
+  bool builtin = false;    // the default one, which can't be deleted
+  bool none() const { return down < 0 && up < 0; }
 };
 
 struct Lease {  // an address the gateway has given out
@@ -239,14 +285,19 @@ struct Exclusion {
 /** Countries that are blocked as a whole, or the only ones that aren't. */
 struct Regions {
   bool on = false, only = false;  // only: the listed ones are allowed, and all others blocked
-  std::string way;                // "both", "ingress", "egress"
+  std::string way = "both";       // "both", "ingress", "egress"
   std::vector<std::string> codes;
+  bool same(const Regions& o) const { return only == o.only && way == o.way && codes == o.codes; }
 };
 /** Kinds of websites that are blocked for some networks or clients. */
 struct ContentFilter {
   std::string id, name, schedule;
   bool on = true, ads = false;
   std::vector<std::string> networks, clients, categories, blocked, allowed;  // ids, MACs, and domains for the last two
+  std::vector<std::string> safe;  // the search engines that are held to their safe search: "GOOGLE", "YOUTUBE", "BING"
+  bool same(const ContentFilter& o) const {
+    return name == o.name && schedule == o.schedule && networks == o.networks && clients == o.clients && categories == o.categories && blocked == o.blocked && allowed == o.allowed && safe == o.safe;
+  }
 };
 
 struct Neighbour {
@@ -305,7 +356,12 @@ struct Joins {
 
 struct Fact {  // what the console worked out about a client: how to call it, what it is
   std::string name, model, maker, network;
+  int64_t type = 0;  // the device type somebody chose
   double dayBytes = 0;
+};
+struct DeviceType {  // one that UniFi knows and has a picture of
+  int64_t id = 0;
+  std::string name, kind;  // "Samsung Galaxy S8 Plus", "Smartphone"
 };
 
 /** A moment of the whole network. Never changed once it is handed out. */
@@ -327,12 +383,16 @@ struct Net {
   std::vector<Policy> policies;
   std::map<std::pair<std::string, std::string>, Verdict> grid;  // by zone ids, from and to
   std::vector<Forward> forwards;
+  std::vector<DnsRecord> dns;
+  std::vector<Detour> detours;
+  std::vector<SpeedLimit> limits;
   std::vector<Lease> leases;
   std::vector<Route> routes;
   Guard guard;
   std::vector<Exclusion> exclusions;
   Regions regions;
   std::vector<ContentFilter> filters;
+  std::vector<std::string> topics;                         // the kinds of websites those can block, in the console's words
   std::vector<Neighbour> neighbours;                       // heard in the last day
   std::shared_ptr<const std::vector<Neighbour>> around;    // the same for the last 30 days, which is as long as the console keeps them
   std::shared_ptr<const Neighbourhood> hood;               // what this PC remembers about them: see air.h
@@ -340,6 +400,7 @@ struct Net {
   std::vector<Scanning> scanning;
   std::vector<LinePoint> line;  // the last day of the internet line, every five minutes
   std::vector<SpeedTest> speeds;
+  bool testing = false;  // a speed test is running
   std::vector<Alert> alerts;
   Joins joins;
   int health = -1;  // the console's own score, 0 to 100
@@ -349,6 +410,8 @@ struct Net {
   std::map<std::string, Wan> sold;                       // what the settings say about each internet connection, by key
   std::map<std::string, std::string> links;              // the names of everything a route can go over, by the id in the settings
   std::unordered_map<std::string, std::string> models;   // friendly names, by model code
+  std::shared_ptr<const std::vector<DeviceType>> types;  // what a client can be, by name
+  std::string site;                                      // the id of this site in the official API
   std::map<std::string, double> fetched;                 // when each part last came in
   std::map<std::string, std::string> missing;            // parts this console would not give, and why
 
@@ -371,6 +434,11 @@ struct Net {
   const Network* network(const std::string& id) const { return find(networks, networkAt, id); }
   const Wlan* wlan(const std::string& id) const { return find(wlans, wlanAt, id); }
   const Zone* zone(const std::string& id) const { return find(zones, zoneAt, id); }
+  const SpeedLimit* limit(const std::string& id) const {
+    for (const SpeedLimit& l : limits)
+      if (l.id == id || (id.empty() && l.builtin)) return &l;
+    return nullptr;
+  }
   const Policy* policy(const std::string& id) const {
     for (const Policy& p : policies)
       if (!id.empty() && (p.id == id || p.origin == id)) return &p;
@@ -400,6 +468,12 @@ const char* bandShort(Band b);  // "2.4"
 Band bandOf(std::string_view console);  // "ng" and "2g", "na" and "5g", "6e" and "6g"
 std::string speedName(int mbps);  // "2.5 Gbps", "100 Mbps"
 std::string leaseText(double seconds);  // "1 day"
+/** "20 Mbps down, 5 Mbps up"; "No limit" without one. */
+std::string limitText(const SpeedLimit& l);
+/** "DE" in the words of this Windows. */
+std::string countryName(const std::string& code);
+/** What a content filter blocks: "ADVERTISEMENT" as "Ads", "DATING_AND_RELATIONSHIPS" as "Dating and Relationships". */
+std::string topicName(const std::string& category);
 std::string stateName(const Device& d);
 /** What something is called: its name, or failing that what little is known. */
 std::string nameOf(const Client& c);
@@ -428,18 +502,24 @@ void clients(Json data, Net& n);
 void clientFacts(Json data, Net& n);
 void past(Json data, Net& n);     // clients that were here in the last day
 void records(Json data, Net& n);  // what the console keeps about each client it has met
+void limits(Json data, Net& n);
+void types(Json data, Net& n);
 void networks(Json data, Net& n);
 void wlans(Json data, Net& n);
 void zones(Json data, Net& n);
 void grid(Json data, Net& n);
 void policies(Json data, Net& n);
 void forwards(Json data, Net& n);
+void detours(Json data, Net& n);
+void site(Json data, Net& n);
+void dns(Json data, Net& n);
 void leases(Json data, Net& n);
 void routes(Json data, Net& n);
 void guard(Json data, Net& n);
 void exclusions(Json data, Net& n);
 void regions(Json data, Net& n);
 void filters(Json data, Net& n);
+void topics(Json data, Net& n);
 void neighbours(Json data, Net& n);
 void around(Json data, Net& n);
 void scans(Json data, Net& n);

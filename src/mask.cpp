@@ -79,7 +79,7 @@ class Masked : public Source {
   void cancel() override { inner_->cancel(); }
 
   fc::HttpReply get(const std::string& path, int ms) override {
-    return rewritten(inner_->get(unmasked(path), ms), path.find("/models") != std::string::npos || path.find("/dpi/") != std::string::npos ? Same : Change);
+    return rewritten(inner_->get(unmasked(path), ms), path.find("/models") != std::string::npos || path.find("/dpi/") != std::string::npos || path.find("/fingerprint_devices/") != std::string::npos ? Same : Change);
   }
   fc::HttpReply ask(const std::string& path, const std::string& body, int ms) override { return rewritten(inner_->ask(path, unmasked(body), ms), path.ends_with("system-log/count") ? Same : Change); }  // kinds of events, and how many
   /** The names in it would be the stand-ins, so nothing goes through. */
@@ -175,9 +175,9 @@ class Masked : public Source {
   }
 
   std::string word(std::string_view key, std::string_view v) {
-    static const std::unordered_set<std::string_view> names = {"name", "client_name", "device_name", "host_name", "domains", "web_domains", "allow_list", "block_list", "allowed_sites", "blocked_sites", "destination", "zone_name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "connection_network_name", "last_uplink_name", "uplink_device_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "note", "last_1x_identity", "wan_username", "mostCommonIspName", "source_name", "display_property_value", "old_value", "new_value", "collection_key_value", "collection_key_value_reference_name", "old_value_reference_name", "new_value_reference_name"};
+    static const std::unordered_set<std::string_view> names = {"name", "client_name", "device_name", "host_name", "domain", "targetDomain", "mailServerDomain", "serverDomain", "text", "domains", "web_domains", "allow_list", "block_list", "allowed_sites", "blocked_sites", "destination", "zone_name", "hostname", "display_name", "essid", "network_name", "last_connection_network_name", "connection_network_name", "last_uplink_name", "uplink_device_name", "network", "isp_name", "isp_organization", "domain_name", "local_dns_record", "desc", "description", "target", "city", "country_name", "address", "anonymous_id", "serial", "sfp_serial", "note", "last_1x_identity", "wan_username", "mostCommonIspName", "source_name", "display_property_value", "old_value", "new_value", "collection_key_value", "collection_key_value_reference_name", "old_value_reference_name", "new_value_reference_name"};
     if (key == "message") return "";
-    if (key == "region" || key == "regions" || key == "mostFrequentRegion") return region(v);
+    if (key == "region" || key == "regions" || key == "mostFrequentRegion" || key == "country_code") return region(v);
     if (key == "countries") {  // "NL,PT"
       std::string all;
       for (const std::string& c : fc::split(v, ',')) all += (all.empty() ? "" : ",") + region(c);

@@ -6,25 +6,12 @@
 #include <set>
 #include <tuple>
 
-#include "live.h"
 #include "rules.h"
+#include "send.h"
 
 namespace net {
 
-namespace {
-const std::string O = "/proxy/network/integration/v1/", A = "/proxy/network/api/s/default/";
-
-std::string quoted(const std::string& s) { return "\xE2\x80\x9C" + s + "\xE2\x80\x9D"; }
-const Zone* outside(const Net& n) {
-  for (const Zone& z : n.zones)
-    if (z.key == "external") return &z;
-  return nullptr;
-}
-const Zone* zoneOf(const Net& n, const Client& c) {
-  for (const Zone& z : n.zones)
-    if (std::find(z.networks.begin(), z.networks.end(), c.networkId) != z.networks.end()) return &z;
-  return nullptr;
-}
+namespace sending {
 
 void copy(fc::JsonOut& o, std::string_view key, fc::Json v) {
   if (v.isObj()) {
@@ -41,11 +28,10 @@ void copy(fc::JsonOut& o, std::string_view key, fc::Json v) {
     o.raw(key, v.isNum() ? v.str() : !v ? "null" : v.flag() ? "true" : "false");
   }
 }
-/** The same object with "enabled" as wanted, without the parts that only the console writes. */
-std::string enabled(const fc::JsonDoc& d, bool on) {
+std::string enabled(fc::Json was, bool on) {
   fc::JsonOut o;
   o.obj();
-  for (fc::Json c : d.root()) {
+  for (fc::Json c : was) {
     if (c.key() == "enabled") o.b("enabled", on);
     else if (c.key() != "id" && c.key() != "metadata" && c.key() != "index") copy(o, c.key(), c);
   }
@@ -54,7 +40,7 @@ std::string enabled(const fc::JsonDoc& d, bool on) {
 }
 
 /** Whether two values say the same, in whatever order their parts were written. */
-bool same(fc::Json a, fc::Json b) {
+static bool same(fc::Json a, fc::Json b) {
   if (a.isObj() && b.isObj()) {
     for (fc::Json c : a)
       if (!same(c, b[c.key()])) return false;
@@ -78,9 +64,7 @@ bool same(fc::Json a, fc::Json b) {
   if (a.isNum() || b.isNum()) return a.isNum() && b.isNum() && a.num() == b.num();
   return !a.isObj() && !b.isObj() && !a.isArr() && !b.isArr() && a.flag() == b.flag();
 }
-using Matters = std::function<bool(std::string_view name)>;  // whether a setting should have stayed as it was
-/** The settings that differ between two readings of one thing, by name. */
-std::vector<std::string> differences(fc::Json a, fc::Json b, Matters matters) {
+std::vector<std::string> differences(fc::Json a, fc::Json b, const Matters& matters) {
   std::set<std::string> names;
   auto side = [&](fc::Json x, fc::Json y) {
     for (fc::Json c : x)
@@ -90,34 +74,33 @@ std::vector<std::string> differences(fc::Json a, fc::Json b, Matters matters) {
   return {names.begin(), names.end()};
 }
 fc::Json byId(const fc::JsonDoc& d, const std::string& id) {
-  const fc::Json list = d.root();
-  for (fc::Json x : list["data"].isArr() ? list["data"] : list)
+  for (fc::Json x : listIn(d))
     if (x["_id"].view() == id) return x;
   return {};
 }
 
-struct Stop {  // thrown when it can't go on, before anything was sent
-  std::string why;
-};
-struct Wiped {  // some answers hold a password: they are overwritten when they are let go of, whatever the reason
-  void operator()(fc::JsonDoc* d) const { d->wipe(), delete d; }
-};
-using Doc = std::unique_ptr<fc::JsonDoc, Wiped>;
-/** Reads something the change depends on. */
-Doc read(Source& s, const std::string& path) {
+Doc fetch(Source& s, const std::string& path, const std::string& gone) {
   fc::HttpReply r = s.get(path, 15000);
   Doc d(new fc::JsonDoc(std::move(r.body)));
   if (r.ok() && d->ok() && !read::refused(*d)) return d;
   const bool official = fc::startsWith(path, O);
   if (r.status == 401 || r.status == 403) throw Stop{official ? "The API key isn't allowed to use UniFi's official API." : "The API key isn't allowed to read this setting."};
-  if (r.status == 404) throw Stop{official ? "The console doesn't know this item, or doesn't offer the official API." : "The console doesn't know this item."};
+  if (r.status == 404) throw Stop{!gone.empty() ? gone : official ? "The console doesn't know this item, or doesn't offer the official API." : "The console doesn't know this item."};
   if (r.ok()) throw Stop{"The console gave no usable answer."};
   throw Stop{r.status ? fc::fmt("The console returned error %d.", r.status) : (r.error.empty() ? "The console isn't responding" : r.error) + "."};
 }
 /** The undocumented API gives a code when it refuses. What those that come up here mean. */
-std::string meaning(const std::string& code) {
+static std::string meaning(const std::string& code) {
   static constexpr std::pair<std::string_view, const char*> known[] = {{"api.err.UnknownStation", "The client isn't connected."},
-                                                                       {"api.err.IdInvalid", "The console no longer has a record of this client."},
+                                                                       {"api.err.UnknownDevice", "The console doesn't know this device."},
+                                                                       {"api.err.DeviceOffline", "The device is offline."},
+                                                                       {"api.err.IdInvalid", "It is no longer on the console."},
+                                                                       {"api.err.NotFound", "The console doesn't know this command."},
+                                                                       {"api.err.NoPermission", "The API key isn't allowed to do this."},
+                                                                       {"api.err.InvalidPayload", "The console doesn't accept these values."},
+                                                                       {"api.err.InvalidObject", "The console doesn't accept these values."},
+                                                                       {"api.err.InvalidValue", "The console doesn't accept these values."},
+                                                                       {"api.err.ObjectReferredBy", "Something else on the console still uses it."},
                                                                        {"api.err.InvalidTarget", "The access point can't do this scan."},
                                                                        {"api.err.InvalidFixedIP", "This address can't be used as a fixed IP."},
                                                                        {"api.err.FixedIpAlreadyUsedByClient", "Another client has this fixed IP."},
@@ -126,7 +109,6 @@ std::string meaning(const std::string& code) {
     if (code == is) return means;
   return code.empty() ? "" : code + ".";
 }
-/** What a change was answered with, in words. The answer can hold the whole object, a password with it, and isn't kept. */
 Outcome answered(fc::HttpReply r) {
   const Doc d(new fc::JsonDoc(std::move(r.body)));
   const fc::Json meta = d->root()["meta"];
@@ -135,15 +117,15 @@ Outcome answered(fc::HttpReply r) {
   if (r.status == 401 || r.status == 403) return {Outcome::Failed, "The API key isn't allowed to make this change."};
   if (!r.status || r.status >= 500)
     return {Outcome::Unsure, (r.status ? fc::fmt("The console returned error %d", r.status) : std::string("The console didn't confirm the change")) + ". Check whether it was applied before trying again."};
-  std::string say = meta ? meaning(meta["msg"].str()) : d->root()["message"].str();
+  std::string say = meta ? meta["msg"].str() : d->root()["message"].str();
+  if (meta || fc::startsWith(say, "api.err.")) say = meaning(say);
   if (say.size() > 240) say = say.substr(0, say.rfind(' ', 240)) + "\xE2\x80\xA6";
   return {Outcome::Failed, "The console rejected the change" + (r.done() ? "" : fc::fmt(" (error %d)", r.status)) + (say.empty() ? "." : ": " + say)};
 }
-/** After a change was accepted: what else became different, which should be nothing. It has been made by now, whatever comes of looking. */
-std::string sideEffects(Source& s, const std::string& list, const fc::JsonDoc& before, const std::string& id, const std::string& what, Matters matters) {
+std::string sideEffects(Source& s, const std::string& path, const std::string& what, fc::Json before, const std::function<fc::Json(const fc::JsonDoc&)>& find, const Matters& matters) {
   try {
-    const Doc after = read(s, list);
-    const auto v = differences(byId(before, id), byId(*after, id), matters);
+    const Doc after = fetch(s, path);
+    const auto v = differences(before, find(*after), matters);
     return v.empty() ? "" : "Other settings of this " + what + " changed too: " + fc::join(v, ", ") + ".";
   } catch (const Stop&) {
     return "The change was accepted, but the other settings of this " + what + " couldn't be compared.";
@@ -151,13 +133,34 @@ std::string sideEffects(Source& s, const std::string& list, const fc::JsonDoc& b
 }
 
 std::string site(Source& s) {
-  const Doc d = read(s, O + "sites");
+  const Doc d = fetch(s, O + "sites");
   for (fc::Json x : d->root()["data"])
     if (x["internalReference"].view() == "default") return O + "sites/" + x["id"].str() + "/";
   throw Stop{"The console doesn't list its site in the official API."};
 }
 
-const std::string kWlans = A + "rest/wlanconf", kScans = A + "stat/spectrum-scan", kExclusions = A + "get/setting/ips_suppression", kPolicies = "/proxy/network/v2/api/site/default/firewall-policies";
+}  // namespace sending
+
+using namespace sending;
+
+namespace {
+/** The same for one of a list, by its id. */
+std::string sideEffects(Source& s, const std::string& list, const fc::JsonDoc& before, const std::string& id, const std::string& what, const Matters& matters) {
+  return sending::sideEffects(s, list, what, byId(before, id), [&](const fc::JsonDoc& d) { return byId(d, id); }, matters);
+}
+
+const Zone* outside(const Net& n) {
+  for (const Zone& z : n.zones)
+    if (z.key == "external") return &z;
+  return nullptr;
+}
+const Zone* zoneOf(const Net& n, const Client& c) {
+  for (const Zone& z : n.zones)
+    if (std::find(z.networks.begin(), z.networks.end(), c.networkId) != z.networks.end()) return &z;
+  return nullptr;
+}
+
+const std::string kWlans = A + "rest/wlanconf", kScans = A + "stat/spectrum-scan", kExclusions = A + "get/setting/ips_suppression", kPolicies = V + "firewall-policies", kLimits = A + "rest/usergroup";
 
 /** What is known, with the policies as they are now. */
 Net with(const Net& n, const fc::JsonDoc& policies) {
@@ -181,15 +184,15 @@ struct Found {
  * several share those. All of it is read afresh, and if the policy isn't what the person was shown, nothing is done.
  */
 Found find(Source& s, const std::string& at, const Net& n, const Policy& p) {
-  Found f{read(s, kPolicies)};
+  Found f{fetch(s, kPolicies)};
   const Net fresh = with(n, *f.list);
   const Policy* q = fresh.policy(p.id);
   if (!q) throw Stop{"The policy is no longer on the console."};
-  if (!alike(*q, p)) throw Stop{"The policy has been changed on the console in the meantime. Check it and try again."};
+  if (!alike(*q, p)) throw Stop{changedSince("The policy")};
   const Zone *a = n.zone(p.from.zoneId), *b = n.zone(p.to.zoneId);
   std::vector<std::pair<std::string, int>> hits;  // id and place
   for (int from = 0; a && b;) {
-    const Doc d = read(s, at + "firewall/policies?limit=200&offset=" + std::to_string(from));
+    const Doc d = fetch(s, at + "firewall/policies?limit=200&offset=" + std::to_string(from));
     const fc::Json list = d->root()["data"];
     for (fc::Json x : list)
       if (x["name"].view() == p.name && x["source"]["zoneId"].view() == a->ext && x["destination"]["zoneId"].view() == b->ext) hits.push_back({x["id"].str(), x["index"].i(-1)});
@@ -201,12 +204,12 @@ Found find(Source& s, const std::string& at, const Net& n, const Policy& p) {
     throw Stop{"This policy can't be identified in the official API."};
   if (hits.size() > 1) {
     // A place only says which one it is as long as nobody moves them between the two readings.
-    if (byId(*read(s, kPolicies), p.id)["index"].i(-1) != q->index) throw Stop{"The policies are being changed on the console right now. Try again."};
+    if (byId(*fetch(s, kPolicies), p.id)["index"].i(-1) != q->index) throw Stop{"The policies are being changed on the console right now. Try again."};
     std::erase_if(hits, [&](const auto& h) { return h.second != q->index; });
   }
   if (hits.size() != 1) throw Stop{"This policy can't be identified in the official API."};
   f.id = hits[0].first;
-  f.one = read(s, at + "firewall/policies/" + f.id);
+  f.one = fetch(s, at + "firewall/policies/" + f.id);
   const fc::Json o = f.one->root();
   if (o["name"].view() != p.name || o["action"]["type"].view() != q->action || o["enabled"].flag() != q->on) throw Stop{"This policy can't be identified in the official API."};
   return f;
@@ -217,7 +220,7 @@ Outcome toggle(Source& s, const std::string& at, const Net& n, const Policy& p, 
   const Found f = find(s, at, n, p);
   id = f.id;
   if (f.one->root()["enabled"].flag() == on) return {Outcome::Already, ""};
-  Outcome o = answered(s.send(fc::HttpsWriter::Put, at + "firewall/policies/" + id, enabled(*f.one, on)));
+  Outcome o = answered(s.send(fc::HttpsWriter::Put, at + "firewall/policies/" + id, enabled(f.one->root(), on)));
   if (o.how == Outcome::Done) o.text = sideEffects(s, kPolicies, *f.list, p.id, "policy", [](std::string_view k) { return k != "enabled" && k != "hits" && k != "last_hit" && k != "index"; });
   return o;
 }
@@ -233,7 +236,7 @@ Outcome first(Source& s, const std::string& at, const Net& n, const Policy& like
   const std::string path = at + "firewall/policies/ordering?sourceFirewallZoneId=" + n.zone(like.from.zoneId)->ext + "&destinationFirewallZoneId=" + n.zone(like.to.zoneId)->ext;
   try {
     for (bool sent = false;; sent = true) {
-      const Doc d = read(s, path);
+      const Doc d = fetch(s, path);
       const fc::Json now = d->root()["orderedFirewallPolicyIds"];
       if (now["beforeSystemDefined"][size_t{0}].view() == id) return {sent ? Outcome::Done : Outcome::Already, "", true};
       if (sent) return {Outcome::Failed, late};  // whatever the answer was, this second look tells what came of it
@@ -388,11 +391,30 @@ bool untouched(const Policy& p, const std::string& mac) {
 
 /** What people set for a client. The rest of its record is what the console has noticed, and changes all the time. */
 bool setting(std::string_view name) {
-  static const std::set<std::string_view> all = {"name", "note", "blocked", "use_fixedip", "fixed_ip", "local_dns_record", "local_dns_record_enabled", "fixed_ap_enabled", "fixed_ap_mac", "virtual_network_override_enabled", "virtual_network_override_id", "usergroup_id"};
+  static const std::set<std::string_view> all = {"name", "note", "blocked", "use_fixedip", "fixed_ip", "local_dns_record", "local_dns_record_enabled", "fixed_ap_enabled", "fixed_ap_mac", "virtual_network_override_enabled", "virtual_network_override_id", "usergroup_id", "fingerprint_override", "dev_id_override"};
   return all.count(name) != 0;
 }
-/** Somebody else was quicker. */
-std::string changedSince(const Change& c) { return std::string(c.kind == Change::Name ? "The name" : "The fixed IP") + " has been changed on the console in the meantime. Check it and try again."; }
+/** The same for a device. */
+bool deviceSetting(std::string_view name) {
+  static const std::set<std::string_view> all = {"name", "led_override", "led_override_color", "led_override_color_brightness", "port_overrides", "config_network", "mgmt_network_id", "disabled", "stp_priority", "stp_version", "jumboframe_enabled", "flowctrl_enabled", "snmp_contact", "snmp_location", "outdoor_mode_override", "lcm_brightness", "lcm_brightness_override", "lcm_night_mode_enabled"};
+  return all.count(name) != 0;
+}
+/** What is set by a change of one thing, in the middle of a sentence. */
+const char* settingOf(Change::Kind k) {
+  switch (k) {
+    case Change::Led: return "LED setting";
+    case Change::Address: return "fixed IP";
+    case Change::Note: return "note";
+    case Change::Host: return "local DNS name";
+    case Change::Limit: return "speed limit";
+    case Change::Lock: return "access point";
+    case Change::Type: return "device type";
+    default: return "name";
+  }
+}
+std::string changedSince(const Change& c) { return sending::changedSince(std::string("The ") + settingOf(c.kind)); }
+/** What it should be then, in the form of present(). */
+std::string wanted(const Change& c) { return c.kind == Change::Limit ? c.limit->id : c.kind == Change::Type ? c.type ? std::to_string(c.type) : "" : c.text; }
 /** The client the console runs on, where that is no gateway but a Cloud Key or a computer. Or null. */
 const Client* consoleOn(const Net& n) {
   for (const Client& c : n.clients)
@@ -401,10 +423,15 @@ const Client* consoleOn(const Net& n) {
 }
 /** The network a client is on, or was last: only an address in it is of any use to it. */
 const Network* homeOf(const Net& n, const Client& k) { return n.network(k.networkId); }
+/** A client that is listed, or one the console only has on record. */
+const Client* known(const Net& n, const std::string& mac) {
+  const Client* c = n.client(mac);
+  return c ? c : n.record(mac);
+}
 
 /** A Wi-Fi network. The undocumented API changes only what it is given, and the network's password stays where it is. */
 Outcome forWifi(Source& s, const Net& n, const Change& c) {
-  const Doc before = read(s, kWlans);
+  const Doc before = fetch(s, kWlans);
   const fc::Json was = byId(*before, c.id);
   if (!was) throw Stop{"The Wi-Fi network is no longer on the console."};
   if (was["name"].view() != n.wlan(c.id)->name) throw Stop{"The Wi-Fi network has been renamed on the console in the meantime. Check it and try again."};
@@ -418,7 +445,7 @@ Outcome forWifi(Source& s, const Net& n, const Change& c) {
 Outcome forScan(Source& s, const Net& n, const Change& c) {
   const Device& d = *n.device(c.id);
   Net fresh = n;  // somebody else may have started one
-  read::scans(read(s, kScans)->root()["data"], fresh);
+  read::scans(fetch(s, kScans)->root()["data"], fresh);
   if (scanningOf(fresh, d.mac)) return {Outcome::Already, ""};
   fc::JsonOut b;
   b.obj().s("cmd", c.kind == Change::FullScan ? "spectrum-scan" : "quick-scan").s("mac", d.mac);
@@ -499,7 +526,7 @@ constexpr const char* kSuppressed = "This signature is already suppressed for al
 Outcome forExclusion(Source& s, const Change& c) {
   const Exclusion& e = *c.exclusion;
   auto lists = [](const Doc& d) { return d->root()["data"][size_t{0}]; };
-  const Doc before = read(s, kExclusions);
+  const Doc before = fetch(s, kExclusions);
   if (!lists(before)["whitelist"].isArr() && !lists(before)["alerts"].isArr()) throw Stop{"The console gave no usable answer."};
   Net was, is;
   read::exclusions(before->root()["data"], was);
@@ -511,7 +538,7 @@ Outcome forExclusion(Source& s, const Change& c) {
     return std::all_of(a.exclusions.begin(), a.exclusions.end(), [&](const Exclusion& x) { return x.same(e) || (e.value.empty() && x.signature == e.signature && x.gid == e.gid) || listed(b.exclusions, x); });
   };
   try {
-    read::exclusions(read(s, kExclusions)->root()["data"], is);
+    read::exclusions(fetch(s, kExclusions)->root()["data"], is);
     if (!kept(was, is) || !kept(is, was)) o.text = "Other exclusions changed too.";
   } catch (const Stop&) {
     o.text = "The change was accepted, but the other exclusions couldn't be compared.";
@@ -519,36 +546,139 @@ Outcome forExclusion(Source& s, const Change& c) {
   return o;
 }
 
-/** The four about a client. The console keeps a record of each, and three of them change it. */
+/** Flashes the LED of a device, or changes its name or what the LED does. The undocumented API changes only what it is given. */
+Outcome forDevice(Source& s, const Net& n, const Change& c) {
+  using W = fc::HttpsWriter;
+  const Device& d = *n.device(c.id);
+  fc::JsonOut b;
+  b.obj();
+  if (c.kind == Change::Locate) return answered(s.send(W::Post, A + "cmd/devmgr", b.s("cmd", c.on ? "set-locate" : "unset-locate").s("mac", d.mac).end().text()));
+  const std::string path = A + "stat/device/" + d.mac;
+  const Doc before = fetch(s, path);
+  const fc::Json was = byId(*before, d.id);
+  if (fc::lower(was["mac"].view()) != d.mac) throw Stop{"The device is no longer on the console."};
+  const bool title = c.kind == Change::Title;
+  const std::string now = title ? was["name"].str() : was["led_override"].str("default");
+  if (now == c.text) return {Outcome::Already, ""};
+  if (now != c.was.value_or(present(n, c))) throw Stop{changedSince(c)};
+  Outcome o = answered(s.send(W::Put, A + "rest/device/" + d.id, b.s(title ? "name" : "led_override", c.text).end().text()));
+  if (o.how == Outcome::Done) o.text = sideEffects(s, path, *before, d.id, "device", [&](std::string_view x) { return deviceSetting(x) && x != (title ? "name" : "led_override"); });
+  return o;
+}
+
+/** Older consoles have a path of its own for it. It is only tried when the other was refused, so that no more than one test starts. */
+Outcome forSpeedTest(Source& s, const Net& n, const Change& c) {
+  using W = fc::HttpsWriter;
+  Net fresh = n;
+  read::gateway(fetch(s, A + "stat/device/" + c.id)->root()["data"], fresh);
+  if (fresh.testing) return {Outcome::Already, ""};
+  const fc::HttpReply r = s.send(W::Post, A + "cmd/devmgr", fc::JsonOut().obj().s("cmd", "speedtest").s("mac", c.id).end().text());
+  const bool refused = r.sent && (r.status == 400 || r.status == 404 || r.status == 405 || (r.done() && read::refused(fc::JsonDoc(r.body))));
+  return answered(refused ? s.send(W::Post, A + "cmd/devmgr/speedtest", "{}") : r);
+}
+
+/** The id of the speed limit to give to a client: the chosen one, one with the same speeds, or a new one. `made` is the name of that. */
+std::string limitFor(Source& s, const SpeedLimit& l, std::string& made, Outcome& o) {
+  Net all;
+  read::limits(fetch(s, kLimits)->root()["data"], all);
+  auto fits = [&](const Net& in) -> std::string {
+    for (const SpeedLimit& x : in.limits)
+      if (l.id.empty() ? !x.builtin && x.down == l.down && x.up == l.up : x.id == l.id) return x.id;
+    return "";
+  };
+  if (l.id.empty() && l.none()) return "";
+  std::string id = fits(all);
+  if (id.empty() && !l.id.empty()) throw Stop{"The speed limit is no longer on the console."};
+  if (!id.empty()) return id;
+  o = answered(s.send(fc::HttpsWriter::Post, kLimits, fc::JsonOut().obj().s("name", limitText(l)).n("qos_rate_max_down", l.down).n("qos_rate_max_up", l.up).end().text()));
+  if (o.how != Outcome::Done) return "";
+  made = limitText(l);
+  try {
+    read::limits(fetch(s, kLimits)->root()["data"], all);
+    id = fits(all);
+  } catch (const Stop&) {
+  }
+  if (id.empty()) o = {Outcome::Failed, "The speed limit was created, but the console doesn't list it yet. Try again."};
+  return id;
+}
+
+/** Those about a client. The console keeps a record of each, and most of them change it. */
 Outcome forClient(Source& s, const Net& n, const Change& c) {
   using W = fc::HttpsWriter;
   const Client& k = *n.record(c.id);
   fc::JsonOut b;
   b.obj();
-  if (c.kind == Change::Reconnect) return answered(s.send(W::Post, A + "cmd/stamgr", b.s("cmd", "kick-sta").s("mac", k.mac).end().text()));
+  auto manage = [&](const char* cmd) { return answered(s.send(W::Post, A + "cmd/stamgr", b.s("cmd", cmd).s("mac", k.mac).end().text())); };
+  if (c.kind == Change::Reconnect) return manage("kick-sta");
   const std::string path = A + "rest/user/" + k.id;
-  const Doc before = read(s, path);
-  const fc::Json was = byId(*before, k.id);
-  if (fc::lower(was["mac"].view()) != k.mac) throw Stop{"The console lists another client under this ID."};
-  Outcome o;
-  if (c.kind == Change::Access) {
-    if (was["blocked"].flag() == !c.on) return {Outcome::Already, ""};
-    o = answered(s.send(W::Post, A + "cmd/stamgr", b.s("cmd", c.on ? "unblock-sta" : "block-sta").s("mac", k.mac).end().text()));
-  } else {
-    const std::string now = c.kind == Change::Name ? was["name"].str() : was["use_fixedip"].flag() ? was["fixed_ip"].str() : "";
-    if (now == c.text) return {Outcome::Already, ""};
-    if (now != c.was.value_or(present(n, c))) throw Stop{changedSince(c)};
-    if (c.kind == Change::Name && c.text.empty()) b.s("name", "");
-    else if (c.kind == Change::Name) b.s("name", c.text).b("noted", true);  // as UniFi marks a record that somebody has written in
-    else if (c.text.empty()) b.b("use_fixedip", false);
-    else b.b("use_fixedip", true).s("fixed_ip", c.text).s("network_id", homeOf(n, *n.client(c.id))->id);
-    o = answered(s.send(W::Put, path, b.end().text()));
+  const Doc before = fetch(s, path);
+  if (fc::lower(byId(*before, k.id)["mac"].view()) != k.mac) throw Stop{"The console lists another client under this ID."};
+  Net now;
+  now.limits = n.limits;
+  read::records(before->root()["data"], now);
+  const Client* is = now.record(k.mac);
+  if (!is) throw Stop{"The console gave no usable answer."};
+  if (c.kind == Change::Forget) {
+    if (is->blocked) throw Stop{"This client is blocked. Unblock it first."};
+    return answered(s.send(W::Post, A + "cmd/stamgr", b.s("cmd", "forget-sta").arr("macs").s({}, k.mac).end().end().text()));
   }
-  if (o.how != Outcome::Done) return o;
-  o.text = sideEffects(s, path, *before, k.id, "client", [&](std::string_view x) {
-    const bool own = c.kind == Change::Access ? x == "blocked" : c.kind == Change::Name ? x == "name" : x == "use_fixedip" || x == "fixed_ip";
-    return setting(x) && !own;
-  });
+  Outcome o;
+  std::string made;  // a speed limit that was created on the way
+  if (c.kind == Change::Access) {
+    if (is->blocked == !c.on) return {Outcome::Already, ""};
+    o = manage(c.on ? "unblock-sta" : "block-sta");
+  } else {
+    const std::string then = present(now, c);
+    if (then == wanted(c) && (c.kind != Change::Limit || !c.limit->id.empty() || c.limit->none())) return {Outcome::Already, ""};
+    if (then != c.was.value_or(present(n, c))) throw Stop{changedSince(c)};
+    const bool none = c.text.empty();
+    switch (c.kind) {
+      case Change::Name:
+      case Change::Note:
+        b.s(c.kind == Change::Name ? "name" : "note", c.text);
+        if (!none) b.b("noted", true);  // as UniFi marks a record that somebody has written in
+        break;
+      case Change::Address:
+        b.b("use_fixedip", !none);
+        if (!none) b.s("fixed_ip", c.text).s("network_id", homeOf(n, *known(n, c.id))->id);
+        break;
+      case Change::Host:
+        if (!none && is->fixedIp.empty()) throw Stop{"A local DNS name needs a fixed IP. Set one first."};
+        b.b("local_dns_record_enabled", !none).s("local_dns_record", c.text);
+        break;
+      case Change::Lock:
+        b.b("fixed_ap_enabled", !none);
+        if (!none) b.s("fixed_ap_mac", c.text);
+        break;
+      case Change::Limit: {
+        const std::string id = limitFor(s, *c.limit, made, o);
+        if (o.how != Outcome::Done && !o.text.empty()) return o;
+        if (id == then) return {Outcome::Already, ""};
+        b.s("usergroup_id", id);
+        break;
+      }
+      case Change::Type:
+        if (c.type) b.s("mac", k.mac).n("dev_id_override", static_cast<double>(c.type)).s("search_query", "");
+        break;
+      default: throw Stop{"Unknown change."};
+    }
+    b.end();
+    if (c.kind != Change::Type) o = answered(s.send(W::Put, path, b.text()));
+    else o = answered(s.send(c.type ? W::Put : W::Delete, V + "station/" + k.mac + "/fingerprint_override", c.type ? b.text() : ""));
+  }
+  if (o.how != Outcome::Done) {
+    if (!made.empty()) o.text += " The speed limit " + quoted(made) + " was created, and can be selected now.";
+    return o;
+  }
+  static const std::map<Change::Kind, std::set<std::string_view>> own = {{Change::Access, {"blocked"}},
+                                                                        {Change::Name, {"name"}},
+                                                                        {Change::Address, {"use_fixedip", "fixed_ip"}},
+                                                                        {Change::Note, {"note"}},
+                                                                        {Change::Host, {"local_dns_record", "local_dns_record_enabled"}},
+                                                                        {Change::Limit, {"usergroup_id"}},
+                                                                        {Change::Lock, {"fixed_ap_enabled", "fixed_ap_mac"}},
+                                                                        {Change::Type, {"fingerprint_override", "dev_id_override"}}};
+  o.text = sideEffects(s, path, *before, k.id, "client", [&](std::string_view x) { return setting(x) && !own.at(c.kind).count(x); });
   return o;
 }
 
@@ -557,14 +687,17 @@ Outcome tried(Source& s, const Net& n, const Change& c) {
   if (c.kind == Change::Wifi) return forWifi(s, n, c);
   if (scans(c)) return forScan(s, n, c);
   if (c.kind == Change::Exclude) return forExclusion(s, c);
-  if (c.kind >= Change::Reconnect) return forClient(s, n, c);
+  if (c.kind == Change::Locate || c.kind == Change::Led || c.kind == Change::Title) return forDevice(s, n, c);
+  if (c.kind == Change::SpeedTest) return forSpeedTest(s, n, c);
+  if (aboutItem(c)) return items::send(s, n, c);
+  if (aboutRecord(c)) return forClient(s, n, c);
   const std::string at = site(s);
   switch (c.kind) {
     case Change::Restart:
     case Change::PowerCycle: {
       const Device* d = n.device(c.id);
       const std::string dev = at + "devices/" + d->ext;
-      if (fc::lower(read(s, dev)->root()["macAddress"].str()) != d->mac) throw Stop{"The console's official API lists another device under this ID."};
+      if (fc::lower(fetch(s, dev)->root()["macAddress"].str()) != d->mac) throw Stop{"The console's official API lists another device under this ID."};
       if (c.kind == Change::Restart) return answered(s.send(W::Post, dev + "/actions", R"({"action":"RESTART"})"));
       return answered(s.send(W::Post, dev + "/interfaces/ports/" + std::to_string(c.port) + "/actions", R"({"action":"POWER_CYCLE"})"));
     }
@@ -582,7 +715,7 @@ Outcome tried(Source& s, const Net& n, const Change& c) {
     // The console may already have a policy that isn't known here yet, from a try whose answer got lost. Or one that
     // somebody disabled, or put another in front of that decides otherwise. That one is used, and no second is made.
     case Change::Create: {
-      const Net now = with(n, *read(s, kPolicies));
+      const Net now = with(n, *fetch(s, kPolicies));
       if (const net::Policy* p = twinOf(now, *c.rule)) return revive(s, at, now, *p);
       if (namesakeOf(now, *c.rule)) throw Stop{kTaken};
       return create(s, at, n, *c.rule);
@@ -591,7 +724,7 @@ Outcome tried(Source& s, const Net& n, const Change& c) {
     case Change::Internet: {
       const Client* k = n.client(c.id);
       if (c.on) return answered(s.send(W::Delete, at + "firewall/policies/" + find(s, at, n, *blockOf(n, c.id)).id, ""));
-      const Net now = with(n, *read(s, kPolicies));
+      const Net now = with(n, *fetch(s, kPolicies));
       const net::Policy* p = blockOf(now, c.id);
       if (p && !untouched(*p, k->mac)) throw Stop{kEdited};
       return p ? revive(s, at, now, *p) : create(s, at, n, withoutInternet(n, *k));
@@ -616,7 +749,7 @@ Outcome apply(Source& s, const Net& n, const Change& c) {
       no = e.why;
     }
   }
-  return {Outcome::Failed, no + (scans(c) ? " No scan was started." : " Nothing was changed.")};
+  return {Outcome::Failed, no + (scans(c) ? " No scan was started." : c.kind == Change::SpeedTest ? " No speed test was started." : " Nothing was changed.")};
 }
 Outcome finish(Source& s, const Net& n, const Change& c) {
   const Policy* p = c.kind == Change::Internet && !c.on ? blockOf(n, c.id) : c.kind == Change::Create ? twinOf(n, *c.rule) : nullptr;
@@ -719,6 +852,35 @@ Change scan(const Net& n, const std::string& ap, Band band) {
   return c;
 }
 
+Change speedTest(const Net& n) {
+  const Device* g = n.gateway();
+  Change c{Change::SpeedTest, g ? g->mac : ""};
+  for (const SpeedTest& t : n.speeds) c.since = std::max(c.since, t.t);
+  return c;
+}
+static std::string idOf(const Item& i) {
+  return std::visit([](const auto& x) -> std::string {
+    if constexpr (std::is_same_v<std::decay_t<decltype(x)>, Regions>) return "";
+    else return x.id;
+  }, i);
+}
+static Change withItem(Change::Kind kind, const Item& i) {
+  Change c{kind, idOf(i)};
+  c.item = std::make_shared<const Item>(i);
+  return c;
+}
+Change switching(const Item& i, bool on) {
+  Change c = withItem(Change::Switch, i);
+  c.on = on;
+  return c;
+}
+Change saving(const Item& i, const Item* old) {
+  Change c = withItem(Change::Save, i);
+  if (old) c.old = std::make_shared<const Item>(*old);
+  return c;
+}
+Change deleting(const Item& i) { return withItem(Change::Delete, i); }
+
 bool cutsOff(const Net& n, const Change& c, const std::string& mac) {
   const Client* k = n.client(mac);
   if (!k || !k->online) return false;
@@ -739,11 +901,39 @@ bool cutsOff(const Net& n, const Change& c, const std::string& mac) {
   if (c.kind == Change::Wifi) return !c.on && !k->wired && n.wlan(c.id) && k->ssid == n.wlan(c.id)->name;
   if (c.kind == Change::Internet || c.kind == Change::Access) return !c.on && c.id == mac;
   if (c.kind == Change::Reconnect) return c.id == mac;
+  if (c.kind == Change::Lock) return c.id == mac && !c.text.empty() && k->at != c.text;
   if (c.kind != Change::PowerCycle) return false;
   if (k->at == c.id && k->port == c.port) return true;
   for (const Device& d : n.devices)
     if (d.upMac == c.id && d.upPort == c.port && behind(d.mac)) return true;
   return false;
+}
+std::vector<std::string> parts(const Change& c) {
+  if (scans(c)) return {"scans"};
+  if (aboutItem(c)) return items::parts(c);
+  if (aboutRecord(c)) {
+    std::vector<std::string> v = {"records", "clients", "facts", "past"};
+    if (c.kind == Change::Limit) v.push_back("limits");
+    return v;
+  }
+  switch (c.kind) {
+    case Change::Wifi: return {"wlans", "clients"};
+    case Change::Exclude: return {"exclusions"};
+    case Change::SpeedTest: return {"gateway", "speeds"};
+    case Change::Policy:
+    case Change::Logging:
+    case Change::Reporting:
+    case Change::Create:
+    case Change::Remove:
+    case Change::Internet: return {"policies", "grid"};
+    default: return {"devices"};
+  }
+}
+std::string unseen(const Net& n, const Change& c) {
+  if (scans(c)) return "The console accepted the command, but the access point hasn't started scanning.";
+  if (c.kind == Change::SpeedTest) return "The console accepted the command, but no speed test has started.";
+  if (aboutItem(c) && items::astray(n, c)) return "The console accepted the change, but reports other values than these. Check it.";
+  return "The console accepted the change but still reports the previous setting.";
 }
 bool shows(const Net& n, const Change& c) {
   switch (c.kind) {
@@ -767,7 +957,24 @@ bool shows(const Net& n, const Change& c) {
     case Change::Internet: return (!blockOf(n, c.id) || !blockOf(n, c.id)->on) == c.on;
     case Change::Access: return n.record(c.id) && n.record(c.id)->blocked == !c.on;
     case Change::Name:
-    case Change::Address: return n.record(c.id) && present(n, c) == c.text;
+    case Change::Address:
+    case Change::Note:
+    case Change::Host:
+    case Change::Lock: return n.record(c.id) && present(n, c) == c.text;
+    case Change::Type: return n.record(c.id) && present(n, c) == wanted(c);
+    case Change::Limit: {
+      if (!n.record(c.id) || !c.limit->id.empty() || c.limit->none()) return n.record(c.id) && present(n, c) == c.limit->id;
+      const SpeedLimit* l = n.limit(present(n, c));
+      return l && !l->builtin && l->down == c.limit->down && l->up == c.limit->up;
+    }
+    case Change::Forget: return n.known && !n.record(c.id);
+    case Change::Locate: return n.device(c.id) && n.device(c.id)->locating == c.on;
+    case Change::Led:
+    case Change::Title: return n.device(c.id) && present(n, c) == c.text;
+    case Change::SpeedTest: return n.testing || speedTest(n).since > c.since;
+    case Change::Switch:
+    case Change::Save:
+    case Change::Delete: return items::shows(n, c);
     default: return true;  // nothing to see but the device going away and coming back
   }
 }
@@ -809,7 +1016,22 @@ std::string overruled(const Net& n, const Change& c) {
 }
 
 std::string barred(const Net& n, const Change& c) {
+  if (aboutItem(c)) return items::barred(n, c);
   switch (c.kind) {
+    case Change::Locate:
+    case Change::Led:
+    case Change::Title: {
+      const Device* d = n.device(c.id);
+      if (!d || d->id.empty()) return "The device is no longer listed.";
+      if (c.kind != Change::Title && !d->online()) return "The device is offline.";
+      if (c.kind == Change::Led && d->led.empty()) return "The LED of this device can't be changed.";
+      return c.was && *c.was != present(n, c) ? changedSince(c) : "";
+    }
+    case Change::SpeedTest: {
+      const Device* g = n.device(c.id);
+      if (!g || g->kind != Kind::Gateway) return "This network has no UniFi gateway.";
+      return !g->online() ? "The gateway is offline." : n.testing ? "A speed test is already running." : "";
+    }
     case Change::Restart:
     case Change::PowerCycle: {
       const Device* d = n.device(c.id);
@@ -886,27 +1108,67 @@ std::string barred(const Net& n, const Change& c) {
       if (a->ext.empty() || b->ext.empty()) return "This console doesn't offer the official API for firewall zones.";
       return p && decides(n, *p, c.id) ? "Internet access is already blocked." : "";
     }
-    case Change::Reconnect:
-    case Change::Access:
-    case Change::Name:
+    default: break;
+  }
+  if (!aboutRecord(c)) return "Unknown change.";
+  const Client *k = known(n, c.id), *r = n.record(c.id);
+  if (!k) return "The client is no longer listed.";
+  if (!r) return n.missing.count("records") ? "This console doesn't give access to its client settings." : n.told("records") ? "The console has no settings for this client." : "Loading client settings.";
+  if (c.was && *c.was != present(n, c)) return changedSince(c);
+  const bool has = !present(n, c).empty();
+  switch (c.kind) {
+    case Change::Reconnect: return k->wired ? "Only wireless clients can be reconnected." : k->online ? "" : "The client is offline.";
+    case Change::Access: return k->blocked != c.on ? c.on ? "This client isn't blocked." : "This client is already blocked." : !c.on && k == consoleOn(n) ? "The console runs on this client. Blocking it would cut the console off." : "";
     case Change::Address: {
-      const Client* k = n.client(c.id);
-      if (!k) return "The client is no longer listed.";
-      if (!n.record(c.id)) return n.missing.count("records") ? "This console doesn't give access to its client settings." : n.told("records") ? "The console has no settings for this client." : "Loading client settings.";
-      if (c.kind == Change::Reconnect) return k->wired ? "Only wireless clients can be reconnected." : k->online ? "" : "The client is offline.";
-      if (c.kind == Change::Access) return k->blocked != c.on ? c.on ? "This client isn't blocked." : "This client is already blocked." : !c.on && k == consoleOn(n) ? "The console runs on this client. Blocking it would cut the console off." : "";
-      if (c.was && *c.was != present(n, c)) return changedSince(c);
-      if (c.kind == Change::Name || !present(n, c).empty()) return "";
+      if (has) return "";
       const Network* w = homeOf(n, *k);
       return !w ? "The network of this client is unknown." : !w->dhcp ? "Fixed IPs need the DHCP server of " + w->name + ", which is off." : "";
     }
+    case Change::Host: return has || !r->fixedIp.empty() ? "" : "A local DNS name needs a fixed IP. Set one first.";
+    case Change::Limit:
+      if (!n.told("limits")) return n.missing.count("limits") ? "This console doesn't give access to its speed limits." : "Loading speed limits.";
+      return has || !k->wired ? "" : "Speed limits only apply to wireless clients.";
+    case Change::Lock: return has || !k->wired ? "" : "Only wireless clients can be locked to an access point.";
+    case Change::Forget: return k->online ? "The client is connected, and would be listed again." : k->blocked ? "This client is blocked. Unblock it first." : "";
+    default: return "";
   }
-  return "Unknown change.";
 }
 
+std::string hostFor(const Net& n, const Client& k) {
+  std::string s;
+  for (const char c : fc::lower(k.name.empty() ? k.host : k.name)) {
+    if (isalnum(static_cast<unsigned char>(c)) && static_cast<unsigned char>(c) < 128) s += c;
+    else if ((c == ' ' || c == '.' || c == '-' || c == '_') && !s.empty() && s.back() != '-') s += '-';
+  }
+  s.resize(std::min<size_t>(s.size(), 63));
+  while (!s.empty() && s.back() == '-') s.pop_back();
+  const Network* w = homeOf(n, k);
+  return s.empty() ? "" : s + "." + (w && !w->domain.empty() ? w->domain : "home.arpa");  // that domain is meant for networks at home
+}
 std::string present(const Net& n, const Change& c) {
+  if (c.kind == Change::Title || c.kind == Change::Led) {
+    const Device* d = n.device(c.id);
+    return !d ? "" : c.kind == Change::Title ? d->given : d->led;
+  }
   const Client* r = n.record(c.id);
-  return !r ? "" : c.kind == Change::Name ? r->name : c.kind == Change::Address ? r->fixedIp : "";
+  if (!r) return "";
+  switch (c.kind) {
+    case Change::Name: return r->name;
+    case Change::Address: return r->fixedIp;
+    case Change::Note: return r->note;
+    case Change::Host: return r->dns;
+    case Change::Lock: return r->lock;
+    case Change::Type: return r->type ? std::to_string(r->type) : "";
+    case Change::Limit: {
+      const SpeedLimit* l = n.limit(r->limit);
+      return l && l->builtin ? "" : r->limit;  // without one of its own, that of the Wi-Fi network applies
+    }
+    default: return "";
+  }
+}
+/** How many characters there are in UTF-8. */
+static size_t lengthOf(const std::string& s) {
+  return static_cast<size_t>(std::count_if(s.begin(), s.end(), [](char x) { return (x & 0xC0) != 0x80; }));
 }
 std::string invalid(const Net& n, const Change& c) {
   if (c.kind == Change::Exclude && c.on && (!c.exclusion->signature || !c.exclusion->mode.empty())) {
@@ -915,14 +1177,48 @@ std::string invalid(const Net& n, const Change& c) {
     return e.mode == "network" || (targeted(e.value, e) && e.value == c.exclusion->value) ? "" : "Enter an IP address, or a subnet such as 192.0.2.0/24.";
   }
   if (c.kind == Change::Create && !c.rule->hours.days) return "Select at least one day.";
-  if (!typed(c)) return "";
-  if (c.kind == Change::Name) {
-    if (c.text.empty()) return present(n, c).empty() ? "Enter a name." : "";
-    return std::count_if(c.text.begin(), c.text.end(), [](char x) { return (x & 0xC0) != 0x80; }) > 128 ? "A name can have up to 128 characters." : "";
+  if (aboutItem(c)) return items::invalid(n, c);
+  const bool has = !present(n, c).empty();
+  switch (c.kind) {
+    case Change::Title:
+      if (c.text.empty()) return "Enter a name.";
+      return lengthOf(c.text) > 128 ? "A name can have up to 128 characters." : "";
+    case Change::Led: return c.text == "on" || c.text == "off" || c.text == "default" ? "" : "Select what the LED does.";
+    case Change::Name:
+      if (c.text.empty()) return has ? "" : "Enter a name.";
+      return lengthOf(c.text) > 128 ? "A name can have up to 128 characters." : "";
+    case Change::Note:
+      if (c.text.empty()) return has ? "" : "Enter a note.";
+      return lengthOf(c.text) > 1000 ? "A note can have up to 1,000 characters." : "";
+    case Change::Host: {
+      if (c.text.empty()) return has ? "" : "Enter a name such as nas.home.arpa.";
+      if (!isDomain(c.text) || c.text[0] == '*') return "Enter a name such as nas.home.arpa.";
+      const std::string name = fc::lower(c.text);
+      if (n.known)
+        for (const auto& [mac, x] : *n.known)
+          if (mac != c.id && fc::lower(x.dns) == name) return nameOf(n.client(mac) ? *n.client(mac) : x) + " has this local DNS name.";
+      for (const DnsRecord& x : n.dns)
+        if (x.on && x.type != DnsRecord::Forward && fc::lower(x.domain) == name) return "There is a DNS record for this name.";
+      return "";
+    }
+    case Change::Lock: {
+      if (c.text.empty()) return has ? "" : "Select an access point.";
+      const Device* d = n.device(c.text);
+      return d && !d->radios.empty() ? "" : "Select an access point.";
+    }
+    case Change::Type: return c.type > 0 || has ? "" : "Select a device type.";
+    case Change::Limit: {
+      if (!c.limit) return "Unknown change.";
+      auto off = [](int rate) { return rate != -1 && (rate < 2 || rate > 100000); };  // the console takes no others
+      if (c.limit->id.empty() && c.limit->none()) return has ? "" : "Select or enter a speed limit.";
+      return off(c.limit->down) || off(c.limit->up) ? "Enter a speed of up to 100 Mbps." : "";
+    }
+    case Change::Address: break;
+    default: return "";
   }
-  const Client *k = n.client(c.id), *r = n.record(c.id);
+  const Client *k = known(n, c.id), *r = n.record(c.id);
   const Network* w = k ? homeOf(n, *k) : nullptr;
-  if (c.text.empty()) return present(n, c).empty() ? "Enter an IP address." : r && !r->dns.empty() ? "Used by a local DNS record. Remove that in UniFi first." : "";
+  if (c.text.empty()) return !has ? "Enter an IP address." : r && !r->dns.empty() ? "The local DNS name of this client needs it. Remove that first." : "";
   uint32_t ip, first, last;
   if (!ipv4(c.text, ip) || ipText(ip) != c.text) return "Enter an IPv4 address.";
   if (!w || !w->dhcp || !edges(*w, first, last)) return "This client's network has no DHCP server.";
@@ -940,8 +1236,13 @@ std::string invalid(const Net& n, const Change& c) {
 }
 
 std::string verb(const Net& n, const Change& c) {
+  if (aboutItem(c)) return items::verb(c);
   const bool none = c.text.empty() && !present(n, c).empty();
   switch (c.kind) {
+    case Change::Locate: return c.on ? "Locate" : "Stop Locating";
+    case Change::Led: return "Apply";
+    case Change::Title: return "Rename";
+    case Change::SpeedTest: return "Start Test";
     case Change::Restart: return "Restart";
     case Change::PowerCycle: return "Power Cycle";
     case Change::QuickScan:
@@ -954,17 +1255,28 @@ std::string verb(const Net& n, const Change& c) {
     case Change::Access: return c.on ? "Unblock" : "Block";
     case Change::Name: return none ? "Remove Name" : "Rename";
     case Change::Address: return none ? "Remove Fixed IP" : "Set Fixed IP";
+    case Change::Note: return none ? "Remove Note" : "Save Note";
+    case Change::Host: return none ? "Remove Name" : "Set Name";
+    case Change::Limit: return c.limit->id.empty() && c.limit->none() && !present(n, c).empty() ? "Remove Limit" : "Set Limit";
+    case Change::Lock: return none ? "Remove Lock" : "Lock";
+    case Change::Type: return !c.type && !present(n, c).empty() ? "Reset" : "Apply";
+    case Change::Forget: return "Remove";
     default: return c.on ? "Enable" : "Disable";
   }
 }
 
 static std::string subject(const Net& n, const Change& c) {
+  if (aboutItem(c)) return items::subject(c);
   const Device* d = n.device(c.id);
-  const Client* k = n.client(c.id);
+  const Client* k = known(n, c.id);
   switch (c.kind) {
     case Change::Restart:
     case Change::QuickScan:
-    case Change::FullScan: return d ? d->name : "device";
+    case Change::FullScan:
+    case Change::Locate:
+    case Change::Led:
+    case Change::Title: return d ? d->name : "device";
+    case Change::SpeedTest: return "Speed test";
     case Change::PowerCycle: return (d ? d->name : "device") + ", port " + std::to_string(c.port);
     case Change::Wifi: return n.wlan(c.id) ? n.wlan(c.id)->name : "";
     case Change::Policy:
@@ -983,8 +1295,13 @@ static std::string excluded(const Net& n, const Exclusion& e) {
   return e.value.empty() ? s : s + " for " + targetOf(n, e);
 }
 std::string question(const Net& n, const Change& c) {
+  if (aboutItem(c)) return items::question(c);
   const std::string who = subject(n, c);
   switch (c.kind) {
+    case Change::Locate: return (c.on ? "Locate " : "Stop locating ") + who + "?";
+    case Change::Led: return "LED of " + who;
+    case Change::Title: return "Rename " + who;
+    case Change::SpeedTest: return "Start a speed test?";
     case Change::Restart: return "Restart " + who + "?";
     case Change::PowerCycle: return "Power cycle " + who + "?";
     case Change::QuickScan: return std::string("Start a quick ") + bandName(c.band) + " scan on " + who + "?";
@@ -1006,16 +1323,28 @@ std::string question(const Net& n, const Change& c) {
     case Change::Access: return verb(n, c) + " " + who + "?";
     case Change::Name: return "Rename " + who;
     case Change::Address: return "Fixed IP for " + who;
+    case Change::Note: return "Note for " + who;
+    case Change::Host: return "Local DNS name for " + who;
+    case Change::Limit: return "Speed limit for " + who;
+    case Change::Lock: return "Access point lock for " + who;
+    case Change::Type: return "Device type of " + who;
+    case Change::Forget: return "Remove " + who + "?";
+    default: return "";
   }
-  return "";
 }
 std::string underWay(const Change& c, bool accepted) {
+  if (c.kind == Change::SpeedTest) return accepted ? "Waiting for the speed test to start\xE2\x80\xA6" : "Starting the speed test\xE2\x80\xA6";
   if (scans(c)) return accepted ? "Waiting for the access point to start the scan\xE2\x80\xA6" : "Starting the scan\xE2\x80\xA6";
   return accepted ? "Waiting for the console to report the new setting\xE2\x80\xA6" : "Applying the change\xE2\x80\xA6";
 }
 std::string noted(const Net& n, const Change& c, bool works) {
+  if (aboutItem(c)) return items::noted(c);
   const std::string who = subject(n, c);
   switch (c.kind) {
+    case Change::Locate: return who + (c.on ? ": locating started" : ": locating stopped");
+    case Change::Led: return who + (c.text == "default" ? ": LED follows the site setting" : ": LED turned " + c.text);
+    case Change::Title: return who + ": renamed to " + quoted(c.text);
+    case Change::SpeedTest: return "Speed test started";
     case Change::Restart: return who + ": restart requested";  // whether it was done is not for the console's settings to tell
     case Change::PowerCycle: return who + ": power cycle requested";
     case Change::QuickScan: return who + ": " + bandName(c.band) + " quick scan started";
@@ -1035,12 +1364,18 @@ std::string noted(const Net& n, const Change& c, bool works) {
     case Change::Access: return who + (c.on ? ": unblocked" : ": blocked");
     case Change::Name: return who + (c.text.empty() ? ": name removed" : ": renamed to " + quoted(c.text));
     case Change::Address: return who + (c.text.empty() ? ": fixed IP removed" : ": fixed IP set to " + c.text);
+    case Change::Note: return who + (c.text.empty() ? ": note removed" : ": note changed");
+    case Change::Host: return who + (c.text.empty() ? ": local DNS name removed" : ": local DNS name set to " + c.text);
+    case Change::Limit: return who + (c.limit->id.empty() && c.limit->none() ? ": speed limit removed" : ": speed limit set to " + limitText(*c.limit));
+    case Change::Lock: return who + (c.text.empty() ? ": access point lock removed" : ": locked to " + (n.device(c.text) ? n.device(c.text)->name : "an access point"));
+    case Change::Type: return who + (c.type ? ": device type set to " + c.text : ": device type reset");
+    case Change::Forget: return who + ": removed from the console";
+    default: return "";
   }
-  return "";
 }
 
 std::string named(const Net& n, const Change& c, std::string sentence) {
-  if (sentence.size() > 1 && islower(static_cast<unsigned char>(sentence[1]))) sentence[0] = static_cast<char>(tolower(static_cast<unsigned char>(sentence[0])));
+  if (sentence.size() > 1 && !fc::startsWith(sentence, "UniFi") && islower(static_cast<unsigned char>(sentence[1]))) sentence[0] = static_cast<char>(tolower(static_cast<unsigned char>(sentence[0])));
   const bool policy = c.kind >= Change::Policy && c.kind <= Change::Remove;
   return (c.kind == Change::Wifi ? "Wi-Fi network " : policy ? "Firewall policy " : "") + subject(n, c) + ": " + sentence;
 }
@@ -1049,6 +1384,7 @@ std::string named(const Net& n, const Change& c, std::string sentence) {
 static bool random(const std::string& mac) { return mac.size() > 1 && (mac[1] == '2' || mac[1] == '6' || mac[1] == 'a' || mac[1] == 'e'); }
 
 std::vector<std::string> effects(const Net& n, const Change& c) {
+  if (aboutItem(c)) return items::effects(n, c);
   std::vector<std::string> v;
   auto clientsOn = [&](const std::string& mac) {
     auto it = n.onDevice.find(mac);
@@ -1189,6 +1525,39 @@ std::vector<std::string> effects(const Net& n, const Change& c) {
       if (random(c.id)) v.push_back("This client uses a private MAC address. The fixed IP no longer applies if that changes.");
       break;
     }
+    case Change::Locate: v = {c.on ? "Its LED flashes until you stop it here or in UniFi. Clients aren't affected." : "Its LED stops flashing."}; break;
+    case Change::Led: v = {"The setting is stored on the console and sent to the device. The site default is what UniFi is set to for all devices."}; break;
+    case Change::Title: v = {"The name is stored on the console, so it changes in UniFi too."}; break;
+    case Change::SpeedTest: v = {"The gateway measures how fast your internet connection is. It uses the whole connection for up to a minute, so calls, games and video can stutter."}; break;
+    case Change::Note: v = {"The note is stored on the console, so it changes in UniFi too." + std::string(present(n, c).empty() ? "" : " Leave the field empty to remove it.")}; break;
+    case Change::Host: {
+      const Client* r = n.record(c.id);
+      v = {"The gateway's DNS answers this name with the client's fixed IP" + (r && !r->fixedIp.empty() ? ", " + r->fixedIp : "") + "." + (present(n, c).empty() ? "" : " Leave the field empty to remove the name."), "DNS is interrupted for a second or two."};
+      break;
+    }
+    case Change::Limit: v = {"Applies to this client on all of your Wi-Fi networks. Its other settings stay as they are."}; break;
+    case Change::Lock: {
+      const Client* k = n.client(c.id);
+      const Device *to = n.device(c.text), *at = k && k->online && !k->wired ? n.device(k->at) : nullptr;
+      if (c.text.empty()) v = {"The client can use every access point."};
+      else v = {"The client can only connect to this access point. Where that is out of range or off, it has no Wi-Fi."};
+      if (to && !to->online()) v.push_back(to->name + " is offline.");
+      if (to && at && at != to) v.push_back("It is connected to " + at->name + " now, and loses that connection.");
+      if (!c.text.empty() && random(c.id)) v.push_back("This client uses a private MAC address. The lock no longer applies if that changes.");
+      break;
+    }
+    case Change::Type: v = {"Changes the icon and the device type that UniFi and Linkglass show for this client. Nothing else depends on it."}; break;
+    case Change::Forget: {
+      const Client* r = n.record(c.id);
+      std::vector<std::string> what;
+      if (r && !r->name.empty()) what.push_back("its name");
+      if (r && !r->fixedIp.empty()) what.push_back("its fixed IP (" + r->fixedIp + ")");
+      if (r && !r->note.empty()) what.push_back("its note");
+      what.push_back("its history");
+      v = {"The console deletes everything it has stored about this client: " + fc::listOf(what) + ". This can't be undone.", "If it connects again, it is listed as a new client."};
+      break;
+    }
+    default: break;
   }
   if (const Client* own = consoleOn(n); own && c.id == own->mac) {
     if (c.kind == Change::Address) v.push_back("The console runs on this client. At a new address, Linkglass and your UniFi devices have to find it again.");

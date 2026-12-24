@@ -198,6 +198,9 @@ void openByName(const std::string& s) {
       if (d.name == name) id = d.mac;
     for (const net::Client& c : N->clients)
       if (nameOf(c) == name) id = c.mac;
+    if (id.empty() && N->known)
+      for (const auto& [mac, c] : *N->known)
+        if (nameOf(c) == name) id = mac;
     if (page == "wifi" && N->around)
       for (const net::Neighbour& o : *N->around)
         if (o.ssid == name || o.bssid == name) id = o.bssid;
@@ -206,7 +209,7 @@ void openByName(const std::string& s) {
     for (const net::Client& c : N->clients)
       if (c.online && c.roams > most) most = c.roams, id = c.mac;
   }
-  if (id.empty() && (page == "ports" || page == "networks" || page == "logs" || page == "traffic" || (page == "wifi" && name == "history"))) id = name;  // one of its tabs
+  if (id.empty() && (page == "ports" || page == "networks" || page == "firewall" || page == "blocked" || page == "logs" || page == "traffic" || (page == "wifi" && name == "history"))) id = name;  // one of its tabs, or what is listed there
   for (auto& [word, p] : pages)
     if (page == word) jump(p, id);
 }
@@ -242,7 +245,7 @@ void content() {
 void over() {
   setLayer(1);
   overlays();
-  setLayer(overlayOpen() ? 1 : 0);
+  setLayer(overlayLayer());
   drawTip();
 }
 
@@ -290,7 +293,7 @@ void render() {
       continue;
     }
     g_moving = false;
-    setTopLayer(overlayOpen() ? 1 : 0);
+    setTopLayer(overlayLayer());
     frame(content, over);
     if (const LPCWSTR c = cursorWanted(); c != shape) {
       g_cursor = shape = c;

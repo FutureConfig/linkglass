@@ -16,6 +16,32 @@ bool ipv4(std::string_view s, uint32_t& out) {
   out = v;
   return parts == 4;
 }
+std::vector<std::pair<int, int>> portsIn(std::string_view s) {
+  std::vector<std::pair<int, int>> v;
+  auto number = [](const std::string& x) { return x.empty() || x.size() > 5 || x.find_first_not_of("0123456789") != std::string::npos ? 0 : atoi(x.c_str()); };
+  for (const std::string& part : fc::split(s, ',')) {
+    const std::string p = fc::trim(part);
+    const size_t dash = p.find('-');
+    const int from = number(fc::trim(p.substr(0, dash))), to = dash == std::string::npos ? from : number(fc::trim(p.substr(dash + 1)));
+    if (from < 1 || to < from || to > 65535) return {};
+    v.push_back({from, to});
+  }
+  return v;
+}
+bool isDomain(std::string_view s) {
+  if (fc::startsWith(s, "*.")) s.remove_prefix(2);
+  if (s.empty() || s.size() > 253) return false;
+  size_t label = 0;
+  char last = '.';
+  for (const char c : s) {
+    if (c == '.' ? last == '.' || last == '-' : !(isalnum(static_cast<unsigned char>(c)) || c == '_' || (c == '-' && last != '.'))) return false;
+    label = c == '.' ? 0 : label + 1;
+    if (label > 63) return false;
+    last = c;
+  }
+  uint32_t ip;
+  return last != '.' && last != '-' && !ipv4(s, ip);
+}
 std::string ipText(uint32_t v) { return fc::fmt("%u.%u.%u.%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255); }
 static int bitsOf(const Network& w) {
   const size_t slash = w.subnet.find('/');
@@ -55,10 +81,15 @@ std::string zoneOf(const Net& n, const std::string& networkId) {
   return "";
 }
 }  // namespace
-std::string whoHas(const Net& n, const std::string& ip) {
+const Client* clientAt(const Net& n, const std::string& ip) {
+  if (ip.empty()) return nullptr;
   for (const Client& c : n.clients)
-    if ((c.ip == ip && !c.kept) || c.fixedIp == ip) return nameOf(c);  // what somebody had long ago may be another's by now
-  return ip;
+    if ((c.ip == ip && !c.kept) || c.fixedIp == ip) return &c;  // what somebody had long ago may be another's by now
+  return nullptr;
+}
+std::string whoHas(const Net& n, const std::string& ip) {
+  const Client* c = clientAt(n, ip);
+  return c ? nameOf(*c) : ip;
 }
 
 namespace {

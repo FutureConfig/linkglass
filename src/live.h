@@ -66,7 +66,7 @@ class Source {
   virtual fc::HttpReply get(const std::string& path, int timeoutMs) = 0;
   /** A search, which is asked with POST because its filter goes in the body. */
   virtual fc::HttpReply ask(const std::string& path, const std::string& body, int timeoutMs) = 0;
-  /** Changes something. Only change.cpp calls this. */
+  /** Changes something. Only change.cpp and items.cpp call this. */
   virtual fc::HttpReply send(fc::HttpsWriter::Method m, const std::string& path, const std::string& body) = 0;
   virtual bool demo() const { return false; }
   /** The address it is reached at. */

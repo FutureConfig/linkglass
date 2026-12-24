@@ -324,16 +324,19 @@ void networksPage(const R& page) {
   static uint64_t opened = 0;
   if (view().opened != opened) {
     opened = view().opened;
-    if (!view().id.empty()) tab = view().id == "leases" ? 1 : view().id == "routes" ? 2 : 0;
+    const std::string& id = view().id;
+    if (!id.empty()) tab = id == "leases" ? 1 : fc::startsWith(id, "dns") ? 2 : id == "routes" ? 3 : 0;
+    if (fc::startsWith(id, "dns:")) openRecord(id.substr(4));
   }
-  static const std::vector<std::string> tabs = {"Networks", "DHCP Leases", "Routes"};
+  static const std::vector<std::string> tabs = {"Networks", "DHCP Leases", "DNS Records", "Routes"};
   const R a = header(page, "Networks", {counted("networks", N->networks.size(), "network", "networks"), fc::plural(N->online, "client", "clients")}, [](float right, float cy) {
     const float w = segmentedW(tabs);
     if (const int hit = segmented(right - w, cy - 13, tabs, tab); hit >= 0) tab = hit, dirty(2);
     return right - w - 10;
   });
   if (tab == 1) return leasesView(a);
-  if (tab == 2) return routesView(a);
+  if (tab == 2) return dnsView(a);
+  if (tab == 3) return routesView(a);
   if (N->networks.empty()) {
     card(a, 12, col(pal::panel), col(pal::border));
     if (!untold(a, "networks", "networks")) empty(a, "No networks", "");

@@ -832,16 +832,15 @@ std::string fit(int font, std::string_view s, float maxW) {
   return g_fits.emplace(std::move(key), lo ? fc::utf8(w.substr(0, lo)) + "\xE2\x80\xA6" : std::string()).first->second;
 }
 
-float para(const R& r, int font, const Color& c, std::string_view s, float leading, bool draw, bool centred) {
-  if (s.empty()) return 0;
+static TextEntry& wrapped(float width, int font, std::string_view s, float leading, bool centred) {
   std::string key(1, static_cast<char>(font + 1));
-  key += fc::fmt("%d,%d%c", static_cast<int>(r.w), static_cast<int>(leading * 4), centred ? '|' : ' ');
+  key += fc::fmt("%d,%d%c", static_cast<int>(width), static_cast<int>(leading * 4), centred ? '|' : ' ');
   key.append(s);
   auto it = g_paras.find(key);
   if (it == g_paras.end()) {
     TextEntry e;
     std::wstring w = fc::wide(s);
-    if (SUCCEEDED(G.dw->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), g_fonts[font].Get(), std::max(1.f, r.w), 10000.f, &e.layout))) {
+    if (SUCCEEDED(G.dw->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), g_fonts[font].Get(), std::max(1.f, width), 10000.f, &e.layout))) {
       e.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
       if (centred) e.layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
       e.layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, leading, (leading - g_lineH[font]) * 0.5f + g_base[font]);
@@ -853,8 +852,44 @@ float para(const R& r, int font, const Color& c, std::string_view s, float leadi
     it = g_paras.emplace(std::move(key), std::move(e)).first;
   }
   it->second.used = G.frame;
-  if (draw && emit() && it->second.layout) letters(r.x, r.y, it->second.layout.Get(), c);
-  return it->second.h;
+  return it->second;
+}
+float para(const R& r, int font, const Color& c, std::string_view s, float leading, bool draw, bool centred) {
+  if (s.empty()) return 0;
+  TextEntry& e = wrapped(r.w, font, s, leading, centred);
+  if (draw && emit() && e.layout) letters(r.x, r.y, e.layout.Get(), c);
+  return e.h;
+}
+size_t paraIndex(float w, int font, std::string_view s, float leading, float x, float y) {
+  if (s.empty()) return 0;
+  const TextEntry& e = wrapped(w, font, s, leading, false);
+  BOOL after = FALSE, inside = FALSE;
+  DWRITE_HIT_TEST_METRICS m{};
+  if (!e.layout || FAILED(e.layout->HitTestPoint(x, y, &after, &inside, &m))) return 0;
+  if (!after) return m.textPosition;
+  // What comes after the last character of a line begins the next one. Whoever points at the end of this line means this line.
+  const size_t next = m.textPosition + m.length;
+  return paraPoint(w, font, s, leading, next).y > m.top + 1 ? m.textPosition : next;
+}
+Pt paraPoint(float w, int font, std::string_view s, float leading, size_t index) {
+  if (s.empty()) return {0, 0};
+  const TextEntry& e = wrapped(w, font, s, leading, false);
+  Pt p{0, 0};
+  DWRITE_HIT_TEST_METRICS m{};
+  if (e.layout && SUCCEEDED(e.layout->HitTestTextPosition(static_cast<UINT32>(index), FALSE, &p.x, &p.y, &m))) p.y = m.top;
+  return p;
+}
+std::vector<R> paraRange(float w, int font, std::string_view s, float leading, size_t from, size_t count) {
+  std::vector<R> v;
+  if (s.empty() || !count) return v;
+  const TextEntry& e = wrapped(w, font, s, leading, false);
+  UINT32 n = 0;
+  if (!e.layout) return v;
+  e.layout->HitTestTextRange(static_cast<UINT32>(from), static_cast<UINT32>(count), 0, 0, nullptr, 0, &n);
+  std::vector<DWRITE_HIT_TEST_METRICS> m(n);
+  if (!n || FAILED(e.layout->HitTestTextRange(static_cast<UINT32>(from), static_cast<UINT32>(count), 0, 0, m.data(), n, &n))) return v;
+  for (const DWRITE_HIT_TEST_METRICS& x : m) v.push_back({x.left, x.top, x.width, x.height});
+  return v;
 }
 
 }  // namespace ui

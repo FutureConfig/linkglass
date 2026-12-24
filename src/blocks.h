@@ -60,6 +60,10 @@ struct Blocking {
 };
 /** Why a policy wouldn't get a blocked flow through, or nothing. */
 std::string unallowable(const Net& n, const Flow& f);
+/** The content filter that blocked a flow: the one it names, or the only one that is enabled for this client. Or null, and why. */
+const ContentFilter* filterOf(const Net& n, const Flow& f, std::string& no);
+/** Has a content filter let a domain through from now on. */
+Change passing(const ContentFilter& x, const std::string& domain);
 /** Whether the domain of a flow is where it was going. That of a DNS lookup is only what was asked about. */
 bool toDomain(const Flow& f);
 /** The policy that lets it through: from this client to this address and port, or to the domain it had asked for. */

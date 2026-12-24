@@ -29,40 +29,6 @@ const double kSpans[] = {3600, 86400, 7 * 86400., 30 * 86400.};
 const std::pair<const char*, const char*> kTypes[] = {{"", ""}, {"FIREWALL", "Firewall Policy"}, {"INTRUSION_PREVENTION", "Intrusion Prevention"}, {"CONTENT_FILTERING", "Content Filtering"}, {"AD_BLOCKING", "Ad Blocking"}, {"PROTECTION", "Protection"}};
 
 // ---- the boxes that ask what exactly to allow, to block or to leave alone ------------------------------------------
-/** The lines of such a box: a name, and beside it one of several to pick. */
-struct Lines {
-  static constexpr float kName = 96;
-  R r;
-  bool draw;
-  float y = r.y;
-  void name(const char* s) const {
-    if (draw) textC(r.x, y + 13, F_BODY, col(pal::dim), s);
-  }
-  /** Returns the one that was clicked, or -1. `value` says under them what it is here. */
-  int pick(const char* label, const std::vector<std::string>& items, int cur, std::string_view value) {
-    int hit = -1;
-    name(label);
-    if (items.size() == 1) {  // nothing to pick from
-      if (draw) {
-        const float x = r.x + kName + 2, w = textC(x, y + 13, F_BODY, col(pal::text), fit(F_BODY, value, r.w - kName - 80));
-        textC(x + w + 8, y + 13, F_SMALL, col(pal::dim), items[0]);
-      }
-      y += 38;
-      return -1;
-    }
-    if (draw) hit = segmented(r.x + kName, y, items, cur), text(r.x + kName + 2, y + 31, F_SMALL, col(pal::text2), fit(F_SMALL, value, r.w - kName - 2));
-    y += value.empty() ? 40 : 60;
-    return hit;
-  }
-};
-bool chip(const R& b, std::string_view label, bool on) {
-  const bool hov = hover(b);
-  rfill(b, 6, on ? acc(pal::cyan, 0.16f) : col(pal::field));
-  rstroke(b, 6, on ? acc(pal::cyan, 0.5f) : col(hov ? pal::borderHover : pal::edge));
-  textC(b.cx(), b.cy(), F_SMALL, col(on || hov ? pal::text : pal::dim), label, 1);
-  if (hov) cursor(IDC_HAND);
-  return clicked(b);
-}
 /** An address, with the name of who has it. */
 std::string addressOf(const Flow::Side& s) {
   const std::string name = endName(s);
@@ -110,22 +76,22 @@ float blockForm(Plan& p, const R& r, net::Change& c, std::string& wrong, bool dr
   names.clear();
   for (Blocking::Who k : p.whos) names.push_back(k == Blocking::Client ? "Client" : k == Blocking::Network ? "Network" : "Zone");
   if (const int hit = l.pick(in_ ? "Destination" : "Source", names, p.who, who == Blocking::Client ? endName(home) : w ? w->name : net::zoneName(*N, inner.zoneId)); hit >= 0) p.who = hit, dirty(2);
-  if (const int hit = l.pick("Schedule", {"Always", "Custom"}, p.timed, ""); hit >= 0) p.timed = hit != 0, dirty(2);
-  if (!p.timed) return l.y - r.y;
+  if (const int hit = l.pick("Schedule", {"Always", "Custom"}, p.timed); hit >= 0) p.timed = hit != 0, dirty(2);
+  if (!p.timed) return l.end();
 
   l.name("Days");
   constexpr float kApart = 5;
-  const float cw = (r.w - Lines::kName - 6 * kApart) / 7;
+  const float cw = (r.w - l.names - 6 * kApart) / 7;
   static const char* const days[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
   for (int i = 0; draw && i < 7; i++)
-    if (chip({r.x + Lines::kName + i * (cw + kApart), l.y, cw, 26}, days[i], p.days >> i & 1)) p.days ^= 1 << i, dirty(2);
+    if (chip({r.x + l.names + i * (cw + kApart), l.y, cw, 26}, days[i], p.days >> i & 1)) p.days ^= 1 << i, dirty(2);
   l.y += 38;
   l.name("Time");
   if (draw) {
-    const float x = r.x + Lines::kName;
+    const float x = r.x + l.names;
     if (checkbox(r.r() - 74, l.y + 4, "All Day", p.whole)) p.whole = !p.whole, dirty(2);
     if (!p.whole) {
-      if (key(VK_TAB)) p.until.focused = !(p.from.focused = !p.from.focused), dirty(2);
+      l.fields = {&p.from, &p.until};
       bool typed = textField(p.from, {x, l.y - 1, 66, 28}, "21:00");
       textC(x + 78, l.y + 13, F_BODY, col(pal::dim), "to", 1);
       typed |= textField(p.until, {x + 90, l.y - 1, 66, 28}, "07:00");
@@ -134,7 +100,7 @@ float blockForm(Plan& p, const R& r, net::Change& c, std::string& wrong, bool dr
     }
   }
   l.y += 42;
-  return l.y - r.y;
+  return l.end();
 }
 void block(const std::shared_ptr<const Flow>& f) {
   auto p = std::make_shared<Plan>(planFor(f));
@@ -147,7 +113,7 @@ void allow(const std::shared_ptr<const Flow>& f) {
     Lines l{r, draw};
     if (const int hit = l.pick("Destination", {"IP Address", "Domain"}, *named, *named ? f->to.domain : f->to.ip); hit >= 0) *named = hit, dirty(2);
     c = net::allowing(*N, *f, *named ? Blocking::Domain : Blocking::Address);
-    return l.y - r.y;
+    return l.end();
   });
 }
 /** For which of its two addresses a flow is to be left alone, or for `all` traffic. */
@@ -167,7 +133,7 @@ void spare(const std::shared_ptr<const Flow>& f, bool all) {
     const Exclusion::Way w = ways[*cur].second;
     if (const int hit = l.pick(all ? "Applies To" : "IP Address", names, *cur, w == Exclusion::Both ? "Every source and destination" : addressOf(w == Exclusion::Source ? f->from : f->to)); hit >= 0) *cur = hit, dirty(2);
     c = make(ways[*cur].second);
-    return l.y - r.y;
+    return l.end();
   });
 }
 /** An address that somebody types. */
@@ -180,9 +146,7 @@ void exclude() {
   t->field.focused = true;
   ask(net::listing({}, true), [t](const R& r, net::Change& c, std::string&, bool draw) {
     Lines l{r, draw};
-    l.name("Address");
-    if (draw && textField(t->field, {r.x + Lines::kName, l.y - 2, r.w - Lines::kName, 30}, "IP address or subnet")) dirty(2);
-    l.y += 44;
+    l.type("Address", t->field, "IP address or subnet");
     static const char* const about[] = {"Traffic from and to this address", "Traffic from this address", "Traffic to this address"};
     if (const int hit = l.pick("Direction", {"Both", "Source", "Destination"}, t->way, about[t->way]); hit >= 0) t->way = hit, dirty(2);
     Exclusion e;
@@ -190,7 +154,7 @@ void exclude() {
     if (!net::targeted(s, e)) e.value = s;
     e.way = static_cast<Exclusion::Way>(t->way);
     c = net::listing(e, true);
-    return l.y - r.y;
+    return l.end();
   }, true);
 }
 
@@ -222,6 +186,15 @@ Acts actsFor(const std::shared_ptr<const Flow>& f) {
     add("Exclude Address", "Exclude", noneOf({net::exclusion(*f, Exclusion::Source), net::exclusion(*f, Exclusion::Destination)}), [f] { spare(f, false); });
     if (fromList(*f)) a.note = "Blocked by a list of known addresses. There is no signature to suppress.";
     else add("Suppress Signature", "Suppress", noneOf({net::suppression(*f), net::suppression(*f, Exclusion::Source), net::suppression(*f, Exclusion::Destination)}), [f] { spare(f, true); });
+  } else if (f->blocked && why == Reason::Region) {
+    a.note = "Region blocking runs before firewall policies.";
+    add("Countries", "Edit", net::barred(*N, net::saving(N->regions, std::make_shared<net::Item>(N->regions).get())), editRegions);
+  } else if (f->blocked && (why == Reason::Ads || why == Reason::Content)) {
+    if (const net::ContentFilter* x = net::filterOf(*N, *f, a.note))
+      add("Allow Domain", "Allow", net::barred(*N, net::passing(*x, f->to.domain)), [f] {
+        std::string no;
+        if (const net::ContentFilter* y = net::filterOf(*N, *f, no)) ask(net::passing(*y, f->to.domain));
+      });
   } else if (f->blocked) {
     a.note = net::unallowable(*N, *f);
     std::vector<net::Change> v = {net::allowing(*N, *f)};
@@ -239,11 +212,23 @@ Acts actsFor(const std::shared_ptr<const Flow>& f) {
 }
 }  // namespace
 
+std::optional<View> policyView(const Flow& f) {
+  if (N->policy(f.policyId)) return View{Page::Firewall, f.policyId};
+  const Reason why = net::reasonOf(*N, f);
+  if (why == Reason::Region) return View{Page::Blocked, "rules:region"};
+  if (why == Reason::Ads || why == Reason::Content)
+    for (const net::ContentFilter& x : N->filters)
+      if (x.name == f.policy) return View{Page::Blocked, "rules:" + x.id};
+  return std::nullopt;
+}
 float actionPanel(const R& r, const std::shared_ptr<const Flow>& f, bool draw) {
   static std::shared_ptr<const Flow> of;
   static uint64_t at = 0;
   static Acts a;
-  if (f->blocked && net::reasonOf(*N, *f) == Reason::Threat) live->want("exclusions", 30);
+  const Reason why = f->blocked ? net::reasonOf(*N, *f) : Reason::Other;
+  if (why == Reason::Threat) live->want("exclusions", 30);
+  if (why == Reason::Region) live->want("regions", 30);
+  if (why == Reason::Ads || why == Reason::Content) live->want("filters", 30);
   if (of != f || at != news) of = f, at = news, a = actsFor(f);
   return factPanel(r, "ACTIONS", pal::orange, "", a.facts, draw, a.note);
 }
@@ -461,7 +446,7 @@ std::vector<Fact> groupFacts(const Group& g) {
   std::vector<Fact> v = {{"Reason", net::reasonName(g.reason), pal::badText}};
   if (fromList(f)) v.push_back({"Threat List", f.threat, pal::warn});
   else if (!f.threat.empty()) v.push_back({"Signature", f.threat, pal::warn});
-  else v.push_back({"Policy", policyIn(f), pal::text, N->policy(f.policyId) ? std::optional(View{Page::Firewall, f.policyId}) : std::nullopt});
+  else v.push_back({"Policy", policyIn(f), pal::text, policyView(f)});
   if (!f.category.empty() && !fromList(f)) v.push_back({"Category", titled(f.category)});
   v.push_back({"Risk", f.risk > 1 ? "High" : f.risk ? "Medium" : "Low", f.risk > 1 ? pal::badText : f.risk ? pal::warn : pal::text});
   v.push_back({"Direction", wayName(f.way)});
@@ -546,14 +531,25 @@ std::string kindOf(const Barrier& b) {
 }
 std::string keyOf(const Barrier& b) { return std::to_string(b.kind) + b.id; }
 std::string stateOf(const Barrier& b) { return b.on ? "Enabled" : b.kind == Barrier::Threats && N->guard.on() ? "Detection Only" : "Disabled"; }
-std::string namesOf(const std::vector<std::string>& ids) {
+std::vector<std::string> namesOf(const std::vector<std::string>& ids) {
   std::vector<std::string> v;
-  for (const std::string& id : ids) {
-    const net::Client* c = N->client(id);
-    const net::Network* w = N->network(id);
-    if (c || w) v.push_back(c ? nameOf(*c) : w->name);
+  for (const std::string& id : ids)
+    if (const net::Network* w = N->network(id)) v.push_back(w->name);
+    else if (id.find(':') != std::string::npos) v.push_back(nameFor(id));
+  return v;
+}
+void openRule(const std::string& key) { g_rule = key, g_rulesScroll = {}, dirty(2); }
+/** The rule that the page was opened for: "rules:region", or a content filter after "rules:". */
+std::string ruleAsked() {
+  const std::string& id = view().id;
+  return id == "rules:region" ? std::to_string(Barrier::Region) : fc::startsWith(id, "rules:") ? std::to_string(Barrier::Content) + id.substr(6) : "";
+}
+/** Each on a line of its own, and how many more there are. */
+void lines(std::vector<Fact>& to, const char* name, const std::vector<std::string>& all, size_t most) {
+  for (size_t i = 0; i < all.size() && i < most; i++) {
+    const bool rest = i + 1 == most && all.size() > most;
+    to.push_back({i ? "" : name, rest ? std::to_string(all.size() - i) + " more" : all[i], rest ? pal::dim : pal::text});
   }
-  return fc::listOf(v);
 }
 std::vector<Fact> guardFacts() {
   const net::Guard& g = N->guard;
@@ -563,7 +559,7 @@ std::vector<Fact> guardFacts() {
   std::vector<std::string> others;
   for (const net::Network& w : N->networks)
     if (std::find(g.networks.begin(), g.networks.end(), w.id) == g.networks.end()) others.push_back(w.name);
-  if (const std::string s = namesOf(g.networks); !s.empty()) v.push_back({"Networks", s});
+  if (const std::string s = fc::listOf(namesOf(g.networks)); !s.empty()) v.push_back({"Networks", s});
   if (!g.networks.empty() && !others.empty()) v.push_back({"Networks Not Covered", fc::listOf(others), pal::warn});
   v.push_back({"Threat Categories", std::to_string(g.categories)});
   return v;
@@ -582,6 +578,45 @@ std::vector<Fact> spared(bool signatures) {
   if (v.empty()) v.push_back({"None", ""});
   return v;
 }
+/** Region blocking with its switch. `most`: how many countries are listed one by one. */
+std::vector<Fact> regionFacts(size_t most) {
+  if (!N->told("regions")) return {{N->missing.count("regions") ? "Not available" : "Loading", ""}};
+  const net::Regions& r = N->regions;
+  std::vector<std::string> lands;
+  for (const std::string& code : r.codes) lands.push_back(countryName(code));
+  std::sort(lands.begin(), lands.end(), [](const std::string& a, const std::string& b) { return compareText(a, b) < 0; });
+  std::vector<Fact> v = {itemSwitch(r, r.on)};
+  if (lands.empty()) return v.push_back({"Countries", "None"}), v;
+  v.push_back({"Action", r.only ? "Allow Selected Only" : "Block Selected"});
+  v.push_back({"Direction", r.way == "ingress" ? "Incoming" : r.way == "egress" ? "Outgoing" : "Both"});
+  if (most || lands.size() < 4) lines(v, "Countries", lands, std::max<size_t>(most, 3));
+  else v.push_back({"Countries", std::to_string(lands.size())});
+  return v;
+}
+/** Every content filter with its switch. A click on one shows all of it. */
+std::vector<Fact> filterList() {
+  if (!N->told("filters")) return {{N->missing.count("filters") ? "Not available" : "Loading", ""}};
+  std::vector<Fact> v;
+  for (const net::ContentFilter& f : N->filters) {
+    v.push_back(itemSwitch(f, f.on));
+    v.back().name = f.name.empty() ? "Content Filter" : f.name, v.back().value = fc::listOf(namesOf(f.clients.empty() ? f.networks : f.clients));
+    v.back().pick = [key = std::to_string(Barrier::Content) + f.id] { openRule(g_rule == key ? "" : key); };
+  }
+  if (v.empty()) v.push_back({"None", ""});
+  return v;
+}
+std::vector<Fact> filterFacts(const net::ContentFilter& f) {
+  std::vector<Fact> v = {{"Name", f.name.empty() ? "Content Filter" : f.name}, itemSwitch(f, f.on)};
+  std::vector<std::string> kinds, engines;
+  for (const std::string& s : f.categories) kinds.push_back(net::topicName(s));
+  for (const std::string& s : f.safe) engines.push_back(s == "YOUTUBE" ? "YouTube" : titled(s));
+  lines(v, "Networks", namesOf(f.networks), 12), lines(v, "Clients", namesOf(f.clients), 12);
+  lines(v, "Blocked Categories", kinds, 12);
+  lines(v, "Blocked Domains", f.blocked, 12), lines(v, "Allowed Domains", f.allowed, 12);
+  if (!engines.empty()) v.push_back({"Safe Search", fc::listOf(engines)});
+  v.push_back({"Schedule", f.schedule.empty() ? "Always" : f.schedule});
+  return v;
+}
 /** One of the rules in full. */
 std::vector<Fact> ruleFacts(const Barrier& b) {
   if (b.kind == Barrier::Policy) {
@@ -594,51 +629,38 @@ std::vector<Fact> ruleFacts(const Barrier& b) {
     v.back().change = net::Change{net::Change::Access, b.id, 0, true};
     return v;
   }
-  std::vector<Fact> v;
-  if (b.kind == Barrier::Content) v.push_back({"Name", b.name});
-  v.push_back({"State", stateOf(b), b.on ? pal::green : pal::text});
-  if (b.kind == Barrier::Region) {
-    const net::Regions& r = N->regions;
-    std::vector<std::string> lands;
-    for (const std::string& code : r.codes) lands.push_back(countryName(code));
-    std::sort(lands.begin(), lands.end());
-    v.push_back({"Action", r.only ? "Allow Selected Only" : "Block Selected"});
-    v.push_back({"Direction", r.way == "ingress" ? "Incoming" : r.way == "egress" ? "Outgoing" : "Both"});
-    v.push_back({"Countries", lands.empty() ? "None" : fc::listOf(lands)});
-  }
-  if (b.kind == Barrier::Content)
-    for (const net::ContentFilter& f : N->filters) {
-      if (f.id != b.id) continue;
-      std::vector<std::string> kinds;
-      for (const std::string& s : f.categories) kinds.push_back(titled(s));
-      if (!kinds.empty()) v.push_back({"Categories", fc::listOf(kinds)});
-      if (const std::string s = namesOf(f.networks); !s.empty()) v.push_back({"Networks", s});
-      if (const std::string s = namesOf(f.clients); !s.empty()) v.push_back({"Clients", s});
-      if (!f.blocked.empty()) v.push_back({"Blocked Domains", fc::listOf(f.blocked)});
-      if (!f.allowed.empty()) v.push_back({"Allowed Domains", fc::listOf(f.allowed)});
-      if (!f.schedule.empty()) v.push_back({"Schedule", f.schedule});
-    }
-  return v;
+  if (b.kind == Barrier::Region) return regionFacts(40);
+  for (const net::ContentFilter& f : N->filters)
+    if (b.kind == Barrier::Content && f.id == b.id) return filterFacts(f);
+  return {};
 }
 void rulesSide(const R& r, const Barrier* b) {
-  const std::vector<Fact> guard = guardFacts(), addresses = spared(false), signatures = spared(true);
+  const std::vector<Fact> guard = guardFacts(), addresses = spared(false), signatures = spared(true), filters = filterList();
   const std::vector<Fact> facts = b && b->kind != Barrier::Threats ? ruleFacts(*b) : std::vector<Fact>{};
   static const char* const titles[] = {"POLICY", "BLOCKED CLIENT", "", "REGION BLOCKING", "CONTENT FILTER"};
-  const char* const note = b && (b->kind == Barrier::Region || b->kind == Barrier::Content) ? "This can only be changed in UniFi." : "";
-  const bool told = N->told("exclusions");
+  const bool told = N->told("exclusions"), region = b && b->kind == Barrier::Region;
+  std::vector<Tool> countries = itemTools(N->regions, editRegions), buttons;
+  countries.pop_back();  // it can't be deleted
+  if (region) buttons = countries;
+  if (b && b->kind == Barrier::Content)
+    for (const net::ContentFilter& f : N->filters)
+      if (f.id == b->id) buttons = itemTools(f, [id = f.id] {
+        for (const net::ContentFilter& x : N->filters)
+          if (x.id == id) return editFilter(&x);
+      });
+  buttons.push_back({nullptr, [] { openRule(""); }, ""});
   auto parts = [&](float y, bool draw) {
-    if (!facts.empty()) y = factPanel({r.x, y, r.w, 0}, titles[b->kind], pal::blue, "", facts, draw, note) + kGap;
+    if (!facts.empty()) y = factPanel({r.x, y, r.w, 0}, titles[b->kind], pal::blue, "", facts, draw, "", buttons) + kGap;
+    if (!region) y = factPanel({r.x, y, r.w, 0}, "REGION BLOCKING", pal::down, "", regionFacts(0), draw, "", countries) + kGap;
+    y = factPanel({r.x, y, r.w, 0}, "CONTENT FILTERS", pal::green, "", filters, draw, "", {addTool(net::ContentFilter{}, [] { editFilter(nullptr); })}) + kGap;
     y = factPanel({r.x, y, r.w, 0}, "INTRUSION PREVENTION", pal::orange, "", guard, draw) + kGap;
-    const float top = y;
-    y = factPanel({r.x, y, r.w, 0}, "EXCLUSIONS", pal::teal, "Not checked for threats", addresses, draw) + kGap;
-    if (draw && told && link(r.r() - 16 - textW(F_SMALL, "Add"), top + 10, F_SMALL, "Add", acc(pal::cyan))) exclude();
+    y = factPanel({r.x, y, r.w, 0}, "EXCLUSIONS", pal::teal, "Not checked for threats", addresses, draw, "", {{"Add", exclude, told ? "" : N->missing.count("exclusions") ? "This console doesn't give access to these settings." : "Loading the settings."}}) + kGap;
     return factPanel({r.x, y, r.w, 0}, "SUPPRESSED SIGNATURES", pal::violet, "Not detected", signatures, draw);
   };
   const R room{r.x, r.y, r.w + 10, r.h};
   const float need = parts(0, false);
   pushClip(room);
   parts(r.y - scroll(g_rulesScroll, room, need), true);
-  if (!facts.empty() && closed(r.r(), r.y - g_rulesScroll.pos)) g_rule.clear(), dirty(2);
   popClip();
 }
 void rulesList(const R& r, const std::vector<Barrier>& all) {
@@ -696,11 +718,13 @@ void rulesList(const R& r, const std::vector<Barrier>& all) {
   else if (to >= 0) g_rule = keyOf(*v[to]), g_rulesScroll = {}, dirty(2);
 }
 void rules(const R& a, const std::vector<Barrier>& all) {
+  if (const std::string id = justAdded(net::ContentFilter{}); !id.empty()) openRule(std::to_string(Barrier::Content) + id);
   const Barrier* one = nullptr;
   for (const Barrier& b : all)
     if (keyOf(b) == g_rule) one = &b;
-  if (one && !overlayOpen() && key(VK_ESCAPE)) g_rule.clear(), one = nullptr, dirty(2);
-  const std::vector<std::string> kinds = {"All", "Custom", "Built-in"}, parts = {"Rules", "Intrusion Prevention"};
+  const bool led = canGoBack() && ruleAsked() == g_rule;  // from somewhere else, and Esc goes back there
+  if (one && !led && !overlayOpen() && key(VK_ESCAPE)) g_rule.clear(), one = nullptr, dirty(2);
+  const std::vector<std::string> kinds = {"All", "Custom", "Built-in"}, parts = {"Rules", "Protection"};
   const bool narrow = a.w < 900;
   if (!narrow || !g_narrow)
     if (const int hit = segmented(a.x, a.y, kinds, g_kind); hit >= 0) g_kind = hit, g_rules.scroll = {}, dirty(2);
@@ -719,6 +743,13 @@ void blockedPage(const R& page) {
   latest(g_stats[g_period], live->past->stats(g_period));
   std::vector<Barrier> all;
   std::vector<std::string> about;
+  static uint64_t opened = 0;
+  static std::map<uint64_t, int> tabs;  // what was open when the page was left for another view of it
+  if (view().opened != opened) {
+    opened = view().opened;
+    if (const auto was = tabs.find(opened); was != tabs.end()) g_tab = was->second;
+    else if (fc::startsWith(view().id, "rules")) g_tab = 1, g_kind = 0, g_narrow = false, openRule(ruleAsked());
+  }
   if (g_tab) {
     for (const char* part : {"guard", "exclusions", "regions", "filters"}) live->want(part, 30);
     all = net::barriers(*N);
@@ -736,6 +767,7 @@ void blockedPage(const R& page) {
     if (const int hit = segmented(x, cy - 13, kPeriods, g_period); hit >= 0) g_period = hit, again();
     return x - 10;
   });
+  tabs[opened] = g_tab;
   latest(g_stats[g_period], live->past->stats(g_period));  // another period may have been picked just now
   if (g_tab) rules(a, all);
   else traffic(a);

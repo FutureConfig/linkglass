@@ -242,7 +242,7 @@ void list(const R& r) {
 std::vector<Fact> flowFacts(const Flow& f) {
   std::vector<Fact> v;
   v.push_back({"Action", f.blocked ? "Blocked" : "Allowed", f.blocked ? pal::badText : pal::green});
-  if (!f.policy.empty()) v.push_back({"Policy", f.policy, pal::text, N->policy(f.policyId) ? std::optional(View{Page::Firewall, f.policyId}) : std::nullopt});
+  if (!f.policy.empty()) v.push_back({"Policy", f.policy, pal::text, policyView(f)});
   if (!f.policyKind.empty()) v.push_back({"Policy Type", kindName(f.policyKind)});
   if (!f.threat.empty() && f.threat != f.policy) v.push_back({"Signature", f.threat, pal::warn});
   v.push_back({"Risk", f.risk > 1 ? "High" : f.risk ? "Medium" : "Low", f.risk > 1 ? pal::badText : f.risk ? pal::warn : pal::text});

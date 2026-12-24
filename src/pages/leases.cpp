@@ -159,6 +159,57 @@ void pools(const R& r) {
   popClip();
 }
 
+// ---- policy-based routes -------------------------------------------------------------------------------------------
+std::string outOf(const std::string& id);
+std::string sourceOf(const net::Detour& d) {
+  if (d.everyone) return "All Clients";
+  std::vector<std::string> v;
+  for (const std::string& id : d.networks) v.push_back(N->network(id) ? N->network(id)->name : "Unknown Network");
+  for (const std::string& mac : d.clients) v.push_back(nameFor(mac));
+  return v.empty() ? "None" : fc::listOf(v);
+}
+std::string aimOf(const net::Detour& d) {
+  std::vector<std::string> v = d.values;
+  if (d.what == net::Detour::Regions)
+    for (std::string& s : v) s = net::countryName(s);
+  return d.what == net::Detour::All ? "All Traffic" : v.empty() ? "None" : fc::listOf(v);
+}
+/** Which traffic leaves over another connection than the rest, with a switch for each. */
+float detours(const R& at, float most, bool draw) {
+  constexpr float kRow = 28;
+  static Table t{0, false, {}, {}, {}};
+  const auto& v = N->detours;
+  const float h = std::min(most, 34 + 24 + v.size() * kRow + 10);
+  if (!draw) return h;
+  const R r{at.x, at.y, at.w, h};
+  panel(r, "POLICY-BASED ROUTES", pal::violet, "Evaluated before the routing table");
+  t.fixed = true, t.sort = -1;
+  const bool wide = r.w > 760;
+  t.cols = {{"Name", 24}, {"Source", 20}, {"Destination", 26}, {"Interface", 17}};
+  if (wide) t.cols.push_back({"Kill Switch", 12});
+  t.cols.push_back({"", 9});
+  t.head({r.x + 8, r.y + 33, r.w - 24, 24});
+  t.rows({r.x + 8, r.y + 58, r.w - 12, h - 64}, static_cast<int>(v.size()), kRow, -1, [&](int i, const R& row0, bool hov) {
+    const net::Detour& d = v[i];
+    const R row{row0.x, row0.y, row0.w - 12, row0.h};
+    const Color ink = col(d.on ? pal::text3 : pal::dim);
+    const std::string out = outOf(d.link);
+    t.put(row, 0, d.name.empty() ? "Unnamed" : d.name, col(d.on ? pal::text : pal::dim));
+    t.put(row, 1, sourceOf(d), ink);
+    t.put(row, 2, aimOf(d), ink);
+    t.put(row, 3, out.empty() ? "Unknown" : out, ink);
+    if (wide) t.put(row, 4, d.strict ? "On" : "Off", ink);
+    const net::Change c = net::switching(d, !d.on);
+    const std::string no = net::barred(*N, c);
+    const float right = row.r() - 6;
+    if (toggle(right, row.cy(), d.on, no.empty())) ask(c);
+    if (!no.empty() && hover({right - 36, row.y, 40, row.h})) return tip(no);
+    if (hov && in.mx < right - 44)
+      tip({{d.name + (d.on ? "" : " (disabled)"), col(pal::text), F_SMALLB}, {sourceOf(d) + ": " + aimOf(d), col(pal::text3)}, {"Over " + (out.empty() ? "an unknown connection" : out), col(pal::text3)}, {d.strict ? "Kill switch: without that connection, this traffic is blocked." : "Without that connection, this traffic uses the default route.", col(pal::dim)}});
+  });
+  return h;
+}
+
 // ---- routes ------------------------------------------------------------------------------------------------------
 enum RCol { To, Kind, Via, Out, Distance, In, Note };
 const Column kRoutes[] = {{"Destination", 20}, {"Type", 15}, {"Next Hop", 17}, {"Interface", 17}, {"Distance", 10, 2}, {"Table", 15}, {"Description", 24}};
@@ -270,8 +321,9 @@ void leasesView(const R& a) {
   leases(left);
 }
 void routesView(const R& a) {
-  live->want("routes", 60);
-  routes(a);
+  live->want("routes", 60), live->want("detours", 60);
+  const float h = N->detours.empty() ? 0 : detours(a, std::max(120.f, a.h * 0.4f), true) + kGap;
+  routes({a.x, a.y + h, a.w, a.h - h});
 }
 
 }  // namespace app

@@ -93,7 +93,7 @@ std::string deviceName(const std::string& mac);  // of an access point or switch
 /** The page about it, if there is one. */
 std::optional<View> viewFor(const std::string& mac);
 std::string amounts(double down, double up);  // both, with their arrows
-std::string countryName(const std::string& code);  // "DE" in the words of this Windows
+using net::countryName;
 /** Keeps what a page shows, and has the page painted again when it is another one than last time. */
 template <typename T>
 void latest(std::shared_ptr<const T>& kept, std::shared_ptr<const T> is) {
@@ -126,11 +126,26 @@ struct Fact {
   std::function<void()> run;          // what that button does instead
   std::string no;                     // why the switch or the button can't be used here
   std::optional<bool> on = {};        // a switch for something that stays on this PC: it calls `run`
+  std::function<void()> pick = {};    // a click on the line, apart from its switch
 };
 /** Draws them under each other. Returns where the next would go. */
 float facts(const R& r, const std::vector<Fact>& f, bool draw = true);
+/** A small button at the right end of a panel's title. */
+struct Tool {
+  const char* label;  // or null for a cross that closes the panel
+  std::function<void()> run;
+  std::string no;  // why it can't be used
+};
+/** Draws them so that they end at `right`, and returns where they begin. */
+float tools(float right, float y, const std::vector<Tool>& v, bool draw = true);
 /** The same in a titled panel, as high as it has to be, with a note under them. Returns its lower edge; r.h is ignored. */
-float factPanel(const R& r, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw = true, std::string_view note = {});
+float factPanel(const R& r, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw = true, std::string_view note = {}, const std::vector<Tool>& tools = {});
+/** What can be done with something that can be switched, edited and deleted, and with a list of those. */
+Fact itemSwitch(const net::Item& item, bool on);
+std::vector<Tool> itemTools(const net::Item& item, std::function<void()> edit);
+Tool addTool(const net::Item& blank, std::function<void()> edit);
+/** The id of what was added to such a list just now, once: its page shows it then. */
+std::string justAdded(const net::Item& blank);
 /** One of a ranking. */
 struct Top {
   std::string name, note;     // the note is shown in a hint
@@ -147,6 +162,39 @@ void empty(const R& r, std::string_view title, std::string_view text);
 using Form = std::function<float(const R& r, net::Change& c, std::string& wrong, bool draw)>;
 /** Opens a box that says what a change will do, and sends it once that is confirmed. With `enter` the Enter key does that too, for a form to type into. */
 void ask(const net::Change& c, Form form = {}, bool enter = false);
+/** The lines of a form, under each other: a name, and beside it something to type into, to open or to pick from. */
+struct Lines {
+  R r;
+  bool draw;
+  float names = 96;  // how wide the names are
+  float y = r.y;
+  R at{};                               // the last field that opens a list, for `choose`
+  std::vector<TextField*> fields = {};  // the Tab key goes from one of them to the next
+  void name(const char* s) const;
+  /** Something that can't be changed here. */
+  void says(const char* label, const std::string& value, std::string_view sub = {});
+  /** One of several that are all in sight. Returns the one that was clicked, or -1. `value` says under them what it is here. */
+  int pick(const char* label, const std::vector<std::string>& items, int cur, std::string_view value = {});
+  /** A field to type into, `w` wide or as wide as there is room, with a unit behind it. With `list` there is a button at its end that opens one. True when the text has changed. */
+  bool type(const char* label, TextField& f, std::string_view placeholder, float w = 0, std::string_view unit = {}, bool* list = nullptr);
+  /** The same with several lines to type into. */
+  bool write(const char* label, TextField& f, std::string_view placeholder, int lines, size_t most);
+  /** What was picked from a list, or `none`. True when it was clicked to open that list. */
+  bool open(const char* label, const std::string& value, std::string_view none, std::string_view sub = {});
+  /** Comes last. Returns how high they are. */
+  float end();
+};
+/** A small button that stays pressed. */
+bool chip(const R& b, std::string_view label, bool on);
+/** The boxes in which something is set, added or edited. Null for a new one. */
+void editLimit(const std::string& mac);
+void editLock(const std::string& mac);
+void editType(const std::string& mac);
+void editLed(const std::string& mac);
+void editForward(const net::Forward* f);
+void editRecord(const net::DnsRecord* d);
+void editRegions();
+void editFilter(const net::ContentFilter* f);
 /** A button that opens it. Dimmed when it can't be done, with the reason in a hint. */
 void changeButton(const R& r, const net::Change& c, std::string_view label, int style = B_PLAIN);
 /** Says so in place of a list the console hasn't given, `what` being "policies" or the like. False if it has. */
@@ -370,10 +418,13 @@ struct Choice {
   std::string key, name, sub;
   const char* ico = nullptr;
   Color tint{};
+  bool on = false;  // it is picked already
 };
-/** Opens a list under `anchor` with a box to type in. `make` fills it for what was typed; `took` gets the key of the one picked. */
-void choose(const R& anchor, std::string_view hint, std::function<std::vector<Choice>(const std::string&)> make, std::function<void(const std::string&)> took);
+/** Opens a list under `anchor` with a box to type in. `make` fills it for what was typed; `took` gets the key of the one picked. The box that asks before a change stays open under it.
+    To pick `several`, the list stays open until it is dismissed: each click calls `took`, which picks the one or lets go of it, and then `make` again. */
+void choose(const R& anchor, std::string_view hint, std::function<std::vector<Choice>(const std::string&)> make, std::function<void(const std::string&)> took, bool several = false);
 bool overlayOpen();
+int overlayLayer();  // the one that gets the input: 0 the page, 1 a box over it, 2 a list over both
 void overlays();
 float headerTools(float right, float cy);
 void connectPage(const R& r);
@@ -391,12 +442,17 @@ void neighboursView(const R& r);
 /** The last weeks of the Wi-Fi, as another. */
 void airHistoryView(const R& r);
 void networksPage(const R& r);
-/** The addresses the gateway has given out, and its routing table, as tabs of the Networks page. */
+/** The addresses the gateway has given out, the names its DNS answers itself, and where it sends what, as tabs of the Networks page. */
 void leasesView(const R& r);
+void dnsView(const R& r);
 void routesView(const R& r);
+/** Picks a DNS record by its id, or the local DNS name of a client by its MAC address. */
+void openRecord(const std::string& key);
 void firewallPage(const R& r);
 /** A policy in full, with its switches. */
 std::vector<Fact> policyFacts(const net::Policy& p);
+/** Where that can be seen what decided about a flow: a policy, a content filter or region blocking. */
+std::optional<View> policyView(const net::Flow& f);
 void blockedPage(const R& r);
 /** What can be done about a flow, as a panel: let it through, block more of it, or have intrusion prevention leave it alone. Returns its lower edge. */
 float actionPanel(const R& r, const std::shared_ptr<const net::Flow>& f, bool draw = true);

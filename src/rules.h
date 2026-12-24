@@ -43,6 +43,8 @@ Reach reach(const Net& n, const std::string& from, const std::string& to);
 
 /** The name of the client that has an address, or the address. */
 std::string whoHas(const Net& n, const std::string& ip);
+/** The client itself, or null. */
+const Client* clientAt(const Net& n, const std::string& ip);
 /** An IPv4 address as a number; false for anything else. */
 bool ipv4(std::string_view s, uint32_t& out);
 std::string ipText(uint32_t ip);
@@ -55,5 +57,9 @@ bool covers(const std::vector<std::string>& list, std::string_view ip);
 /** Whether a port is in "80", "80,443" or "8000-8100". An empty list has them all. */
 bool portIn(std::string_view ports, int port);
 std::string portsText(std::string_view ports);
+/** The ports in "80, 443, 8000-8100", from and to. Nothing if it is anything else. */
+std::vector<std::pair<int, int>> portsIn(std::string_view s);
+/** Whether it can be a domain: "nas", "nas.home.arpa", "_dmarc.example.com", "*.home.arpa". */
+bool isDomain(std::string_view s);
 
 }  // namespace net

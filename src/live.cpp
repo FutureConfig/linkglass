@@ -103,7 +103,7 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
   net_ = first;
   link_.since = fc::unixNow();
 
-  static const std::string A = "/proxy/network/api/s/default/", V = "/proxy/network/v2/api/site/default/";
+  static const std::string A = "/proxy/network/api/s/default/", V = "/proxy/network/v2/api/site/default/", O = "/proxy/network/integration/v1/";
   auto fixed = [](std::string p) { return [p](const Net&) { return p; }; };
   auto line = [](const Net& n) {
     const Wan* w = n.line1();
@@ -117,6 +117,7 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
     const double t = std::floor(fc::unixNow());
     return A + fc::fmt("stat/rogueap?start=%.0f&end=%.0f", t - kHoodDays * 86400, t + 3600);
   };
+  auto names = [](const Net& n) { return n.site.empty() ? std::string() : O + "sites/" + n.site + "/dns/policies?limit=200"; };
   // Seconds between questions, while someone is looking and while not. Switches and access points report to the
   // console every half minute or so, the gateway measures its line about once a second.
   jobs_ = {
@@ -146,8 +147,14 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
       {"exclusions", fixed(A + "get/setting/ips_suppression"), 60, 60, read::exclusions, false, true},
       {"regions", fixed(A + "get/setting/usg_geo"), 60, 60, read::regions, false, true},
       {"filters", fixed(V + "content-filtering"), 60, 60, read::filters, false, true},
+      {"topics", fixed(V + "content-filtering/categories"), 3600, 3600, read::topics, false, true},
       {"leases", fixed(V + "active-leases"), 30, 30, read::leases, false, true},
       {"routes", fixed(V + "routes"), 60, 60, read::routes, false, true},
+      {"detours", fixed(V + "trafficroutes"), 60, 60, read::detours, false, true},
+      {"site", fixed(O + "sites"), 3600, 3600, read::site, false, true},
+      {"dns", names, 60, 60, read::dns, false, true},
+      {"limits", fixed(A + "rest/usergroup"), 60, 60, read::limits, false, true},
+      {"types", fixed("/proxy/network/v2/api/fingerprint_devices/0"), 86400, 86400, read::types, false, true},
   };
 
   source_->prime(past_);
@@ -311,10 +318,7 @@ void Live::hand() {
     auto noting = [&](bool confirmed, bool works = true) {
       if (done || unsure) note(Happening::Changed, confirmed && works ? 0 : 1, n->device(c.id) || n->client(c.id) ? c.id : "", noted(*n, c, works) + " via Linkglass" + (!confirmed ? " (not confirmed by the console)" : works ? "" : c.on ? " (another policy still blocks it)" : " (not in effect)"));
     };
-    const bool wifi = c.kind == Change::Wifi, client = c.kind >= Change::Reconnect;
-    // The first of these is the one that shows it.
-    using Parts = std::vector<std::string>;
-    const Parts parts = client ? Parts{"records", "clients", "facts", "past"} : scans(c) ? Parts{"scans"} : c.kind == Change::Exclude ? Parts{"exclusions"} : wifi ? Parts{"wlans", "clients"} : visible ? Parts{"policies", "grid"} : Parts{"devices"};
+    const std::vector<std::string> parts = net::parts(c);
     auto look = [&] {
       for (Job& j : jobs_)
         if (std::find(parts.begin(), parts.end(), j.name) != parts.end()) {
@@ -358,8 +362,7 @@ void Live::hand() {
     if (stop_) break;
     if (!but.empty()) turn(Changing::Done, but, false);
     else if (seen || o.how == Outcome::Already) turn(Changing::Done, o.text);
-    else if (looked && scans(c)) turn(Changing::Unsure, done ? "The console accepted the command, but the access point hasn't started scanning." : o.text);
-    else if (looked) turn(Changing::Unsure, done ? "The console accepted the change but still reports the previous setting." : o.text.substr(0, o.text.find(". ")) + " and still reports the previous setting.");
+    else if (looked) turn(Changing::Unsure, done ? unseen(*net_, c) : scans(c) || c.kind == Change::SpeedTest ? o.text : o.text.substr(0, o.text.find(". ")) + " and still reports the previous setting.");
     else turn(Changing::Unsure, done ? "The console accepted the change, but its settings couldn't be read again to check it." : o.text);
   }
 }
@@ -512,6 +515,7 @@ void Live::failed(Job& j, const fc::HttpReply& r, bool nonsense) {
   } else if (!nonsense) {  // this console does not have it
     auto next = std::make_shared<Net>(*net_);
     next->missing[j.name] = r.ok() ? "The console refused to answer" : fc::fmt("The console returned %d", r.status);
+    if (j.name == "site") next->missing["dns"] = next->missing[j.name];  // and those can't be asked for without it
     next->version++;
     net_ = next;
     j.due = now + (r.ok() ? later : 900);  // one that says no with status 200 may only be busy

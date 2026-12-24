@@ -188,14 +188,50 @@ std::string unallowable(const Net& n, const Flow& f) {
     case Reason::Custom:
     case Reason::BuiltIn: break;
     case Reason::Threat: return "Intrusion prevention runs before firewall policies. Exclude the address or suppress the signature instead.";
-    case Reason::Region: return "Region blocking runs before firewall policies. Change it in UniFi.";
+    case Reason::Region: return "Region blocking runs before firewall policies. Edit its countries instead.";
     case Reason::Ads:
-    case Reason::Content: return "A content filter blocked this, not a firewall policy. Allow the domain in UniFi.";
+    case Reason::Content: return "A content filter blocked this, not a firewall policy. Allow the domain there instead.";
     default: return "This traffic wasn't blocked by a firewall policy.";
   }
   if (const Policy* p = n.policy(f.policyId); p && !p->states.empty() && p->states.find("NEW") == std::string::npos) return "Only packets that belong to no open connection were blocked. Allowing them has no use.";
   if (f.to.ip.empty() || (f.from.ip.empty() && f.from.mac.empty())) return "The console gives no address for this traffic.";
   return "";
+}
+const ContentFilter* filterOf(const Net& n, const Flow& f, std::string& no) {
+  const std::string domain = fc::lower(f.to.domain);
+  no = domain.empty() ? "The console gives no domain for this traffic." : n.told("filters") ? "" : n.missing.count("filters") ? "This console doesn't give access to its content filters." : "Loading the content filters.";
+  if (!no.empty()) return nullptr;
+  const Client* c = n.client(f.from.mac);
+  const std::string home = !f.from.networkId.empty() ? f.from.networkId : c ? c->networkId : "";
+  auto in = [](const std::vector<std::string>& v, const std::string& s) { return !s.empty() && std::find(v.begin(), v.end(), s) != v.end(); };
+  std::vector<const ContentFilter*> v;
+  bool passed = false;
+  for (const ContentFilter& x : n.filters) {
+    if (!x.on || (!in(x.clients, f.from.mac) && !in(x.networks, home))) continue;
+    if (in(x.allowed, domain)) passed = true;
+    else v.push_back(&x);
+  }
+  auto narrow = [&](auto&& is) {
+    std::vector<const ContentFilter*> w;
+    for (const ContentFilter* x : v)
+      if (is(x)) w.push_back(x);
+    if (!w.empty()) v = w;
+  };
+  if (v.size() > 1) narrow([&](const ContentFilter* x) { return x->name == f.policy; });
+  if (v.size() > 1) narrow([&](const ContentFilter* x) { return x->ads == (reasonOf(n, f) == Reason::Ads); });
+  if (v.size() == 1) return v[0];
+  no = !v.empty() ? "Several content filters cover this client. Allow the domain in each of them under Rules." : passed ? "This domain has been allowed since then." : "No enabled content filter covers this client any more.";
+  return nullptr;
+}
+Change passing(const ContentFilter& x, const std::string& domain) {
+  const Item old = x;
+  ContentFilter y = x;
+  const std::string d = fc::lower(domain);
+  std::erase_if(y.blocked, [&](const std::string& s) { return fc::lower(s) == d; });
+  y.allowed.push_back(d);
+  Change c = saving(y, &old);
+  c.text = d;
+  return c;
 }
 bool toDomain(const Flow& f) { return f.way == Flow::Outgoing && !f.to.domain.empty() && f.to.port != 53 && f.to.port != 853; }
 Change allowing(const Net& n, const Flow& f, Blocking::What to) {

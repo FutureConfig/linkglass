@@ -12,6 +12,7 @@ using net::Trial;
 int g_list = 0;            // the policies of the pair, or all of the owner's
 bool g_side = false;       // in a narrow window: trying instead of the rules
 std::string g_policy;      // the one that is picked
+std::string g_forward;     // or a port forward
 bool g_reveal = false;     // it was picked on another page: the list goes to it
 End g_from, g_to;
 int g_proto = 0;           // TCP, UDP, ping
@@ -36,7 +37,15 @@ int mineBetween(const std::string& a, const std::string& b) {
   for (const Policy& p : N->policies) n += !p.builtin && p.from.zoneId == a && p.to.zoneId == b;
   return n;
 }
-/** The two zones that are picked: the page's id is "from>to", or the id of a policy. */
+/** A port forward by its id. Those that a program has asked for have none. */
+std::string keyOf(const net::Forward& f) { return f.id.empty() ? f.proto + " " + f.port + " " + f.to : f.id; }
+const net::Forward* forwardOf(const std::string& key) {
+  for (const net::Forward& f : N->forwards)
+    if (keyOf(f) == key) return &f;
+  return nullptr;
+}
+void pickForward(const net::Forward& f);
+/** The two zones that are picked: the page's id is "from>to", or the id of a policy or a port forward. */
 std::pair<std::string, std::string> pairOf() {
   const std::string& id = view().id;
   if (const size_t p = id.find('>'); p != std::string::npos) return {id.substr(0, p), id.substr(p + 1)};
@@ -45,6 +54,11 @@ std::pair<std::string, std::string> pairOf() {
     g_policy = p->id, g_list = 0, g_reveal = true;
     pick(on.first + ">" + on.second);  // others can be picked from here
     return on;
+  }
+  if (const net::Forward* f = id.empty() ? nullptr : forwardOf(id)) {
+    pick(""), g_side = true;
+    pickForward(*f);
+    if (!view().id.empty()) return pairOf();
   }
   const auto z = zones();
   if (z.size() < 2) return {};
@@ -67,6 +81,11 @@ void tryForward(const net::Forward& f) {
   g_proto = f.proto == "udp" ? 1 : 0;
   g_port.set(std::to_string(atoi(f.port.c_str())));
   follow();
+}
+/** Shows it, and what the firewall says about somebody who comes in through it. */
+void pickForward(const net::Forward& f) {
+  tryForward(f);
+  g_policy.clear(), g_forward = keyOf(f), g_rightScroll = {}, dirty(2);
 }
 
 // ---- the zones against each other -----------------------------------------------------------------------------
@@ -395,18 +414,43 @@ float trial(const R& at, float least, bool draw) {
 }
 
 // ---- port forwards --------------------------------------------------------------------------------------------------
+std::string protocolOf(const net::Forward& f) { return f.proto == "tcp_udp" ? "TCP/UDP" : fc::upper(f.proto); }
+std::vector<Fact> forwardFacts(const net::Forward& f) {
+  std::vector<Fact> v;
+  v.push_back({"Protocol", protocolOf(f)});
+  v.push_back({"Port", net::portsText(f.port)});
+  if (const net::Client* c = net::clientAt(*N, f.to)) v.push_back({"Client", nameOf(*c), pal::text, View{Page::Clients, c->mac}});
+  v.push_back({"Forward To", f.to, pal::text, std::nullopt, true});
+  v.push_back({"Internal Port", net::portsText(f.toPort.empty() ? f.port : f.toPort)});
+  v.push_back({"Source", f.listed ? "List of Addresses" : f.from.empty() || f.from == "any" ? "Any" : f.from});
+  if (N->wans.size() > 1 && !f.wan.empty()) {
+    std::string on = "All Interfaces";
+    for (const net::Wan& w : N->wans)
+      if (fc::lower(w.key) == f.wan) on = w.name;
+    v.push_back({"Interface", on});
+  }
+  if (f.log) v.push_back({"Syslog Logging", "On"});
+  if (f.bytes > 0) v.push_back({"Received", amount(f.bytes)});
+  if (f.lease > 0) v.push_back({"Expires In", fc::spanOf(f.lease)});
+  v.push_back({"Created By", f.upnp ? "UPnP" : "Admin"});
+  if (!f.upnp) v.push_back(itemSwitch(f, f.on));
+  return v;
+}
 float forwards(const R& at, float least, bool draw) {
   constexpr float kRow = 42;
   const auto& v = N->forwards;
   const float h = std::max(least, 36 + (v.empty() ? 64 : v.size() * kRow) + 10);
   if (!draw) return at.y + h;
   const R r{at.x, at.y, at.w, h};
-  panel(r, "PORT FORWARDS", pal::orange, v.empty() ? "" : "Open to the internet. Click to test.", 30);
+  const float edge = r.r() - (v.empty() ? 12 : 38);
+  const std::vector<Tool> add = {addTool(net::Forward{}, [] { editForward(nullptr); })};
+  panel(r, "PORT FORWARDS", pal::orange, v.empty() ? "" : "Open to the internet", r.r() - tools(edge, 0, add, false));
+  tools(edge, r.y + 8, add);
   if (!v.empty()) exportButton(r.r() - 10, r.y + 18, "port forwards", [&] {
     Rows o = {{"Name", "Status", "Protocol", "Port", "Source", "Forward IP", "Forward Port", "Client", "Created By", "Received (bytes)"}};
     for (const net::Forward& f : v) {
       const std::string who = net::whoHas(*N, f.to);
-      o.push_back({f.name, f.on ? "Enabled" : "Disabled", f.proto == "tcp_udp" ? "TCP/UDP" : fc::upper(f.proto), f.port, f.from.empty() || f.from == "any" ? "Any" : f.from, f.to, f.toPort.empty() ? f.port : f.toPort, who == f.to ? "" : who, f.upnp ? "UPnP" : "Admin", plain(std::floor(f.bytes))});
+      o.push_back({f.name, f.on ? "Enabled" : "Disabled", protocolOf(f), f.port, f.from.empty() || f.from == "any" ? "Any" : f.from, f.to, f.toPort.empty() ? f.port : f.toPort, who == f.to ? "" : who, f.upnp ? "UPnP" : "Admin", plain(std::floor(f.bytes))});
     }
     return o;
   });
@@ -419,11 +463,13 @@ float forwards(const R& at, float least, bool draw) {
   for (const net::Forward& f : v) {
     const R row{r.x + 8, y, r.w - 16, kRow};
     y += kRow;
-    const bool hov = hover(row);
-    if (hov) rfill(row, 6, col(pal::row)), cursor(IDC_HAND);
-    std::string proto = f.proto == "tcp_udp" ? "TCP/UDP" : fc::upper(f.proto);
+    const bool hov = hover(row), on = keyOf(f) == g_forward;
+    if (on) rfill(row, 6, acc(pal::cyan, 0.13f));
+    else if (hov) rfill(row, 6, col(pal::row));
+    if (hov) cursor(IDC_HAND);
+    const std::string proto = protocolOf(f);
     const float w = text(r.r() - 16, row.y + 4, F_BODY, col(f.on ? pal::text2 : pal::dim), proto + " " + net::portsText(f.port), 2);
-    text(r.x + 16, row.y + 4, F_BOLD, col(f.on ? pal::text : pal::dim), fit(F_BOLD, f.name.empty() ? "Unnamed" : f.name, r.w - w - 44));
+    text(r.x + 16, row.y + 4, F_BOLD, on ? acc(pal::cyan) : col(f.on ? pal::text : pal::dim), fit(F_BOLD, f.name.empty() ? "Unnamed" : f.name, r.w - w - 44));
     std::string about = "to " + net::whoHas(*N, f.to) + (f.toPort.empty() || f.toPort == f.port ? "" : ", port " + net::portsText(f.toPort));
     if (!f.on) about += ", disabled";
     else if (f.from != "any" && !f.from.empty()) about += ", source " + f.from;
@@ -431,7 +477,9 @@ float forwards(const R& at, float least, bool draw) {
     const float aw = text(r.x + 16, row.y + 22, F_SMALL, col(pal::dim), fit(F_SMALL, about, r.w - 44 - bw));
     if (f.upnp && r.w - aw - bw > 200) text(r.x + 24 + aw, row.y + 22, F_SMALL, acc(pal::warn), fit(F_SMALL, "Opened by UPnP", r.w - aw - bw - 52));
     if (hov) tip({{(f.name.empty() ? "Unnamed" : f.name) + (f.on ? "" : " (disabled)"), col(pal::text), F_SMALLB}, {proto + " " + net::portsText(f.port) + " " + about, col(pal::text3)}, {f.upnp ? "Opened by the device using UPnP" : "Created manually", col(f.upnp ? pal::warn : pal::dim)}});
-    if (clicked(row)) tryForward(f);
+    if (!clicked(row)) continue;
+    if (on) g_forward.clear(), dirty(2);
+    else pickForward(f);
   }
   return at.y + h;
 }
@@ -440,9 +488,15 @@ void side(const R& r, bool withForwards) {
   const Policy* p = nullptr;
   for (const Policy& x : N->policies)
     if (x.id == g_policy) p = &x;
+  if (const std::string id = justAdded(net::Forward{}); !id.empty()) g_forward = id, p = nullptr, g_policy.clear();
+  if (p) g_forward.clear();  // one or the other
+  const net::Forward* f = g_forward.empty() ? nullptr : forwardOf(g_forward);
   auto parts = [&](float y, bool draw) {
     const float top = y;
     if (p) y = factPanel({r.x, y, r.w, 0}, fc::upper(p->name.empty() ? "Policy" : p->name), pal::blue, "", policyFacts(*p), draw) + kGap;
+    if (f) y = factPanel({r.x, y, r.w, 0}, fc::upper(f->name.empty() ? "Port Forward" : f->name), pal::orange, "", forwardFacts(*f), draw, f->upnp ? "A program on this client opened the port with UPnP. Only that can change it." : "", f->upnp ? std::vector<Tool>() : itemTools(*f, [key = g_forward] {
+      if (const net::Forward* one = forwardOf(key)) editForward(one);
+    })) + kGap;
     return trial({r.x, y, r.w, 0}, withForwards || !draw ? 0 : r.h - (y - top), draw) + (withForwards ? kGap : 0);
   };
   const float top = parts(0, false), need = top + (withForwards ? forwards({0, 0, r.w, 0}, 0, false) : 0);

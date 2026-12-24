@@ -40,16 +40,6 @@ std::string rate0(double v) {
   const std::string s = rate(v);
   return s.empty() ? "0 Mbps" : s;
 }
-std::string countryName(const std::string& code) {
-  static std::unordered_map<std::string, std::string> known;
-  auto [it, fresh] = known.emplace(code, code);
-  if (fresh && code.size() == 2) {
-    wchar_t name[128];
-    std::wstring w = fc::wide(code);
-    if (GetGeoInfoEx(w.data(), GEO_FRIENDLYNAME, name, static_cast<int>(std::size(name))) > 0) it->second = fc::utf8(name);
-  }
-  return it->second;
-}
 std::string amount(double b) {
   static const char* unit[] = {"bytes", "KB", "MB", "GB", "TB", "PB"};
   int u = 0;
@@ -112,8 +102,7 @@ std::string nameFor(const std::string& mac, std::string_view said) {
 }
 std::optional<View> viewFor(const std::string& mac) {
   if (N->device(mac)) return View{Page::Device, mac};
-  if (N->client(mac)) return View{Page::Clients, mac};
-  return N->record(mac) ? std::optional(View{Page::History, mac}) : std::nullopt;
+  return N->client(mac) || N->record(mac) ? std::optional(View{Page::Clients, mac}) : std::nullopt;
 }
 std::string amounts(double down, double up) { return "\xE2\x86\x93 " + amount(down) + "  \xE2\x86\x91 " + amount(up); }
 int compareText(const std::string& a, const std::string& b) {
@@ -165,6 +154,10 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
     if (f.part >= 0) widest = std::max(widest, textW(F_BODY, f.value));
   for (const Fact& f : all) {
     if (f.head && &f != &all[0]) fill({r.x, y + kApart / 2, r.w, 1}, col(pal::border)), y += kApart;
+    if (const R at{r.x - 8, y, r.w + 8 - (f.change || f.on || f.act ? 46 : -8), kLine}; f.pick) {
+      if (hover(at)) rfill(at, 5, col(pal::row)), cursor(IDC_HAND);
+      if (clicked(at)) f.pick();
+    }
     const float cy = y + kLine / 2, nw = textC(r.x, cy, f.head ? F_BOLD : F_BODY, col(f.head ? pal::text : pal::dim), fit(f.head ? F_BOLD : F_BODY, f.name, r.w * 0.62f - (f.part >= 0 ? 40 : 0)));
     float x1 = r.r();
     if (f.run && f.act) {
@@ -215,10 +208,47 @@ float facts(const R& r, const std::vector<Fact>& all, bool draw) {
   }
   return y;
 }
-float factPanel(const R& at, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw, std::string_view note) {
+float tools(float right, float y, const std::vector<Tool>& v, bool draw) {
+  for (size_t i = v.size(); i-- > 0;) {
+    if (!v[i].label) {
+      if (draw && closed(right + 12, y - 8)) v[i].run();
+      right -= 28;
+      continue;
+    }
+    const float w = buttonW(v[i].label, B_TOOL) - 6;
+    right -= w;
+    if (draw) {
+      const R b{right, y, w, 21};
+      if (button(b, v[i].label, B_TOOL, v[i].no.empty())) v[i].run();
+      if (!v[i].no.empty() && hover(b)) tip(v[i].no);
+    }
+    right -= 6;
+  }
+  return right;
+}
+Fact itemSwitch(const net::Item& item, bool on) {
+  Fact f{"Enabled", ""};
+  f.change = net::switching(item, !on);
+  return f;
+}
+std::vector<Tool> itemTools(const net::Item& item, std::function<void()> edit) {
+  const net::Change gone = net::deleting(item);
+  return {{"Edit", std::move(edit), net::barred(*N, net::saving(item, &item))}, {"Delete", [gone] { ask(gone); }, net::barred(*N, gone)}};
+}
+Tool addTool(const net::Item& blank, std::function<void()> edit) { return {"Add", std::move(edit), net::barred(*N, net::saving(blank))}; }
+std::string justAdded(const net::Item& blank) {
+  static double given = 0;
+  const auto c = live->changing();
+  if (!c || c->phase != net::Changing::Done || c->at <= given || fc::unixNow() - c->at > 20 || c->what.kind != net::Change::Save || c->what.old || c->what.item->index() != blank.index()) return "";
+  given = c->at;
+  return net::listedAs(*N, *c->what.item);
+}
+float factPanel(const R& at, std::string_view title, uint32_t color, std::string_view sub, const std::vector<Fact>& f, bool draw, std::string_view note, const std::vector<Tool>& buttons) {
   const float nh = note.empty() ? 0 : para({0, 0, at.w - 32, 0}, F_SMALL, {}, note, 17, false) + 6, h = 34 + facts({0, 0, 0, 0}, f, false) + nh + 10;
   if (!draw) return at.y + h;
-  const float y = facts(panel({at.x, at.y, at.w, h}, title, color, sub), f);
+  const R r{at.x, at.y, at.w, h};
+  const float y = facts(panel(r, title, color, sub, buttons.empty() ? 0 : r.r() - 6 - tools(r.r() - 12, 0, buttons, false)), f);
+  tools(r.r() - 12, r.y + 8, buttons);
   if (nh > 0) para({at.x + 16, y + 3, at.w - 32, nh}, F_SMALL, col(pal::dim), note, 17);
   return at.y + h;
 }

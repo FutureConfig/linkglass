@@ -9,13 +9,15 @@
 namespace app {
 
 namespace {
-enum class Over : uint8_t { None, Find, Settings, Choose, Confirm } g_over = Over::None;
-bool g_fresh = false;  // it was opened in this frame
+enum class Over : uint8_t { None, Find, Settings, Confirm } g_over = Over::None;
+bool g_choosing = false;  // a list to pick from is open, over the page or over one of those
+bool g_fresh = false;     // what is on top was opened in this frame
 struct {
   R anchor;
   std::string hint, last;
   std::function<std::vector<Choice>(const std::string&)> make;
   std::function<void(const std::string&)> took;
+  bool several = false;
   TextField field;
   std::vector<Choice> list;
   int at = 0;
@@ -29,6 +31,7 @@ struct {
   TextField field;       // for a name or an address
   Form form;             // what can still be picked
   bool enter = false;    // whether the Enter key confirms it
+  bool touched = false;  // somebody has begun to fill it in, so that what is missing is worth a warning
   float top = 0, high = 0;  // while there is such a form the box keeps its place, in a window of this height
 } g_confirm;
 double g_told = 0;  // the change whose result that box has shown
@@ -305,14 +308,18 @@ std::vector<Hit> search(const std::string& q) {
   auto add = [&](int score, Hit h) {
     if (score > 0) h.score = score, v.push_back(std::move(h));
   };
-  for (const net::Client& c : N->clients) {
+  auto client = [&](const net::Client& c, const char* kind) {
     std::string flat = c.mac;
     std::erase(flat, ':');
     const net::Network* w = N->network(c.networkId);
-    const int s = match(words, nameOf(c), {c.host, c.ip, c.mac, flat, c.maker, c.model, c.ssid, w ? w->name : "", placeOf(*N, c)});
+    const int s = match(words, nameOf(c), {c.host, c.ip, c.fixedIp, c.dns, c.mac, flat, c.maker, c.model, c.ssid, w ? w->name : "", placeOf(*N, c), c.note});
     const std::string at = c.online ? placeOf(*N, c) : c.seen > 0 ? "last seen " + fc::agoOf(c.seen) : "";
-    add(s ? s + (c.online ? 5 : 0) : 0, {0, nameOf(c), at + (at.empty() || c.ip.empty() ? "" : "  \xC2\xB7  ") + c.ip, c.online ? "Client" : "Offline", c.wired ? I_CABLE : I_WIFI, c.online ? c.wired ? acc(pal::green) : acc(bandColor(c.band)) : col(pal::faint), {Page::Clients, c.mac}});
-  }
+    add(s ? s + (c.online ? 5 : 0) : 0, {0, nameOf(c), at + (at.empty() || c.ip.empty() ? "" : "  \xC2\xB7  ") + c.ip, kind, c.wired ? I_CABLE : I_WIFI, c.online ? c.wired ? acc(pal::green) : acc(bandColor(c.band)) : col(pal::faint), {Page::Clients, c.mac}});
+  };
+  for (const net::Client& c : N->clients) client(c, c.online ? "Client" : "Offline");
+  if (!words.empty() && N->known)
+    for (const auto& [mac, c] : *N->known)
+      if (!c.mac.empty() && !N->client(mac)) client(c, "Inactive");
   for (const net::Device& d : N->devices) {
     const int s = match(words, d.name, {d.model, d.ip, d.mac, "device", d.kind == net::Kind::Ap ? "access point" : d.kind == net::Kind::Switch ? "switch" : "gateway router"});
     add(s ? s + (words.empty() ? 3 : 1) : 0,
@@ -326,15 +333,28 @@ std::vector<Hit> search(const std::string& q) {
   if (!words.empty())
     for (const net::Policy& p : N->policies)
       if (!p.builtin && !p.name.empty()) add(match(words, p.name, {"firewall policy"}) - 2, {0, p.name, zoneName(*N, p.from.zoneId) + " to " + zoneName(*N, p.to.zoneId), "Policy", I_FIREWALL, col(pal::soft), {Page::Firewall, p.id}});
+  if (!words.empty()) {
+    for (const net::Forward& f : N->forwards) {
+      const net::Client* c = net::clientAt(*N, f.to);
+      const std::string who = c ? nameOf(*c) : f.to;
+      add(match(words, f.name.empty() ? "Port " + f.port : f.name, {"port forward", f.port, who, f.to}) - 1, {0, f.name.empty() ? "Port " + f.port : f.name, f.port + " to " + who, "Port Forward", I_FIREWALL, col(f.on ? pal::soft : pal::faint), {Page::Firewall, f.id}});
+    }
+    for (const net::DnsRecord& d : N->dns) add(match(words, net::nameOf(d), {"dns record", net::typeName(d.type), d.value}) - 1, {0, net::nameOf(d), std::string(net::typeName(d.type)) + "  \xC2\xB7  " + d.value, "DNS Record", I_NETWORKS, col(d.on ? pal::soft : pal::faint), {Page::Networks, "dns:" + d.id}});
+    for (const net::Detour& d : N->detours) add(match(words, d.name, {"policy-based route", fc::join(d.values, " ")}) - 1, {0, d.name, N->links.count(d.link) ? "Over " + N->links.at(d.link) : "", "Policy-Based Route", I_NETWORKS, col(d.on ? pal::soft : pal::faint), {Page::Networks, "routes"}});
+    for (const net::ContentFilter& f : N->filters) add(match(words, f.name, {"content filter", f.ads ? "ad blocking" : ""}) - 1, {0, f.name, "", "Content Filter", I_BLOCKED, col(f.on ? pal::soft : pal::faint), {Page::Blocked, "rules:" + f.id}});
+  }
   struct Place {
     const char *name, *also, *ico;
     View to;
   };
   static const Place pages[] = {{"Overview", "", I_OVERVIEW, {Page::Overview}}, {"Clients", "", I_CLIENTS, {Page::Clients}}, {"Wi-Fi", "channels", I_WIFI, {Page::Wifi}}, {"Wi-Fi History", "channel changes signal utilisation retries", I_WIFI, {Page::Wifi, "history"}}, {"Ports", "", I_PORTS, {Page::Ports, "ports"}}, {"Spanning Tree", "stp root bridge", I_PORTS, {Page::Ports, "tree"}}, {"Port History", "connected disconnected", I_PORTS, {Page::Ports, "history"}},
-                                {"Networks", "", I_NETWORKS, {Page::Networks}}, {"DHCP Leases", "ip addresses", I_NETWORKS, {Page::Networks, "leases"}}, {"Routes", "routing table", I_NETWORKS, {Page::Networks, "routes"}}, {"Firewall", "", I_FIREWALL, {Page::Firewall}}, {"Blocked", "", I_BLOCKED, {Page::Blocked}},
+                                {"Networks", "", I_NETWORKS, {Page::Networks}}, {"DHCP Leases", "ip addresses", I_NETWORKS, {Page::Networks, "leases"}}, {"DNS Records", "local domains hosts cname", I_NETWORKS, {Page::Networks, "dns"}}, {"Routes", "routing table", I_NETWORKS, {Page::Networks, "routes"}}, {"Policy-Based Routes", "vpn kill switch", I_NETWORKS, {Page::Networks, "routes"}},
+                                {"Firewall", "", I_FIREWALL, {Page::Firewall}}, {"Port Forwards", "port forwarding nat upnp open ports", I_FIREWALL, {Page::Firewall}}, {"Blocked", "", I_BLOCKED, {Page::Blocked}}, {"Blocking Rules", "intrusion prevention ips exclusions suppressed signatures", I_BLOCKED, {Page::Blocked, "rules"}},
+                                {"Region Blocking", "country countries geo", I_BLOCKED, {Page::Blocked, "rules:region"}}, {"Content Filters", "ad blocking ads safe search", I_BLOCKED, {Page::Blocked, "rules"}},
                                 {"Events", "logs", I_EVENTS, {Page::Logs, "events"}}, {"System Log", "", I_EVENTS, {Page::Logs, "system"}}, {"Audit", "logs admin changes settings", I_EVENTS, {Page::Logs, "audit"}}, {"Flows", "", I_FLOWS, {Page::Flows}}, {"Traffic", "", I_TRAFFIC, {Page::Traffic}}, {"Data Usage", "internet month traffic", I_TRAFFIC, {Page::Traffic, "usage"}}};
   for (const Place& p : pages)
     if (!words.empty()) add(match(words, p.name, {p.also}), {0, p.name, "", "Page", p.ico, col(pal::text2), p.to});
+  if (const net::Device* g = N->gateway(); g && !words.empty()) add(match(words, "Speed Test", {"internet bandwidth"}), {0, "Speed Test", g->name, "Page", I_GATEWAY, col(pal::text2), {Page::Device, g->mac}});
   std::stable_sort(v.begin(), v.end(), [](const Hit& a, const Hit& b) { return a.score > b.score; });
   if (v.size() > 60) v.resize(60);
   // An address or a domain out there is in no list here, but it may be in the log.
@@ -349,6 +369,8 @@ void findOver() {
   static uint64_t seen = ~0ull;
   static std::string last = "\x01";
   const std::string q = fc::trim(g_find.value());
+  if (!q.empty())
+    for (const char* part : {"site", "dns", "detours", "filters"}) live->want(part, part[0] == 's' ? 3600 : 300);
   if (q != last || seen != news) {
     if (q != last) g_findAt = 0, g_findScroll = {};
     last = q, seen = news;
@@ -364,8 +386,8 @@ void findOver() {
     text(box.cx(), box.y + 64, F_BODY, col(pal::dim), "No results", 1);
   }
   const int before = g_findAt;
-  if (key(VK_DOWN)) g_findAt++;
-  if (key(VK_UP)) g_findAt--;
+  while (key(VK_DOWN)) g_findAt++;
+  while (key(VK_UP)) g_findAt--;
   g_findAt = std::clamp(g_findAt, 0, std::max(0, n - 1));
   const R list{box.x + 6, box.y + 58, box.w - 12, shownH};
   if (before != g_findAt) scrollTo(g_findScroll, g_findAt * rowH, rowH, list.h);
@@ -406,10 +428,17 @@ void findOver() {
 void chooseOver() {
   auto& c = g_choose;
   const std::string q = fc::trim(c.field.value());
-  if (q != c.last) c.last = q, c.at = 0, c.scroll = {}, c.list = c.make(q);
+  static uint64_t seen = 0;
+  const bool opened = c.last == "\x01";
+  auto make = [&] {  // names that begin with what was typed come first
+    c.list = c.make(q), seen = news;
+    if (!q.empty()) std::stable_partition(c.list.begin(), c.list.end(), [low = fc::lower(q)](const Choice& x) { return fc::startsWith(fc::lower(x.name), low); });
+  };
+  if (q != c.last) c.last = q, c.at = 0, c.scroll = {}, make();
+  else if (seen != news) make();  // some lists are still on their way when they are opened
   const int n = static_cast<int>(c.list.size());
   constexpr float kRow = 30;
-  const float w = std::max(c.anchor.w, 320.f), listH = std::max(1, std::min(n, 9)) * kRow, h = 46 + listH + 6;
+  const float foot = c.several ? 36.f : 0.f, w = std::max(c.anchor.w, 320.f), listH = std::max(1, std::min(n, 9)) * kRow, h = 46 + listH + 6 + foot;
   float y = c.anchor.b() + 4;
   if (y + h > G.H - 8) y = std::max(8.f, c.anchor.y - h - 4);
   const R box{std::clamp(c.anchor.x, 8.f, std::max(8.f, G.W - w - 8)), y, w, h};
@@ -418,8 +447,11 @@ void chooseOver() {
   textField(c.field, {box.x + 7, box.y + 7, box.w - 14, 30}, c.hint, true);
   if (!n) textC(box.cx(), box.y + 46 + kRow / 2, F_BODY, col(pal::dim), "No results", 1);
   const int before = c.at;
-  if (key(VK_DOWN)) c.at++;
-  if (key(VK_UP)) c.at--;
+  if (opened && !c.several)  // it begins at what is picked now
+    for (int i = 0; i < n; i++)
+      if (c.list[i].on) c.at = i;
+  while (key(VK_DOWN)) c.at++;
+  while (key(VK_UP)) c.at--;
   c.at = std::clamp(c.at, 0, std::max(0, n - 1));
   const R list{box.x + 5, box.y + 44, box.w - 10, listH};
   if (before != c.at) scrollTo(c.scroll, c.at * kRow, kRow, list.h);
@@ -436,41 +468,79 @@ void chooseOver() {
     const bool hov = hover(row);
     if (hov && moved) c.at = i;
     if (i == c.at) rfill(row, 6, col(pal::seg));
-    if (o.ico) icon(o.ico, row.x + 9, row.cy() - 7, 14, o.tint, 1.4f);
+    float x = row.x + 9;
+    if (c.several) {
+      const R b{x, row.cy() - 7.5f, 15, 15};
+      card(b, 4, o.on ? acc(pal::cyan, 0.9f) : col(pal::field), o.on ? acc(pal::cyan) : col(pal::borderHover));
+      if (o.on) icon("M3.6 8.4l2.9 2.9 6-6.400", b.x, b.y, 15, col(0x04131A), 2.f);
+      x += 23;
+    }
+    if (o.ico) icon(o.ico, x, row.cy() - 7, 14, o.tint, 1.4f);
+    else if (o.on && !c.several) icon("M3.6 8.4l2.9 2.9 6-6.400", x, row.cy() - 7, 14, acc(pal::cyan), 1.8f);
+    if (o.ico || !c.several) x += 23;
     const float sw = std::min(textW(F_SMALL, o.sub), row.w * 0.5f);
     textC(row.r() - 9, row.cy(), F_SMALL, col(pal::dim), fit(F_SMALL, o.sub, sw + 1), 2);
-    textC(row.x + 32, row.cy(), F_BODY, col(pal::text), fit(F_BODY, o.name, row.w - 52 - sw));
+    textC(x, row.cy(), F_BODY, col(pal::text), fit(F_BODY, o.name, row.r() - 20 - sw - x));
     if (hov) cursor(IDC_HAND);
     if (clicked(row)) c.at = i, took = true;
   }
   popClip();
+  bool done = false;
+  if (c.several) {
+    const float bw = buttonW("Done", B_TOOL);
+    done = button({box.r() - 8 - bw, box.b() - 34, bw, 26}, "Done", B_TOOL);
+  }
   if (took) {
     const std::string key_ = c.list[c.at].key;
-    g_over = Over::None;
+    g_confirm.touched = true;
     dirty(2);
-    return c.took(key_);
+    if (!c.several) return g_choosing = false, c.took(key_);
+    c.took(key_);
+    make();
+    c.field.anchor = 0, c.field.caret = c.field.w.size();  // the next name takes the place of this one
   }
-  if (key(VK_ESCAPE) || dismissed(box)) g_over = Over::None, dirty(2);
+  if (done || key(VK_ESCAPE) || dismissed(box)) g_choosing = false, dirty(2);
 }
 
 // ---- before a change ---------------------------------------------------------------------------------------------
 bool under(const net::Changing& c) { return c.phase == net::Changing::Sending || c.phase == net::Changing::Waiting; }
-/** Puts what a client has now into the field: to be typed over or, for an address it happens to have, to be kept. */
+/** Puts what is there now into the field: to be typed over or, for an address a client happens to have, to be kept. */
 void fillIn() {
-  net::Change& c = g_confirm.what;
-  if (!net::typed(c) || c.was || !N->record(c.id)) return;  // its record can still be on the way
-  const net::Client* k = N->client(c.id);
+  using C = net::Change;
+  C& c = g_confirm.what;
+  if (!net::typed(c) || c.was) return;
+  const net::Device* d = c.kind == C::Title ? N->device(c.id) : nullptr;
+  const net::Client* k = N->client(c.id) ? N->client(c.id) : N->record(c.id);
+  if (c.kind == C::Title ? !d : !N->record(c.id)) return;  // its record can still be on the way
   c.was = net::present(*N, c);
-  g_confirm.field.set(!c.was->empty() || !k ? *c.was : c.kind == net::Change::Name ? nameOf(*k) : k->ip);
-  g_confirm.field.anchor = 0, g_confirm.field.focused = true;
+  std::string s = *c.was;
+  if (s.empty()) s = d ? d->name : c.kind == C::Name ? nameOf(*k) : c.kind == C::Address ? k->ip : c.kind == C::Host ? net::hostFor(*N, *k) : "";
+  g_confirm.field.set(s);
+  if (c.kind != C::Note) g_confirm.field.anchor = 0;
+  g_confirm.field.focused = true;
+}
+/** What is shown in the box should be how it is now, and some of it is only read while somebody wants it. */
+void keepFresh(const net::Change& c) {
+  using C = net::Change;
+  if (!live) return;
+  if (net::aboutRecord(c)) live->want("records", 5);
+  if (c.kind == C::Limit) live->want("limits", 5);
+  if (c.kind == C::Type) live->want("types", 86400);
+  if (c.kind == C::Host) live->want("site", 3600), live->want("dns", 30);  // no other name should be the same
+  if (c.kind == C::Exclude) live->want("exclusions", 5);
+  if (!net::aboutItem(c)) return;
+  live->want(net::parts(c)[0].c_str(), 5);
+  if (std::holds_alternative<net::DnsRecord>(*c.item)) live->want("site", 3600);
+  if (std::holds_alternative<net::ContentFilter>(*c.item)) live->want("topics", 3600);
 }
 void confirmOver() {
   net::Change& c = g_confirm.what;
   fillIn();
   const bool allowed = cfg.changes || N->demo, form = g_confirm.form && allowed && !g_confirm.sent && !masked();
   const auto state = live ? live->changing() : nullptr;
-  if (live && c.kind >= net::Change::Reconnect) live->want("records", 5);  // what is shown here should be how it is now
-  if (live && c.kind == net::Change::Exclude) live->want("exclusions", 5);
+  keepFresh(c);
+  if (form && active() && (in.pressed || !in.keys.empty() || !in.chars.empty())) g_confirm.touched = true;
+  const bool note = c.kind == net::Change::Note;
   const float w = 460, inner = w - 48;
   std::string wrong;
   const float formH = form ? g_confirm.form({0, 0, inner, 0}, c, wrong, false) : 0;
@@ -492,7 +562,7 @@ void confirmOver() {
     title = "Allow changes to this console?";
     say = {{"Linkglass is read-only until you allow changes. You confirm each change before it is sent, and can turn this off again in Settings.", col(pal::text2)}};
   } else if (form && (!wrong.empty() || !(wrong = net::invalid(*N, c)).empty() || !(wrong = no).empty())) {
-    say = {{wrong, col(pal::warn)}};
+    say = {{wrong, col(g_confirm.touched ? pal::warn : pal::dim)}};
   } else {
     for (const std::string& s : net::effects(*N, c)) say.push_back({s, col(pal::text2)});
     if (std::any_of(N->clients.begin(), N->clients.end(), [&](const net::Client& k) { return isThisPc(k) && net::cutsOff(*N, c, k.mac); }))
@@ -501,7 +571,7 @@ void confirmOver() {
 
   const bool asking = !g_confirm.sent && (no.empty() || (g_confirm.form && !masked())), typing = asking && allowed && net::typed(c);
   const float lead = busy || mark_ >= 0 ? 26.f : 0.f, head = 34 + para({0, 0, inner, 0}, F_MED, {}, title, 24, false);
-  float need = typing ? 66.f : formH;
+  float need = typing ? note ? 144.f : 66.f : formH;
   for (auto& [s, ink] : say) need += para({0, 0, inner - lead, 0}, F_BODY, ink, s, 19, false) + 8;
   const float high = need + head + 74;
   if (!form || g_confirm.high != G.H) g_confirm.top = std::max(20.f, (G.H - high) / 2 - 20), g_confirm.high = form ? G.H : 0;
@@ -514,23 +584,27 @@ void confirmOver() {
   if (mark_ >= 0) mark(box.x + 31, y + 9, mark_);
   if (form) y += g_confirm.form({box.x + 24, y, inner, 0}, c, wrong, true);
   if (typing) {
-    textField(g_confirm.field, {box.x + 24, y, inner, 34}, c.kind == net::Change::Name ? "Name" : "IP address");
+    const float fh = note ? 112.f : 34.f;
+    if (note) textArea(g_confirm.field, {box.x + 24, y, inner, fh}, "Note", 2000);
+    else textField(g_confirm.field, {box.x + 24, y, inner, fh}, c.kind == net::Change::Address ? "IP address" : c.kind == net::Change::Host ? "nas.home.arpa" : "Name");
     c.text = fc::trim(g_confirm.field.value());
     wrong = net::invalid(*N, c);
-    textC(box.x + 24, y + 48, F_SMALL, col(pal::warn), fit(F_SMALL, wrong, inner));
-    y += 66;
+    if (c.text != net::present(*N, c)) textC(box.x + 24, y + fh + 14, F_SMALL, col(pal::warn), fit(F_SMALL, wrong, inner));
+    y += fh + 32;
   }
   for (auto& [s, ink] : say) y += para({box.x + 24 + lead, y, inner - lead, 400}, F_BODY, ink, s, 19) + 8;
 
   const std::string go = allowed ? net::verb(*N, c) : "Allow Changes", other = asking ? "Cancel" : "Close";
   const net::Device* ap = c.kind == net::Change::FullScan ? N->device(c.id) : nullptr;
-  const bool grave = allowed && (c.kind == net::Change::Restart || c.kind == net::Change::PowerCycle || (ap && !ap->scanRadio) || c.kind == net::Change::Remove || (c.kind == net::Change::Exclude && c.on) || ((c.kind == net::Change::Wifi || c.kind == net::Change::Policy || c.kind == net::Change::Internet || c.kind == net::Change::Access || c.kind == net::Change::Create) && !c.on));
+  const bool grave = allowed && (c.kind == net::Change::Restart || c.kind == net::Change::PowerCycle || (ap && !ap->scanRadio) || c.kind == net::Change::Remove || c.kind == net::Change::Delete || c.kind == net::Change::Forget || (c.kind == net::Change::Exclude && c.on) || ((c.kind == net::Change::Wifi || c.kind == net::Change::Policy || c.kind == net::Change::Internet || c.kind == net::Change::Access || c.kind == net::Change::Create) && !c.on));
   float right = box.r() - 24;
   const float by = box.b() - 24 - 34;
   if (asking) {
     const float gw = std::max(96.f, buttonW(go));
-    const bool can = now() >= g_confirm.ready && !(state && under(*state)) && wrong.empty() && !(typing && c.text == net::present(*N, c));  // one change at a time
-    if (button({right - gw, by, gw, 34}, go, grave ? B_DANGER : B_GO, can) || ((typing || (form && g_confirm.enter)) && can && key(VK_RETURN))) {
+    // One change at a time, and none that would leave everything as it is.
+    const bool idle = typing ? c.text == net::present(*N, c) : form && (c.kind == net::Change::Save || c.kind == net::Change::Led || net::aboutRecord(c)) && net::shows(*N, c);
+    const bool can = now() >= g_confirm.ready && !(state && under(*state)) && wrong.empty() && !idle;
+    if (button({right - gw, by, gw, 34}, go, grave ? B_DANGER : B_GO, can) || ((typing || (form && g_confirm.enter)) && can && (key(VK_RETURN) || keyWith(VK_RETURN, true)))) {
       if (!allowed) cfg.changes = true, saveSettings(), g_confirm.ready = now() + 0.5;
       else if (live->change(c)) g_confirm.sent = true;
       dirty(2);
@@ -635,7 +709,7 @@ void settingsOver() {
   if (!N->demo) {
     line("Changes");
     if (checkbox(vx, y + 1, "Allow Changes", cfg.changes)) cfg.changes = !cfg.changes, saveSettings(), dirty(2);
-    y += 39 + para({vx + 25, y + 22, rw - 25, 40}, F_SMALL, col(pal::dim), "Restart devices, scan channels, block or rename clients, set fixed IPs, allow or block traffic, and enable or disable Wi-Fi networks and firewall policies.", 17);
+    y += 39 + para({vx + 25, y + 22, rw - 25, 40}, F_SMALL, col(pal::dim), "Restart, rename and locate devices, scan channels, manage clients, enable or disable Wi-Fi networks, and edit firewall policies, port forwards, DNS records, content filters and region blocking.", 17);
   }
   if (!N->demo) {
     line("Notifications");
@@ -676,7 +750,7 @@ void announce(const std::string& text, int how) {
   }
   poke();
 }
-static void open(Over o) { g_over = o, g_fresh = true, dirty(2); }
+static void open(Over o) { g_over = o, g_choosing = false, g_fresh = true, dirty(2); }
 void openFind() {
   g_find.clear();
   g_find.focused = true;
@@ -684,11 +758,11 @@ void openFind() {
   g_findScroll = {};
   open(Over::Find);
 }
-void choose(const R& anchor, std::string_view hint, std::function<std::vector<Choice>(const std::string&)> make, std::function<void(const std::string&)> took) {
+void choose(const R& anchor, std::string_view hint, std::function<std::vector<Choice>(const std::string&)> make, std::function<void(const std::string&)> took, bool several) {
   if (!painting()) return;
-  g_choose = {anchor, std::string(hint), "\x01", std::move(make), std::move(took), {}, {}, 0, {}};
+  g_choose = {anchor, std::string(hint), "\x01", std::move(make), std::move(took), several, {}, {}, 0, {}};
   g_choose.field.focused = true;
-  open(Over::Choose);
+  g_choosing = g_fresh = true, dirty(2);
 }
 void ask(const net::Change& c, Form form, bool enter) {
   if (!painting()) return;
@@ -696,16 +770,26 @@ void ask(const net::Change& c, Form form, bool enter) {
   open(Over::Confirm);
 }
 void openSettings() { open(Over::Settings); }
-bool overlayOpen() { return g_over != Over::None; }
+bool overlayOpen() { return overlayLayer() != 0; }
+int overlayLayer() { return g_choosing ? 2 : g_over != Over::None; }
 void overlays() {
-  if (g_fresh) in.pressed = false, in.clicks.clear();  // a tap goes down and up at once, and isn't meant for the box it opened as well
-  const float a = anim(hid("over"), overlayOpen() && g_over != Over::Choose ? 1.f : 0.f, 26.f);
+  // A tap goes down and up at once, and isn't meant for what it opened as well.
+  auto fresh = [] {
+    if (g_fresh) in.pressed = false, in.clicks.clear();
+    g_fresh = false;
+  };
+  fresh();
+  const float a = anim(hid("over"), g_over != Over::None ? 1.f : 0.f, 26.f);
   if (a > 0.01f) fill({0, 0, G.W, G.H}, col(0x020306, 0.55f * a));
   if (g_over == Over::Find) findOver();
   else if (g_over == Over::Settings) settingsOver();
-  else if (g_over == Over::Choose) chooseOver();
   else if (g_over == Over::Confirm) confirmOver();
-  g_fresh = false;
+  if (g_choosing) {
+    fresh();
+    setLayer(2);
+    chooseOver();
+    setLayer(1);
+  }
   notice();
 }
 

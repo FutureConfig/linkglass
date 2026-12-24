@@ -28,6 +28,41 @@ std::string leaseText(double s) {
   const long long n = static_cast<long long>(s);
   return n % 86400 == 0 ? fc::plural(n / 86400, "day", "days") : n % 3600 == 0 ? fc::plural(n / 3600, "hour", "hours") : fc::spanOf(s);
 }
+std::string limitText(const SpeedLimit& l) {
+  auto rate = [](int kbit) { return kbit < 1000 ? fc::fmt("%d kbps", kbit) : kbit % 1000 ? fc::fmt("%.1f Mbps", kbit / 1000.0) : fc::fmt("%d Mbps", kbit / 1000); };
+  if (l.none()) return "No limit";
+  return (l.down < 0 ? "" : rate(l.down) + " down") + (l.down < 0 || l.up < 0 ? "" : ", ") + (l.up < 0 ? "" : rate(l.up) + " up");
+}
+std::string countryName(const std::string& code) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::string> known;
+  std::lock_guard<std::mutex> lk(mu);
+  auto [it, fresh] = known.emplace(code, code);
+  if (fresh && code.size() == 2) {
+    wchar_t name[128];
+    std::wstring w = fc::wide(code);
+    if (GetGeoInfoEx(w.data(), GEO_FRIENDLYNAME, name, static_cast<int>(std::size(name))) > 0) it->second = fc::utf8(name);
+  }
+  return it->second;
+}
+std::string topicName(const std::string& category) {
+  static const std::unordered_map<std::string, std::string> known = {{"advertisement", "Ads"}, {"apis", "APIs"}, {"cipa", "CIPA"}, {"dga", "DGA"}, {"dns", "DNS"}, {"ecommerce", "E-commerce"}, {"ip", "IP"}, {"it", "IT"}, {"voip", "VoIP"}, {"and", "and"}, {"for", "for"}, {"of", "of"}, {"to", "to"}};
+  std::vector<std::string> v = fc::split(fc::lower(category), '_');
+  for (std::string& w : v) {
+    if (const auto it = known.find(w); it != known.end()) w = it->second;
+    else if (!w.empty()) w[0] = static_cast<char>(toupper(static_cast<unsigned char>(w[0])));
+  }
+  return fc::join(v, " ");
+}
+DnsForm formOf(DnsRecord::Type t) {
+  static constexpr DnsForm all[] = {{"A_RECORD", "ipv4Address"}, {"AAAA_RECORD", "ipv6Address"}, {"CNAME_RECORD", "targetDomain"}, {"MX_RECORD", "mailServerDomain"}, {"TXT_RECORD", "text"}, {"SRV_RECORD", "serverDomain"}, {"FORWARD_DOMAIN", "ipAddress"}, {"", ""}};
+  return all[t];
+}
+std::string nameOf(const DnsRecord& r) { return r.type == DnsRecord::Srv ? r.service + "." + r.protocol + "." + r.domain : r.domain; }
+const char* typeName(DnsRecord::Type t) {
+  static constexpr const char* all[] = {"A", "AAAA", "CNAME", "MX", "TXT", "SRV", "Forward", "Other"};
+  return all[t];
+}
 std::string stateName(const Device& d) {
   switch (d.state) {
     case 0: return "Offline";
@@ -296,7 +331,7 @@ Device device(Json d, const Net& n) {
   o.id = d["_id"].str();
   o.ext = d["external_id"].str();
   o.mac = fc::lower(d["mac"].view());
-  o.name = d["name"].str();
+  o.name = o.given = d["name"].str();
   o.code = d["model"].str();
   auto m = n.models.find(o.code);
   if (m == n.models.end()) m = n.models.find(d["shortname"].str());
@@ -336,6 +371,8 @@ Device device(Json d, const Net& n) {
   o.experience = d["satisfaction"].i(-1);
   if (d["stp_priority"]) o.stpPriority = d["stp_priority"].i(-1);
   o.stpVersion = d["stp_version"].str(), o.stpRoot = fc::lower(d["root_switch"].view());
+  o.led = d["led_override"].str(o.kind == Kind::Ap ? "default" : "");
+  o.locating = d["locating"].flag();
   o.quickScan = !d["wifi_caps2"].isNum() || (d["wifi_caps2"].i64() & 128) != 0;
   for (Json r : d["scan_radio_table"]) o.scanRadio |= r["radio"].view() == "scan";
   for (Json p : d["port_table"])
@@ -393,6 +430,7 @@ void internet(Json d, Net& n) {
     o.latency = w["latency"].num();
     o.availability = w["availability"].num(-1);
     if (std::string isp = d["geo_info"][key]["isp_name"].str(d["last_geo_info"][key]["isp_name"].view()); !isp.empty()) o.isp = isp;
+    o.country = d["geo_info"][key]["country_code"].str(o.country);
     Json s = d["uptime_stats"][key];
     o.monitors.clear();
     for (const char* list : {"monitors", "alerting_monitors"})
@@ -408,6 +446,8 @@ void internet(Json d, Net& n) {
     any |= w.active;
   }
   dress(n);
+  const Json tests = d["speedtest-pending-interfaces"];  // an older console only has the state of the last test
+  n.testing = tests.isArr() ? tests.size() > 0 : d["speedtest-status"]["status_summary"].i() == 1;
   for (Json t : d["network_table"]) {
     const std::string id = t["_id"].str();
     for (Network& w : n.networks) {
@@ -488,6 +528,9 @@ Client person(Json s) {
   c.ip = s["last_ip"].str();
   if (s["use_fixedip"].flag()) c.fixedIp = s["fixed_ip"].str();
   if (s["local_dns_record_enabled"].flag()) c.dns = s["local_dns_record"].str();
+  c.note = s["note"].str(), c.limit = s["usergroup_id"].str();
+  if (s["fixed_ap_enabled"].flag()) c.lock = fc::lower(s["fixed_ap_mac"].view());
+  if (s["fingerprint_override"].flag()) c.type = s["dev_id_override"].i64();
   c.networkId = s["last_connection_network_id"].str();
   if (s["virtual_network_override_enabled"].flag() && s["virtual_network_override_id"].isStr()) c.networkId = s["virtual_network_override_id"].str();
   c.network = s["last_connection_network_name"].str();
@@ -509,7 +552,7 @@ void settle(Net& n) {
     listed[c.mac] = true;
     const Client* k = n.record(c.mac);
     if (!k) continue;
-    c.id = k->id, c.blocked = k->blocked, c.fixedIp = k->fixedIp, c.dns = k->dns;
+    c.id = k->id, c.blocked = k->blocked, c.fixedIp = k->fixedIp, c.dns = k->dns, c.note = k->note, c.lock = k->lock, c.limit = k->limit, c.type = k->type;
     if (!k->name.empty() || c.kept) c.name = k->name;  // the other lists have another name for those without one
   }
   for (const auto& [mac, k] : *n.known) {
@@ -600,6 +643,7 @@ void clientFacts(Json data, Net& n) {
     f.model = s["model_name"].str();
     f.maker = s["oui"].str();
     f.network = s["network_name"].str();
+    f.type = s["fingerprint"]["has_override"].flag() ? s["fingerprint"]["dev_id_override"].i64() : 0;
     f.dayBytes = s["usage_bytes"].num();
     const auto at = n.clientAt.find(mac);
     if (at == n.clientAt.end() || at->second >= static_cast<int>(n.clients.size())) continue;
@@ -637,9 +681,31 @@ void past(Json data, Net& n) {
 void records(Json data, Net& n) {
   auto all = std::make_shared<std::unordered_map<std::string, Client>>();
   for (Json s : data)
-    if (Client c = person(s); !c.mac.empty()) all->insert_or_assign(c.mac, std::move(c));
+    if (Client c = person(s); !c.mac.empty()) c.online = false, all->insert_or_assign(c.mac, std::move(c));  // who is online is in the other lists
+  // Who had a record and has none now was removed on the console.
+  if (n.known) std::erase_if(n.clients, [&](const Client& c) { return !c.online && n.record(c.mac) && !all->count(c.mac); });
   n.known = std::move(all);
   settle(n);
+}
+void limits(Json data, Net& n) {
+  n.limits.clear();
+  for (Json g : data) n.limits.push_back({g["_id"].str(), g["name"].str(), g["qos_rate_max_down"].i(-1), g["qos_rate_max_up"].i(-1), g["attr_no_delete"].flag()});
+  std::stable_sort(n.limits.begin(), n.limits.end(), [](const SpeedLimit& a, const SpeedLimit& b) { return a.builtin != b.builtin ? a.builtin : fc::compareNatural(a.name, b.name) < 0; });
+}
+void types(Json data, Net& n) {
+  auto all = std::make_shared<std::vector<DeviceType>>();
+  std::unordered_map<std::string, std::string> kinds;
+  for (Json k : data["dev_type_ids"]) kinds[std::string(k.key())] = k.str();
+  for (Json t : data["dev_ids"]) {
+    DeviceType o{atoll(std::string(t.key()).c_str()), t["name"].str()};
+    if (const auto k = kinds.find(t["dev_type_id"].str()); k != kinds.end()) o.kind = k->second;
+    if (o.id > 0 && !o.name.empty()) all->push_back(std::move(o));
+  }
+  std::sort(all->begin(), all->end(), [](const DeviceType& a, const DeviceType& b) {
+    const int c = _stricmp(a.name.c_str(), b.name.c_str());
+    return c ? c < 0 : a.id < b.id;
+  });
+  n.types = std::move(all);
 }
 
 void networks(Json data, Net& n) {
@@ -851,12 +917,16 @@ void forwards(Json data, Net& n) {
   n.forwards.clear();
   for (Json f : data) {
     Forward o;
+    o.id = f["_id"].str();
     o.name = f["name"].str();
     o.proto = f["proto"].str();
     o.port = f["dst_port"].str();
     o.to = f["fwd"].str();
     o.toPort = f["fwd_port"].str();
     o.from = f["src"].str("any");
+    if (f["src_limiting_enabled"] && !f["src_limiting_enabled"].flag()) o.from = "any";  // what is left of an earlier limit
+    else if (f["src_limiting_type"].isStr() && f["src_limiting_type"].view() != "ip") o.from = "an address list", o.listed = true;
+    if (o.from.empty()) o.from = "any";
     o.wan = f["pfwd_interface"].str();
     o.upnp = f["is_upnp"].i() != 0 || f["is_upnp"].flag();
     o.on = o.upnp || f["enabled"].flag(true);
@@ -867,6 +937,56 @@ void forwards(Json data, Net& n) {
     n.forwards.push_back(std::move(o));
   }
   std::stable_sort(n.forwards.begin(), n.forwards.end(), [](const Forward& a, const Forward& b) { return a.upnp < b.upnp; });
+}
+
+void detours(Json data, Net& n) {
+  n.detours.clear();
+  for (Json r : data) {
+    Detour o;
+    o.id = r["_id"].str(), o.name = r["description"].str(r["name"].view()), o.link = r["network_id"].str();
+    o.on = r["enabled"].flag(true), o.strict = r["kill_switch_enabled"].flag();
+    const std::string what = r["matching_target"].str("INTERNET");
+    if (what == "DOMAIN") {
+      o.what = Detour::Domains;
+      for (Json d : r["domains"]) o.values.push_back(d["domain"].str(d.view()));
+    } else if (what == "REGION") {
+      o.what = Detour::Regions, o.values = r["regions"].strings();
+    } else if (what == "IP") {
+      o.what = Detour::Addresses;
+      for (Json a : r["ip_addresses"]) o.values.push_back(a["ip_or_subnet"].str(a.view()));
+      for (Json a : r["ip_ranges"]) o.values.push_back(a["ip_start"].str() + "-" + a["ip_stop"].str());
+    }
+    for (Json t : r["target_devices"]) {
+      const std::string type = t["type"].str();
+      if (type == "ALL_CLIENTS") o.everyone = true;
+      else if (!t["client_mac"].view().empty()) o.clients.push_back(fc::lower(t["client_mac"].view()));
+      else if (!t["network_id"].view().empty()) o.networks.push_back(t["network_id"].str());
+    }
+    n.detours.push_back(std::move(o));
+  }
+}
+
+void site(Json data, Net& n) {
+  for (Json s : data)
+    if (s["internalReference"].view() == "default") n.site = s["id"].str();
+  if (n.site.empty()) n.missing["dns"] = "The console lists no site";  // the records are asked for by its id
+}
+void dns(Json data, Net& n) {
+  n.dns.clear();
+  auto one = [&](Json r) {
+    DnsRecord o;
+    o.type = DnsRecord::Other;
+    o.id = r["id"].str(), o.domain = r["domain"].str(), o.on = r["enabled"].flag(true);
+    for (int t = 0; t < DnsRecord::Other; t++)
+      if (const DnsForm f = formOf(static_cast<DnsRecord::Type>(t)); r["type"].view() == f.type) o.type = static_cast<DnsRecord::Type>(t), o.value = r[f.value].str();
+    o.service = r["service"].str(), o.protocol = r["protocol"].str();
+    o.ttl = r["ttlSeconds"].i(), o.priority = r["priority"].i(), o.weight = r["weight"].i(), o.port = r["port"].i();
+    n.dns.push_back(std::move(o));
+  };
+  if (data.isObj()) one(data);  // a single record, asked for by its id
+  else
+    for (Json r : data) one(r);
+  std::stable_sort(n.dns.begin(), n.dns.end(), [](const DnsRecord& a, const DnsRecord& b) { return fc::compareNatural(a.domain, b.domain) < 0; });
 }
 
 void leases(Json data, Net& n) {
@@ -931,10 +1051,15 @@ void filters(Json data, Net& n) {
     o.id = f["id"].str(f["_id"].view()), o.name = f["name"].str(), o.schedule = scheduleText(f["schedule"]);
     o.on = f["enabled"].flag(true);
     o.networks = f["network_ids"].strings(), o.clients = f["client_macs"].strings(), o.categories = f["categories"].strings();
-    o.blocked = f["block_list"].strings(), o.allowed = f["allow_list"].strings();
+    o.blocked = f["block_list"].strings(), o.allowed = f["allow_list"].strings(), o.safe = f["safe_search"].strings();
     o.ads = std::find(o.categories.begin(), o.categories.end(), "ADVERTISEMENT") != o.categories.end();
     n.filters.push_back(std::move(o));
   }
+}
+
+void topics(Json data, Net& n) {
+  n.topics = data.strings();
+  std::sort(n.topics.begin(), n.topics.end(), [](const std::string& a, const std::string& b) { return topicName(a) < topicName(b); });
 }
 
 /** The console has a row for each access point that hears a network. Here they are one. */

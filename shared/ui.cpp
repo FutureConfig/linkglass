@@ -297,21 +297,98 @@ struct ClipboardLock {
 };
 bool g_ownClipboard = false;
 std::wstring g_clip;
-std::wstring pasteText() {
-  std::wstring out;
-  if (g_ownClipboard) return g_clip;
-  ClipboardLock lk;
-  if (!lk.ok) return out;
-  if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-    if (auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
-      for (; *p && out.size() < 512; p++)
-        if (*p >= 32) out += *p;
-      GlobalUnlock(h);
+/** What is on the clipboard, without its line breaks unless `lines` are wanted. */
+std::wstring pasteText(size_t most, bool lines) {
+  std::wstring s, out;
+  if (g_ownClipboard) s = g_clip;
+  else {
+    ClipboardLock lk;
+    if (!lk.ok) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+      if (auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+        s.assign(p, wcsnlen(p, most * 2));
+        GlobalUnlock(h);
+      }
     }
   }
+  for (wchar_t c : s)
+    if (out.size() < most && (c >= 32 || (lines && c == L'\n'))) out += c;
   return out;
 }
 bool wordish(wchar_t c) { return iswalnum(c) != 0; }
+
+/** What the keys do to a field that has the focus. With several lines, `across` says where the caret goes by those that lead from one to another. */
+bool typeInto(TextField& f, size_t most, const std::function<size_t(int)>& across = nullptr) {
+  bool changed = false;
+  auto lo = [&] { return std::min(f.caret, f.anchor); };
+  auto hi = [&] { return std::max(f.caret, f.anchor); };
+  auto cut = [&] {
+    if (lo() == hi()) return false;
+    const size_t at = lo();
+    f.w.erase(at, hi() - at);
+    f.caret = f.anchor = at;
+    return true;
+  };
+  auto put = [&](const std::wstring& s) {
+    if (s.empty() || f.w.size() - (hi() - lo()) + s.size() > most) return;
+    cut();
+    f.w.insert(f.caret, s);
+    f.caret = f.anchor = f.caret + s.size();
+    changed = true;
+  };
+  for (auto it = in.keys.begin(); it != in.keys.end();) {
+    const Key k = *it;
+    bool used = true, along = false;
+    auto go = [&](size_t to) {
+      f.caret = to;
+      if (!k.shift) f.anchor = to;
+    };
+    auto word = [&](int dir) {
+      size_t p = f.caret;
+      if (f.password) return dir < 0 ? size_t(0) : f.w.size();
+      if (dir < 0) {
+        while (p > 0 && !wordish(f.w[p - 1])) p--;
+        while (p > 0 && wordish(f.w[p - 1])) p--;
+      } else {
+        while (p < f.w.size() && wordish(f.w[p])) p++;
+        while (p < f.w.size() && !wordish(f.w[p])) p++;
+      }
+      return p;
+    };
+    if (k.alt) used = false;
+    else if (k.vk == VK_LEFT) go(k.ctrl ? word(-1) : !k.shift && lo() != hi() ? lo() : f.caret ? f.caret - 1 : 0);
+    else if (k.vk == VK_RIGHT) go(k.ctrl ? word(1) : !k.shift && lo() != hi() ? hi() : std::min(f.caret + 1, f.w.size()));
+    else if (across && (k.vk == VK_UP || k.vk == VK_DOWN)) go(across(k.vk)), along = true;
+    else if (across && !k.ctrl && (k.vk == VK_HOME || k.vk == VK_END)) go(across(k.vk));
+    else if (across && !k.ctrl && k.vk == VK_RETURN) put(L"\n");
+    else if (k.vk == VK_HOME) go(0);
+    else if (k.vk == VK_END) go(f.w.size());
+    else if (k.vk == VK_BACK || k.vk == VK_DELETE) {
+      if (!cut()) {
+        size_t to = k.vk == VK_BACK ? (k.ctrl ? word(-1) : f.caret ? f.caret - 1 : 0) : (k.ctrl ? word(1) : std::min(f.caret + 1, f.w.size()));
+        f.anchor = to;
+        cut();
+      }
+      changed = true;
+    } else if (k.ctrl && k.vk == 'A') f.anchor = 0, f.caret = f.w.size();
+    else if (k.ctrl && k.vk == 'V') put(pasteText(most, across != nullptr));
+    else if (k.ctrl && (k.vk == 'C' || k.vk == 'X')) {
+      if (!f.password && lo() != hi()) {
+        copyText(fc::utf8(f.w.substr(lo(), hi() - lo())));
+        if (k.vk == 'X') changed = cut();
+      }
+    } else used = false;
+    if (used) {
+      if (!along) f.goal = -1;
+      f.blink = now();
+      it = in.keys.erase(it);
+    } else ++it;
+  }
+  for (wchar_t c : in.chars)
+    if (c >= 32 && c != 127) put(std::wstring(1, c)), f.blink = now(), f.goal = -1;
+  in.chars.clear();
+  return changed;
+}
 }  // namespace
 
 void ownClipboard() { g_ownClipboard = true; }
@@ -363,68 +440,7 @@ bool textField(TextField& f, const R& r, std::string_view placeholder, bool sear
       if (c.dbl && r.has(c.x, c.y)) f.anchor = 0, f.caret = f.w.size();
   }
   if (f.focused && painting() && active()) {
-    auto lo = [&] { return std::min(f.caret, f.anchor); };
-    auto hi = [&] { return std::max(f.caret, f.anchor); };
-    auto cut = [&] {
-      if (lo() == hi()) return false;
-      f.w.erase(lo(), hi() - lo());
-      f.caret = f.anchor = lo();
-      return true;
-    };
-    auto put = [&](const std::wstring& s) {
-      cut();
-      if (f.w.size() + s.size() > 512) return;
-      f.w.insert(f.caret, s);
-      f.caret = f.anchor = f.caret + s.size();
-      changed = true;
-    };
-    for (auto it = in.keys.begin(); it != in.keys.end();) {
-      const Key k = *it;
-      bool used = true;
-      auto go = [&](size_t to) {
-        f.caret = to;
-        if (!k.shift) f.anchor = to;
-      };
-      auto word = [&](int dir) {
-        size_t p = f.caret;
-        if (f.password) return dir < 0 ? size_t(0) : f.w.size();
-        if (dir < 0) {
-          while (p > 0 && !wordish(f.w[p - 1])) p--;
-          while (p > 0 && wordish(f.w[p - 1])) p--;
-        } else {
-          while (p < f.w.size() && wordish(f.w[p])) p++;
-          while (p < f.w.size() && !wordish(f.w[p])) p++;
-        }
-        return p;
-      };
-      if (k.alt) used = false;
-      else if (k.vk == VK_LEFT) go(k.ctrl ? word(-1) : !k.shift && lo() != hi() ? lo() : f.caret ? f.caret - 1 : 0);
-      else if (k.vk == VK_RIGHT) go(k.ctrl ? word(1) : !k.shift && lo() != hi() ? hi() : std::min(f.caret + 1, f.w.size()));
-      else if (k.vk == VK_HOME) go(0);
-      else if (k.vk == VK_END) go(f.w.size());
-      else if (k.vk == VK_BACK || k.vk == VK_DELETE) {
-        if (!cut()) {
-          size_t to = k.vk == VK_BACK ? (k.ctrl ? word(-1) : f.caret ? f.caret - 1 : 0) : (k.ctrl ? word(1) : std::min(f.caret + 1, f.w.size()));
-          f.anchor = to;
-          cut();
-        }
-        changed = true;
-      } else if (k.ctrl && k.vk == 'A') f.anchor = 0, f.caret = f.w.size();
-      else if (k.ctrl && k.vk == 'V') put(pasteText());
-      else if (k.ctrl && (k.vk == 'C' || k.vk == 'X')) {
-        if (!f.password && lo() != hi()) {
-          copyText(fc::utf8(f.w.substr(lo(), hi() - lo())));
-          if (k.vk == 'X') changed = cut();
-        }
-      } else used = false;
-      if (used) {
-        f.blink = now();
-        it = in.keys.erase(it);
-      } else ++it;
-    }
-    for (wchar_t c : in.chars)
-      if (c >= 32 && c != 127) put(std::wstring(1, c)), f.blink = now();
-    in.chars.clear();
+    changed = typeInto(f, 512);
     if (changed) shown = f.password ? std::wstring(f.w.size(), L'\x2022') : f.w;
     const float cx = xOf(f.caret);
     if (cx - f.scroll > box.w - 2) f.scroll = cx - box.w + 2;
@@ -456,6 +472,70 @@ bool textField(TextField& f, const R& r, std::string_view placeholder, bool sear
     if (std::fmod(now() - f.blink, 1.06) < 0.6) fill({box.x + xOf(std::min(f.caret, shown.size())) - f.scroll, box.cy() - 8, 1.3f, 16}, col(pal::text));
   }
   popClip();
+  return changed;
+}
+
+bool textArea(TextField& f, const R& r, std::string_view placeholder, size_t most) {
+  constexpr float kLead = 19;
+  const R box{r.x + 10, r.y + 7, r.w - 22, r.h - 14};
+  const bool hov = hover(r);
+  if (hov) cursor(IDC_IBEAM);
+  std::string s = fc::utf8(f.w);
+  auto index = [&](float x, float y) { return std::min(paraIndex(box.w, F_BODY, s, kLead, x, y), f.w.size()); };
+  auto under = [&] { return index(in.mx - box.x, in.my - box.y + f.scroll); };
+  auto at = [&] { return paraPoint(box.w, F_BODY, s, kLead, f.caret); };
+  bool changed = false;
+  if (painting() && active()) {
+    const size_t was = f.caret;
+    if (in.pressed && r.has(in.mx, in.my)) {
+      f.focused = true, f.blink = now(), f.goal = -1;
+      f.caret = f.anchor = under();
+    } else if (in.pressed) {
+      f.focused = false;
+    } else if (f.focused && in.down && r.has(in.downX, in.downY)) {
+      f.caret = under();
+    }
+    for (Click& c : in.clicks)
+      if (c.dbl && r.has(c.x, c.y)) {
+        while (f.anchor > 0 && wordish(f.w[f.anchor - 1])) f.anchor--;
+        while (f.caret < f.w.size() && wordish(f.w[f.caret])) f.caret++;
+      }
+    if (f.focused)
+      changed = typeInto(f, most, [&](int vk) {
+        s = fc::utf8(f.w);
+        const Pt p = at();
+        if (vk == VK_HOME) return index(-1, p.y + kLead / 2);
+        if (vk == VK_END) return index(1e5f, p.y + kLead / 2);
+        if (f.goal < 0) f.goal = p.x;
+        const float y = p.y + kLead * (vk == VK_UP ? -0.5f : 1.5f);
+        return y < 0 ? size_t(0) : y > paraPoint(box.w, F_BODY, s, kLead, f.w.size()).y + kLead ? f.w.size() : index(f.goal, y);
+      });
+    if (changed) s = fc::utf8(f.w);
+    const float high = paraPoint(box.w, F_BODY, s, kLead, f.w.size()).y + kLead, before = f.scroll;
+    f.scroll -= wheelIn(r) * 3 * kLead;
+    if (changed || f.caret != was) f.scroll = std::clamp(f.scroll, at().y + kLead - box.h, at().y);
+    f.scroll = std::clamp(f.scroll, 0.f, std::max(0.f, high - box.h));
+    if (f.scroll != before) dirty(2);
+  }
+  rfill(r, 8, col(pal::field));
+  if (f.focused) rstroke(r.inset(-1), 9, acc(pal::cyan), 1.6f);
+  else rstroke(r, 8, col(hov ? pal::borderHover : pal::border));
+  pushClip({box.x - 1, r.y + 2, box.w + 3, r.h - 4});
+  if (s.empty()) para({box.x, box.y, box.w, 0}, F_BODY, col(pal::dim), placeholder, kLead);
+  if (f.focused && f.caret != f.anchor)
+    for (const R& x : paraRange(box.w, F_BODY, s, kLead, std::min(f.caret, f.anchor), std::max(f.caret, f.anchor) - std::min(f.caret, f.anchor)))
+      fill({box.x + x.x, box.y + x.y - f.scroll, std::max(3.f, x.w), x.h}, acc(pal::cyan, 0.3f));
+  para({box.x, box.y - f.scroll, box.w, 0}, F_BODY, col(pal::text), s, kLead);
+  if (f.focused) {
+    Dyn d;
+    const Pt p = at();
+    if (std::fmod(now() - f.blink, 1.06) < 0.6) fill({box.x + p.x, box.y + p.y - f.scroll + 1.5f, 1.3f, 16}, col(pal::text));
+  }
+  popClip();
+  if (const float high = paraPoint(box.w, F_BODY, s, kLead, f.w.size()).y + kLead; high > box.h + 1) {
+    const float barH = std::max(18.f, box.h * box.h / high);
+    rfill({r.r() - 7, box.y + (box.h - barH) * f.scroll / (high - box.h), 4, barH}, 2, col(0x2A3348));
+  }
   return changed;
 }
 
