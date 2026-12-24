@@ -432,7 +432,7 @@ std::vector<Visit> lived(int i, double now) {
     auto [from, to] = *it;
     if (to < oldest) continue;
     if (from < cut && to > cut) {
-      v.push_back({from, cut - 2, {}});
+      if (cut - from > 600) v.push_back({from, cut - 2, {}});  // whoever had only just come is there from afterwards
       from = cut + 150 + 200 * h(.9);
       if (to - from < 600) continue;
     }
