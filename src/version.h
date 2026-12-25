@@ -2,9 +2,9 @@
 // The app's name and version. Everything that shows either takes it from here (build.cmd reads the exe's name too).
 #define APP_NAME "Linkglass"
 #define APP_EXE "linkglass"
-#define APP_VERSION "0.2.0"
+#define APP_VERSION "0.3.0"
 #define APP_VERSION_MAJOR 0
-#define APP_VERSION_MINOR 2
+#define APP_VERSION_MINOR 3
 #define APP_VERSION_PATCH 0
 
 #define APP_WIDE2(s) L##s
