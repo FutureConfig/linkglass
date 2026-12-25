@@ -311,8 +311,10 @@ std::wstring pasteText(size_t most, bool lines) {
       }
     }
   }
+  out.reserve(std::min(most, s.size()));
   for (wchar_t c : s)
     if (out.size() < most && (c >= 32 || (lines && c == L'\n'))) out += c;
+  fc::wipe(s);  // it can be a password
   return out;
 }
 bool wordish(wchar_t c) { return iswalnum(c) != 0; }
@@ -320,6 +322,7 @@ bool wordish(wchar_t c) { return iswalnum(c) != 0; }
 /** What the keys do to a field that has the focus. With several lines, `across` says where the caret goes by those that lead from one to another. */
 bool typeInto(TextField& f, size_t most, const std::function<size_t(int)>& across = nullptr) {
   bool changed = false;
+  if (f.password && f.w.capacity() < most) f.w.reserve(most);  // growing would leave copies of a password behind
   auto lo = [&] { return std::min(f.caret, f.anchor); };
   auto hi = [&] { return std::max(f.caret, f.anchor); };
   auto cut = [&] {
@@ -371,10 +374,17 @@ bool typeInto(TextField& f, size_t most, const std::function<size_t(int)>& acros
       }
       changed = true;
     } else if (k.ctrl && k.vk == 'A') f.anchor = 0, f.caret = f.w.size();
-    else if (k.ctrl && k.vk == 'V') put(pasteText(most, across != nullptr));
+    else if (k.ctrl && k.vk == 'V') {
+      std::wstring s = pasteText(most, across != nullptr);
+      put(s);
+      fc::wipe(s);
+    }
     else if (k.ctrl && (k.vk == 'C' || k.vk == 'X')) {
-      if (!f.password && lo() != hi()) {
-        copyText(fc::utf8(f.w.substr(lo(), hi() - lo())));
+      if ((!f.password || f.shown) && lo() != hi()) {
+        std::wstring part = f.w.substr(lo(), hi() - lo());
+        std::string s = fc::utf8(part);
+        copyText(s, f.password);
+        if (f.password) fc::wipe(part), fc::wipe(s);
         if (k.vk == 'X') changed = cut();
       }
     } else used = false;
@@ -392,20 +402,30 @@ bool typeInto(TextField& f, size_t most, const std::function<size_t(int)>& acros
 }  // namespace
 
 void ownClipboard() { g_ownClipboard = true; }
-bool copyText(std::string_view s) {
-  const std::wstring w = fc::wide(s);
-  if (g_ownClipboard) return g_clip = w, true;
-  ClipboardLock lk;
-  if (!lk.ok || !EmptyClipboard()) return false;
-  HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+namespace {
+bool onClipboard(UINT format, const void* data, size_t size) {
+  HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, size);
   if (!h) return false;
   if (void* p = GlobalLock(h)) {
-    memcpy(p, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+    memcpy(p, data, size);
     GlobalUnlock(h);
-    if (SetClipboardData(CF_UNICODETEXT, h)) return true;
+    if (SetClipboardData(format, h)) return true;
   }
   GlobalFree(h);
   return false;
+}
+}  // namespace
+bool copyText(std::string_view s, bool secret) {
+  std::wstring w = fc::wide(s);
+  bool done = false;
+  if (g_ownClipboard) {
+    g_clip = w, done = true;
+  } else if (ClipboardLock lk; lk.ok && EmptyClipboard()) {
+    const DWORD yes = 1;
+    done = (!secret || onClipboard(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &yes, sizeof yes)) && onClipboard(CF_UNICODETEXT, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+  }
+  if (secret) fc::wipe(w);
+  return done;
 }
 
 bool textField(TextField& f, const R& r, std::string_view placeholder, bool search, std::string_view hint) {
@@ -414,13 +434,21 @@ bool textField(TextField& f, const R& r, std::string_view placeholder, bool sear
   if (hov) cursor(IDC_IBEAM);
   const float padL = search ? 32.f : 10.f;
   const int font = r.h < 30 ? F_SMALL : F_BODY;
-  std::wstring shown = f.password ? std::wstring(f.w.size(), L'\x2022') : f.w;
   const R box{r.x + padL, r.y, r.w - padL - 10, r.h};
-  auto xOf = [&](size_t i) { return textW(font, fc::utf8(shown.substr(0, i))); };
+  // What has been measured or drawn is remembered for a while. The characters of a password go there one by one, so that nothing has the whole.
+  const bool dots = f.password && !f.shown, apart = f.password && f.shown;
+  auto first = [&](size_t i) { return fc::utf8(dots ? std::wstring(i, L'\x2022') : f.w.substr(0, i)); };
+  auto one = [&](size_t i) { return fc::utf8(std::wstring(1, f.w[i])); };
+  auto xOf = [&](size_t i) {
+    if (!apart) return textW(font, first(i));
+    float x = 0;
+    for (size_t k = 0; k < i; k++) x += textW(font, one(k));
+    return x;
+  };
   auto indexAt = [&](float x) {
     size_t best = 0;
     float bd = 1e9f;
-    for (size_t i = 0; i <= shown.size(); i++) {
+    for (size_t i = 0; i <= f.w.size(); i++) {
       float d = std::fabs(xOf(i) - (x - box.x + f.scroll));
       if (d < bd) bd = d, best = i;
     }
@@ -441,11 +469,10 @@ bool textField(TextField& f, const R& r, std::string_view placeholder, bool sear
   }
   if (f.focused && painting() && active()) {
     changed = typeInto(f, 512);
-    if (changed) shown = f.password ? std::wstring(f.w.size(), L'\x2022') : f.w;
     const float cx = xOf(f.caret);
     if (cx - f.scroll > box.w - 2) f.scroll = cx - box.w + 2;
     if (cx - f.scroll < 0) f.scroll = cx;
-    f.scroll = std::clamp(f.scroll, 0.f, std::max(0.f, xOf(shown.size()) - box.w + 4));
+    f.scroll = std::clamp(f.scroll, 0.f, std::max(0.f, xOf(f.w.size()) - box.w + 4));
   }
   rfill(r, 8, col(pal::field));
   if (f.focused) rstroke(r.inset(-1), 9, acc(pal::cyan), 1.6f);
@@ -458,18 +485,19 @@ bool textField(TextField& f, const R& r, std::string_view placeholder, bool sear
     textC(k.cx(), k.cy(), F_KEY, col(pal::dim), hint, 1);
   }
   pushClip({box.x - 1, box.y, box.w + 2, box.h});
-  const std::string s8 = fc::utf8(shown);
-  if (shown.empty()) textC(box.x, box.cy(), font, col(pal::dim), placeholder);
+  if (f.w.empty()) textC(box.x, box.cy(), font, col(pal::dim), placeholder);
   else {
     if (f.focused && f.caret != f.anchor) {
       const float a = xOf(std::min(f.caret, f.anchor)), b = xOf(std::max(f.caret, f.anchor));
       fill({box.x + a - f.scroll, box.cy() - 9, b - a, 18}, acc(pal::cyan, 0.3f));
     }
-    textC(box.x - f.scroll, box.cy(), font, col(pal::text), s8);
+    if (float x = box.x - f.scroll; !apart) textC(x, box.cy(), font, col(pal::text), first(f.w.size()));
+    else
+      for (size_t i = 0; i < f.w.size(); i++) x += textC(x, box.cy(), font, col(pal::text), one(i));
   }
   if (f.focused) {
     Dyn d;
-    if (std::fmod(now() - f.blink, 1.06) < 0.6) fill({box.x + xOf(std::min(f.caret, shown.size())) - f.scroll, box.cy() - 8, 1.3f, 16}, col(pal::text));
+    if (std::fmod(now() - f.blink, 1.06) < 0.6) fill({box.x + xOf(std::min(f.caret, f.w.size())) - f.scroll, box.cy() - 8, 1.3f, 16}, col(pal::text));
   }
   popClip();
   return changed;

@@ -1,6 +1,7 @@
 // What the gateway stops: who tried what and why, everything that is set up to block, and what can be done about a flow.
 #include "../app.h"
 #include "blocks.h"
+#include "forms.h"
 
 namespace app {
 
@@ -40,16 +41,14 @@ struct Plan {
   std::vector<Blocking::What> whats;
   std::vector<Blocking::Who> whos;
   int what = 0, who = 0;
-  bool timed = false, whole = false;  // at certain times; all day on certain days
-  uint8_t days = 127;
-  TextField from, until;
+  bool timed = false;  // only at certain times
+  forms::Times times;
   std::string called(Blocking::What w) const { return w == Blocking::App ? appOf(*f) : w == Blocking::Country ? countryName((f->way == Flow::Incoming ? f->from : f->to).region) : ""; }
   net::Change change(Blocking::What w, Blocking::Who by, const net::Hours& h = {}) const { return net::blocking(*N, *f, {w, by, h}, called(w)); }
 };
 Plan planFor(const std::shared_ptr<const Flow>& f) {
   Plan p{f, net::whats(*f), net::whos(*N, *f)};
   if (appOf(*f).empty()) std::erase(p.whats, Blocking::App);  // its name isn't known yet
-  p.from.set("21:00"), p.until.set("07:00");
   return p;
 }
 float blockForm(Plan& p, const R& r, net::Change& c, std::string& wrong, bool draw) {
@@ -58,15 +57,8 @@ float blockForm(Plan& p, const R& r, net::Change& c, std::string& wrong, bool dr
   const Flow::Side &away = in_ ? f.from : f.to, &home = in_ ? f.to : f.from;
   const Blocking::What what = p.whats[p.what];
   const Blocking::Who who = p.whos[p.who];
-  net::Hours h;
-  if (p.timed) {
-    const int from = net::minutesOf(p.from.value()), until = net::minutesOf(p.until.value());
-    h.days = p.days;
-    if (!p.whole && (from < 0 || until < 0)) wrong = "Enter times such as 21:00.";
-    else if (!p.whole) h.from = from, h.until = until;
-  }
-  c = p.change(what, who, h);
-  const net::Match& inner = in_ ? c.rule->policy.to : c.rule->policy.from;
+  c = p.change(what, who, p.timed ? p.times.hours(wrong) : net::Hours{});
+  const net::Match& inner = in_ ? c.rule->to : c.rule->from;
   const net::Network* w = who == Blocking::Network && !inner.values.empty() ? N->network(inner.values[0]) : nullptr;
 
   Lines l{r, draw};
@@ -77,29 +69,7 @@ float blockForm(Plan& p, const R& r, net::Change& c, std::string& wrong, bool dr
   for (Blocking::Who k : p.whos) names.push_back(k == Blocking::Client ? "Client" : k == Blocking::Network ? "Network" : "Zone");
   if (const int hit = l.pick(in_ ? "Destination" : "Source", names, p.who, who == Blocking::Client ? endName(home) : w ? w->name : net::zoneName(*N, inner.zoneId)); hit >= 0) p.who = hit, dirty(2);
   if (const int hit = l.pick("Schedule", {"Always", "Custom"}, p.timed); hit >= 0) p.timed = hit != 0, dirty(2);
-  if (!p.timed) return l.end();
-
-  l.name("Days");
-  constexpr float kApart = 5;
-  const float cw = (r.w - l.names - 6 * kApart) / 7;
-  static const char* const days[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-  for (int i = 0; draw && i < 7; i++)
-    if (chip({r.x + l.names + i * (cw + kApart), l.y, cw, 26}, days[i], p.days >> i & 1)) p.days ^= 1 << i, dirty(2);
-  l.y += 38;
-  l.name("Time");
-  if (draw) {
-    const float x = r.x + l.names;
-    if (checkbox(r.r() - 74, l.y + 4, "All Day", p.whole)) p.whole = !p.whole, dirty(2);
-    if (!p.whole) {
-      l.fields = {&p.from, &p.until};
-      bool typed = textField(p.from, {x, l.y - 1, 66, 28}, "21:00");
-      textC(x + 78, l.y + 13, F_BODY, col(pal::dim), "to", 1);
-      typed |= textField(p.until, {x + 90, l.y - 1, 66, 28}, "07:00");
-      if (typed) dirty(2);
-      if (h.from > h.until || (h.from && h.from == h.until)) textC(x + 164, l.y + 13, F_SMALL, col(pal::dim), "next day");
-    }
-  }
-  l.y += 42;
+  if (p.timed) p.times.lines(l);
   return l.end();
 }
 void block(const std::shared_ptr<const Flow>& f) {
@@ -642,6 +612,7 @@ void rulesSide(const R& r, const Barrier* b) {
   std::vector<Tool> countries = itemTools(N->regions, editRegions), buttons;
   countries.pop_back();  // it can't be deleted
   if (region) buttons = countries;
+  if (b && b->kind == Barrier::Policy && b->policy) buttons = policyTools(*b->policy);
   if (b && b->kind == Barrier::Content)
     for (const net::ContentFilter& f : N->filters)
       if (f.id == b->id) buttons = itemTools(f, [id = f.id] {

@@ -263,7 +263,8 @@ std::vector<Fact> about(const net::Network& w) {
   if (!names.empty()) f.push_back({"SSIDs", fc::listOf(names), pal::text, View{Page::Wifi, ""}});
   int ports = 0;
   for (const net::Device& d : N->devices)
-    for (const net::Port& p : d.ports) ports += p.networkId == w.id && p.up && !plugged(d, p.idx).gear;
+    for (const net::Port& p : d.ports)
+      if (const net::Network* in_ = N->network(p)) ports += in_->id == w.id && p.up && !plugged(d, p.idx).gear;
   if (ports) f.push_back({"Active Ports", std::to_string(ports)});
   return f;
 }

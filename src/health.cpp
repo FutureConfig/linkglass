@@ -88,7 +88,6 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
   };
   const Device* gw = n.gateway();
   const std::string gate = gw ? gw->mac : "";
-  auto dbm = [](int s) { return "\xE2\x88\x92" + std::to_string(std::abs(s)) + "\xC2\xA0""dBm"; };
 
   // The line to the internet.
   if (!n.wans.empty()) {
@@ -135,7 +134,7 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
   double used = 0, budget = 0;
   const Device* strained = nullptr;
   for (const Device& d : n.devices) {
-    if (!d.online()) gone.push_back(d.name), goneId = d.mac;
+    if (!d.online() && !d.updating()) gone.push_back(d.name), goneId = d.mac;
     if (d.upgradable) newer.push_back(d.name), newerId = d.mac;
     if (d.temp > -200 && (!warm || d.temp > warm->temp)) warm = &d;
     used += d.poeUsed, budget += d.poeBudget;
@@ -179,7 +178,7 @@ std::vector<Check> checks(const Net& n, const std::vector<Happening>& log, doubl
   } else {
     const Client& c = *weak[0];
     std::string why = c.retries >= 8 ? fc::fmt("Retry rate %.0f%%. A closer access point would help.", c.retries) : "A closer access point would help.";
-    add("Weak Signal", weak.size() == 1 ? nameOf(c) + ", " + dbm(c.signal) : std::to_string(weak.size()) + " clients, weakest: " + nameOf(c) + ", " + dbm(c.signal), 1, why, Check::OnClient, c.mac);
+    add("Weak Signal", weak.size() == 1 ? nameOf(c) + ", " + signalText(c.signal) : std::to_string(weak.size()) + " clients, weakest: " + nameOf(c) + ", " + signalText(c.signal), 1, why, Check::OnClient, c.mac);
   }
   struct Air {
     const Device* d;

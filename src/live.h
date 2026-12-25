@@ -66,11 +66,16 @@ class Source {
   virtual fc::HttpReply get(const std::string& path, int timeoutMs) = 0;
   /** A search, which is asked with POST because its filter goes in the body. */
   virtual fc::HttpReply ask(const std::string& path, const std::string& body, int timeoutMs) = 0;
-  /** Changes something. Only change.cpp and items.cpp call this. */
+  /** Changes something. Only change.cpp, policies.cpp, items.cpp and settings.cpp call this. */
   virtual fc::HttpReply send(fc::HttpsWriter::Method m, const std::string& path, const std::string& body) = 0;
   virtual bool demo() const { return false; }
   /** The address it is reached at. */
   virtual std::string address() const { return ""; }
+  virtual int port() const { return 443; }
+  /** The MACs of this PC, as the console knows it. */
+  virtual std::vector<std::string> here() const { return {}; }
+  /** The one of the adapter that has this address. */
+  virtual std::string adapter(const std::string&) const { return ""; }
   /** Lets go of every question still open. Nothing is asked after this. */
   virtual void cancel() {}
   /** What happened before the app was opened, if the source can tell. */
@@ -143,6 +148,10 @@ class Live {
   static inline double patience = 600;
   /** How long the console gets to show a change it accepted, in seconds. */
   static inline double settling = 15;
+  /** How long a device can take to install firmware before that counts as failed, in seconds. */
+  static inline double installing = 900;
+  /** How long it can take to begin with that. It has to download the firmware first. */
+  static inline double starting = 300;
 
  private:
   struct Job {
@@ -178,7 +187,7 @@ class Live {
   mutable std::mutex mu_;
   std::condition_variable wake_;
   bool stop_ = false, visible_ = true;
-  double heldUntil_ = 0, beat_ = 1, keptAt_ = 0, hoodAt_ = 0;
+  double heldUntil_ = 0, beat_ = 1, keptAt_ = 0, hoodAt_ = 0, hereAt_ = -1e9;
   std::vector<Job> jobs_;
   std::shared_ptr<const Net> net_;
   std::shared_ptr<const std::vector<Happening>> log_;
@@ -197,6 +206,12 @@ class Live {
   };
   std::unordered_map<std::string, Presence> presence_;
   std::unordered_map<std::string, double> gone_;  // devices and lines that are down, and since when
+  struct Install {
+    std::string from, to;  // the builds
+    double since = 0, takes = 0;
+    bool begun = false;
+  };
+  std::unordered_map<std::string, Install> installs_;  // devices that were told to install firmware
   std::map<std::pair<std::string, int>, std::pair<double, int64_t>> errorsAt_;  // each port's error count an hour ago or less
   bool met_ = false;                              // the first list of clients is in
   std::vector<std::thread> threads_;

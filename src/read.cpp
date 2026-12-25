@@ -19,11 +19,16 @@ const char* bandShort(Band b) {
 Band bandOf(std::string_view r) {
   return r == "ng" || r == "2g" ? Band::G2 : r == "na" || r == "5g" ? Band::G5 : r == "6e" || r == "6g" ? Band::G6 : Band::None;
 }
+const char* lockName(Wlan::Lock l) {
+  static constexpr const char* all[] = {"Open", "WPA2", "WPA2/WPA3", "WPA3", "Enterprise", "Other"};
+  return all[l];
+}
 std::string speedName(int mbps) {
   if (mbps <= 0) return "";
   if (mbps < 1000) return fc::fmt("%d Mbps", mbps);
   return mbps % 1000 ? fc::fmt("%.1f Gbps", mbps / 1000.0) : fc::fmt("%d Gbps", mbps / 1000);
 }
+std::string signalText(int dbm) { return (dbm < 0 ? "\xE2\x88\x92" : "") + std::to_string(std::abs(dbm)) + "\xC2\xA0""dBm"; }
 std::string leaseText(double s) {
   const long long n = static_cast<long long>(s);
   return n % 86400 == 0 ? fc::plural(n / 86400, "day", "days") : n % 3600 == 0 ? fc::plural(n / 3600, "hour", "hours") : fc::spanOf(s);
@@ -64,11 +69,11 @@ const char* typeName(DnsRecord::Type t) {
   return all[t];
 }
 std::string stateName(const Device& d) {
+  if (d.updating()) return d.awaiting() ? "Update Pending" : "Updating";
   switch (d.state) {
     case 0: return "Offline";
     case 1: return "Online";
     case 2: return "Pending Adoption";
-    case 4: return "Updating";
     case 5: return "Provisioning";
     case 6: return "Not Responding";
     case 7: return "Adopting";
@@ -114,6 +119,22 @@ std::string titleOf(const Net& n, const Alert& a) {
   for (const Wan& w : n.wans)
     if (w.key == a.wan) who = w.name;
   return who.empty() ? a.title : who + ": " + a.title;
+}
+std::string versionText(const std::string& build) {
+  const auto v = fc::split(build, '.');
+  const bool plain = v.size() == 4 && std::all_of(v.begin(), v.end(), [](const std::string& s) { return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos; });
+  return plain ? v[0] + "." + v[1] + "." + v[2] : build;
+}
+std::vector<bool> weekOf(const std::vector<Hours>& v) {
+  constexpr int kDay = 1440;
+  std::vector<bool> all(7 * kDay);
+  for (const Hours& h : v) {
+    const bool whole = h.from == h.until;
+    const int from = whole ? 0 : h.from, lasts = whole ? kDay : (h.until - h.from + kDay) % kDay;
+    for (int d = 0; d < 7; d++)
+      for (int m = 0; (h.days >> d & 1) && m < lasts; m++) all[(d * kDay + from + m) % all.size()] = true;
+  }
+  return all;
 }
 std::string hoursText(const Hours& h) {
   static const char* const days[] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
@@ -191,6 +212,19 @@ void Net::index() {
 }
 
 namespace read {
+bool givenName(const std::string& s) {
+  const std::string l = fc::lower(s);
+  size_t i = 0;
+  for (const char* head : {"port", "sfp28", "sfp+", "sfp", "qsfp28", "eth"})
+    if (fc::startsWith(l, head)) {
+      i = strlen(head);
+      break;
+    }
+  if (!i) return !s.empty();
+  while (i < l.size() && (l[i] == ' ' || l[i] == '-')) i++;
+  while (i < l.size() && isdigit(static_cast<unsigned char>(l[i]))) i++;
+  return i < l.size();
+}
 namespace {
 
 double when(Json j) {  // the console writes some times in seconds and some in milliseconds
@@ -209,30 +243,28 @@ int topOf(std::string_view m, int speed) {
   const int top = m == "FE" ? 100 : m == "2P5GE" ? 2500 : m == "5GE" ? 5000 : m == "SFP+" || m == "XG" || m == "10GE" ? 10000 : m == "SFP28" ? 25000 : fc::startsWith(m, "QSFP") ? 100000 : 1000;
   return std::max(top, speed);
 }
-/** "Port 7" and "SFP+ 2" are what a port is called when nobody has named it. */
-bool givenName(const std::string& s) {
-  const std::string l = fc::lower(s);
-  size_t i = 0;
-  for (const char* head : {"port", "sfp28", "sfp+", "sfp", "qsfp28", "eth"})
-    if (fc::startsWith(l, head)) {
-      i = strlen(head);
-      break;
-    }
-  if (!i) return !s.empty();
-  while (i < l.size() && (l[i] == ' ' || l[i] == '-')) i++;
-  while (i < l.size() && isdigit(static_cast<unsigned char>(l[i]))) i++;
-  return i < l.size();
+
+/** The speeds a port can be held to, from the console's bits for them. The last bit is for agreeing on one, which nearly all can. */
+std::vector<int> speedsOf(int64_t caps) {
+  static constexpr std::pair<int, int> bits[] = {{1, 10}, {3, 100}, {5, 1000}, {6, 2500}, {7, 5000}, {8, 10000}, {13, 25000}};
+  std::vector<int> v;
+  for (const auto& [bit, speed] : bits)
+    if (caps >> bit & 1) v.push_back(speed);
+  return v;
 }
 
-Port port(Json p) {
+/** `set`: what somebody has set for this port, if anybody has. The port itself only follows once the device reports again. */
+Port port(Json p, Json set) {
+  auto own = [&](const char* key) { return set[key] ? set[key] : p[key]; };
+  auto is = [&](const char* key) { return set["portconf_id"].view().empty() ? own(key) : p[key]; };  // a profile overrules the rest
   Port o;
   o.idx = p["port_idx"].i();
-  o.name = p["name"].str();
+  o.name = (set ? set : p)["name"].str();  // one that is set without a name has none, whatever the port was called before
   if (!givenName(o.name)) o.name.clear();
   const std::string media = p["media"].str("GE");
   o.media = mediaOf(media);
   o.up = p["up"].flag();
-  o.on = p["enable"].flag(true);
+  o.on = p["enable"].flag(true) && is("forward").view() != "disabled";
   o.speed = o.up ? p["speed"].i() : 0;  // an empty port still names a speed
   o.top = topOf(media, o.speed);
   o.uplink = p["is_uplink"].flag();
@@ -250,10 +282,17 @@ Port port(Json p) {
   o.drops = p["rx_dropped"].i64() + p["tx_dropped"].i64();
   o.linkDowns = p["link_down_count"].i();
   o.addresses = p["mac_table_count"].i();
-  o.networkId = p["native_networkconf_id"].str();
-  const std::string_view tag = p["tagged_vlan_mgmt"].view(), fwd = p["forward"].view();
+  o.networkId = is("native_networkconf_id").str();
+  const std::string_view tag = is("tagged_vlan_mgmt").view(), fwd = is("forward").view();
   o.tagged = tag == "block_all" || fwd == "native" ? Port::NoneOf : tag == "custom" ? Port::Some : Port::All;
-  o.excluded = p["excluded_networkconf_ids"].strings();
+  o.excluded = is("excluded_networkconf_ids").strings();
+  o.untold = !is("native_networkconf_id").isStr();
+  if (o.poe) o.poeMode = own("poe_mode").str("auto");
+  o.speeds = speedsOf(p["speed_caps"].i64());
+  if (set["autoneg"] && !set["autoneg"].flag()) o.held = set["speed"].i();
+  o.profile = set["portconf_id"].str();
+  if (o.job = is("op_mode").str(); o.job == "switch") o.job.clear();
+  o.reserved = is("port_security_enabled").flag() && is("port_security_mac_address").size() > 0;
   o.isolated = p["isolation"].flag();
   o.stp = p["stp_state"].str(), o.stpRole = p["stp_role"].str(), o.stpCost = p["stp_pathcost"].i();
   for (Json c : p["stp_state_change_count"]) o.stpChanges += c["change_count"].i();
@@ -292,6 +331,14 @@ void radios(Json d, Device& o) {
     a.streams = r["nss"].i();
     a.power = r["tx_power"].num();
     a.autoPower = r["tx_power_mode"].view() == "auto";
+    auto number = [&](const char* key) { return r[key].isStr() ? atoi(r[key].str().c_str()) : r[key].i(); };  // some are texts, and "auto" is none
+    a.setChannel = number("channel"), a.setWidth = number("ht"), a.powerMode = r["tx_power_mode"].str("auto");
+    if (a.powerMode == "custom") a.setPower = number("tx_power");
+    if (r["min_rssi_enabled"].flag()) a.floor = number("min_rssi");
+    a.least = r["min_txpower"].i(), a.most = r["max_txpower"].i();
+    const bool newer = r["is_11ac"].flag() || r["is_11ax"].flag() || r["is_11be"].flag(), wide = r["has_ht160"].flag();
+    a.widest = std::max(a.band == Band::G2 ? 40 : a.band == Band::G6 ? r["has_eht320"].flag() ? 320 : wide ? 160 : 80 : wide ? 160 : newer ? 80 : 40, a.setWidth);
+    a.radar = r["has_dfs"].flag() || r["has_fccdfs"].flag();
     a.standard = r["is_11be"].flag() ? "Wi-Fi 7" : r["is_11ax"].flag() ? "Wi-Fi 6" : r["is_11ac"].flag() ? "Wi-Fi 5" : "Wi-Fi 4";
     for (Json s : d["radio_table_stats"]) {
       if (s["radio"].view() != r["radio"].view() || s["name"].view() != r["name"].view()) continue;
@@ -337,8 +384,11 @@ Device device(Json d, const Net& n) {
   if (m == n.models.end()) m = n.models.find(d["shortname"].str());
   o.model = m != n.models.end() ? m->second : d["shortname"].str(o.code);
   o.ip = d["ip"].str();
-  o.version = d["displayable_version"].str(d["version"].view());
+  o.build = d["version"].str();
+  o.version = d["displayable_version"].str(o.build);
   o.nextVersion = d["upgrade_to_firmware"].str();
+  if (!d["previous_firmware_url"].view().empty() && !d["firmware_revert"].isObj()) o.lastVersion = d["previous_firmware_version"].str();
+  o.updateTakes = d["upgrade_duration"].num();
   const std::string type = d["type"].str();
   o.kind = d["is_gateway"].flag() || type == "udm" || type == "ugw" || type == "uxg" ? Kind::Gateway : type == "usw" ? Kind::Switch : type == "uap" ? Kind::Ap : Kind::Other;
   if (o.name.empty()) o.name = o.model;
@@ -375,8 +425,10 @@ Device device(Json d, const Net& n) {
   o.locating = d["locating"].flag();
   o.quickScan = !d["wifi_caps2"].isNum() || (d["wifi_caps2"].i64() & 128) != 0;
   for (Json r : d["scan_radio_table"]) o.scanRadio |= r["radio"].view() == "scan";
+  std::map<int, Json> set;
+  for (Json p : d["port_overrides"]) set[p["port_idx"].i()] = p;
   for (Json p : d["port_table"])
-    if (p["port_idx"].i() > 0) o.ports.push_back(port(p));
+    if (const int idx = p["port_idx"].i(); idx > 0) o.ports.push_back(port(p, set.count(idx) ? set[idx] : Json()));
   std::sort(o.ports.begin(), o.ports.end(), [](const Port& a, const Port& b) { return a.idx < b.idx; });
   double drawn = 0;
   for (const Port& p : o.ports) drawn += p.feeding ? p.watts : 0;
@@ -751,6 +803,41 @@ void networks(Json data, Net& n) {
   n.networks = std::move(all);
 }
 
+/** When a Wi-Fi network is off. The console has a beginning and a length for some days of the week, and splits what goes past midnight. */
+static std::vector<Hours> offTimes(Json w, bool& odd) {
+  std::vector<Hours> v;
+  if (w["schedule_enabled"] && !w["schedule_enabled"].flag()) return v;
+  static const char* const names[] = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"};
+  for (Json e : w["schedule_with_duration"]) {
+    Hours h;
+    h.days = 0;
+    for (const std::string& d : e["start_days_of_week"].strings())
+      for (int i = 0; i < 7; i++)
+        if (fc::startsWith(fc::lower(d), names[i])) h.days |= 1 << i;
+    const int from = e["start_hour"].i() * 60 + e["start_minute"].i(), lasts = e["duration_minutes"].i();
+    if (!h.days || from < 0 || from >= 1440 || lasts < 1 || lasts > 1440 || (lasts == 1440 && from)) {
+      odd = true;
+      continue;
+    }
+    h.from = from, h.until = (from + lasts) % 1440;
+    v.push_back(h);
+  }
+  for (size_t i = 0; i < v.size(); i++) {  // one until midnight and one from then on are the same night
+    if (v[i].until || !v[i].from) continue;
+    const int next = (v[i].days << 1 | v[i].days >> 6) & 127;
+    for (size_t k = 0; k < v.size(); k++)
+      if (k != i && !v[k].from && v[k].until && v[k].until < v[i].from && v[k].days == next) {
+        v[i].until = v[k].until;
+        v.erase(v.begin() + static_cast<ptrdiff_t>(k));
+        i = static_cast<size_t>(-1);  // the places have changed: look through all of them again
+        break;
+      }
+  }
+  odd |= (w["schedule_reversed"].flag() && !v.empty()) || (v.empty() && w["schedule"].size() > 0);
+  std::sort(v.begin(), v.end(), [](const Hours& a, const Hours& b) { return std::tie(a.from, a.until, a.days) < std::tie(b.from, b.until, b.days); });
+  return v;
+}
+
 void wlans(Json data, Net& n) {
   n.wlans.clear();
   for (Json w : data) {
@@ -766,7 +853,11 @@ void wlans(Json data, Net& n) {
     const std::string_view sec = w["security"].view();
     o.open = sec == "open";
     const bool wpa3 = w["wpa3_support"].flag(), both = w["wpa3_transition"].flag();
-    o.security = o.open ? "Open" : sec == "wpaeap" ? (wpa3 && !both ? "WPA3 Enterprise" : "WPA2 Enterprise") : wpa3 ? (both ? "WPA2 and WPA3" : "WPA3") : "WPA2";
+    o.lock = o.open ? Wlan::Open : sec == "wpaeap" ? Wlan::Enterprise : sec != "wpapsk" ? Wlan::Other : wpa3 ? both ? Wlan::Wpa23 : Wlan::Wpa3 : Wlan::Wpa2;
+    o.security = o.lock == Wlan::Enterprise && !(wpa3 && !both) ? "WPA2 Enterprise" : o.lock == Wlan::Enterprise ? "WPA3 Enterprise" : lockName(o.lock);
+    o.off = offTimes(w, o.oddTimes);
+    o.keys = w["private_preshared_keys_enabled"].flag(), o.simple = w["enhanced_iot"].flag(), o.mlo = w["mlo_enabled"].flag();
+    o.fast3 = w["wpa3_fast_roaming"].flag(), o.strong3 = w["wpa3_enhanced_192"].flag();
     for (Json b : w["wlan_bands"])
       if (Band x = bandOf(b.view()); x != Band::None) o.bands.push_back(x);
     if (o.bands.empty()) {
@@ -811,10 +902,17 @@ static std::string dateText(const std::string& s) {
   if (sscanf_s(s.c_str(), "%d-%d-%d", &y, &m, &d) != 3 || m < 1 || m > 12 || d < 1 || d > 31) return "";
   return std::to_string(d) + " " + months[m - 1] + " " + std::to_string(y);
 }
-/** When a policy or filter applies, or nothing for always. One that can't be made out says so rather than nothing. */
-static std::string scheduleText(Json s) {
+/**
+ * When a policy or filter applies, or nothing for always. One that can't be made out says so rather than nothing.
+ * `every` becomes the hours if they are the same every week, and nothing if they aren't.
+ */
+static std::string scheduleText(Json s, std::optional<Hours>* every = nullptr) {
   const std::string mode = s["mode"].str("ALWAYS");
-  if (mode == "ALWAYS") return "";
+  if (every) every->reset();
+  if (mode == "ALWAYS") {
+    if (every) *every = Hours();
+    return "";
+  }
   const std::string unclear = "At set times";
   Hours h;
   const int from = minutes(s["time_range_start"].view()), until = minutes(s["time_range_end"].view());
@@ -831,6 +929,9 @@ static std::string scheduleText(Json s) {
     if (!h.days) return unclear;
   }
   std::string t = hoursText(h);
+  const bool round = h.from && h.from == h.until;  // from 21:00 to 21:00: a whole day or none of it, and only the console knows
+  if (round) t = (t.empty() ? "Every day" : t) + fc::fmt(", %02d:%02d\xE2\x80\x93%02d:%02d", h.from / 60, h.from % 60, h.until / 60, h.until % 60);
+  if (every && !round && (mode == "EVERY_DAY" || mode == "EVERY_WEEK")) *every = h;
   if (mode == "ONE_TIME_ONLY") {
     const std::string day = dateText(s["date"].str());
     if (day.empty()) return unclear;
@@ -845,6 +946,17 @@ static std::string scheduleText(Json s) {
   return t.empty() ? "Every day" : t;
 }
 
+/** The states of a connection that a policy is about, always in the same order. All of them are as good as none. */
+static std::string inOrder(const std::vector<std::string>& states) {
+  std::vector<std::string> v;
+  for (const char* s : {"NEW", "INVALID", "ESTABLISHED", "RELATED"})
+    if (std::find(states.begin(), states.end(), s) != states.end()) v.push_back(s);
+  if (v.size() == 4) return "";
+  for (const std::string& s : states)  // one that isn't known here
+    if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+  return fc::join(v, ",");
+}
+
 void policies(Json data, Net& n) {
   n.policies.clear();
   auto side = [](Json s) {
@@ -856,7 +968,7 @@ void policies(Json data, Net& n) {
       Match::What what;
       const char* list;
     } kinds[] = {{"IP", Match::Ips, "ips"}, {"NETWORK", Match::Networks, "network_ids"}, {"CLIENT", Match::Clients, "client_macs"}, {"MAC", Match::Macs, "macs"},
-                 {"WEB", Match::Domains, "web_domains"}, {"DOMAIN", Match::Domains, "domains"}, {"APP", Match::Apps, "app_ids"}, {"APP_CATEGORY", Match::Apps, "app_category_ids"},
+                 {"WEB", Match::Domains, "web_domains"}, {"DOMAIN", Match::Domains, "domains"}, {"APP", Match::Apps, "app_ids"}, {"APP_CATEGORY", Match::AppKinds, "app_category_ids"},
                  {"REGION", Match::Regions, "regions"}};
     auto macs = [&] {  // in a list of clients, in a list of addresses, or a single one
       std::vector<std::string> v;
@@ -894,13 +1006,16 @@ void policies(Json data, Net& n) {
     o.log = p["logging"].flag();
     o.reports = p["report_flow"].flag();
     o.canReport = p["report_flow_supported"].flag(true);
-    o.ipsec = p["match_ip_sec"].flag();
+    if (p["match_ip_sec"].flag()) o.ipsec = p["match_ip_sec_type"].view() == "MATCH_NON_IP_SEC" ? Policy::Outside : Policy::Inside;
     const std::string st = p["connection_state_type"].str("ALL");
-    if (st == "RESPOND_ONLY") o.states = "RELATED,ESTABLISHED";
-    else if (st == "CUSTOM") o.states = fc::join(p["connection_states"].strings(), ",");
+    if (st == "RESPOND_ONLY") o.states = "ESTABLISHED,RELATED";
+    else if (st == "CUSTOM") o.states = inOrder(p["connection_states"].strings());
     o.answers = p["create_allow_respond"].flag();
-    if (p["icmp_typename"].isStr() && p["icmp_typename"].view() != "ANY") o.icmp = p["icmp_typename"].str();
-    o.schedule = scheduleText(p["schedule"]);
+    if (o.protocol == "icmp" || o.protocol == "icmpv6")
+      if (const Json type = p[o.protocol == "icmp" ? "icmp_typename" : "icmp_v6_typename"]; type.isStr() && type.view() != "ANY") o.icmp = type.str();
+    std::optional<Hours> every;
+    o.schedule = scheduleText(p["schedule"], &every);
+    o.hours = every.value_or(Hours()), o.dated = !every;
     o.note = p["description"].str();
     o.from = side(p["source"]);
     o.to = side(p["destination"]);
@@ -911,6 +1026,21 @@ void policies(Json data, Net& n) {
     n.policies.push_back(std::move(o));
   }
   std::stable_sort(n.policies.begin(), n.policies.end(), [](const Policy& a, const Policy& b) { return a.index < b.index; });
+  static constexpr std::string_view returns = " (Return)";
+  std::map<std::pair<std::string, std::string>, const Policy*> last;
+  auto madeFor = [&](const Policy& p) {  // it says so, or its name does
+    auto it = std::find_if(n.policies.begin(), n.policies.end(), [&](const Policy& x) { return !x.builtin && x.id == p.origin; });
+    if (it == n.policies.end() && p.name.ends_with(returns)) it = std::find_if(n.policies.begin(), n.policies.end(), [&](const Policy& x) { return !x.builtin && x.answers && x.from.zoneId == p.to.zoneId && x.to.zoneId == p.from.zoneId && x.name + std::string(returns) == p.name; });
+    return it == n.policies.end() ? "" : it->id;
+  };
+  for (Policy& p : n.policies) {
+    if (!p.builtin) continue;
+    if ((p.parent = madeFor(p)) != "") p.origin.clear();
+    // A policy that stops everything is the last one. If others follow, it is only about some of it, such as guests who haven't signed in.
+    if (p.on) last[{p.from.zoneId, p.to.zoneId}] = &p;
+  }
+  for (Policy& p : n.policies)
+    if (p.builtin && p.action != "ALLOW" && p.states.empty() && p.from.what == Match::Any && p.from.macs.empty() && last[{p.from.zoneId, p.to.zoneId}] != &p) p.vague = true;
 }
 
 void forwards(Json data, Net& n) {
@@ -1043,6 +1173,36 @@ void regions(Json data, Net& n) {
   n.regions = {s["enabled"].flag(), s["action"].view() == "allow", s["traffic_direction"].str("both")};
   for (const std::string& c : fc::split(s["countries"].view(), ','))
     if (std::string code = fc::trim(c); !code.empty()) n.regions.codes.push_back(std::move(code));
+}
+void allowed(Json data, Net& n) {
+  n.allowed = {};
+  static constexpr std::pair<const char*, Band> bands[] = {{"channels_ng", Band::G2}, {"channels_na", Band::G5}, {"channels_6e", Band::G6}};
+  auto numbers = [](Json list) {
+    std::vector<int> v;
+    for (Json c : list)
+      if (c.i() > 0) v.push_back(c.i());
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+  };
+  for (Json d : data) {
+    for (const auto& [key, band] : bands)
+      for (const int width : {20, 40, 80, 160, 240, 320})
+        if (auto v = numbers(d[width == 20 ? std::string(key) : key + ("_" + std::to_string(width))]); !v.empty()) n.allowed.channels[{band, width}] = std::move(v);
+    n.allowed.radar = numbers(d["channels_na_dfs"]);
+    break;
+  }
+}
+void tuning(Json data, Net& n) {
+  n.tuning = {};
+  for (Json s : data) {
+    const std::vector<std::string> what = s["optimize"].strings();
+    n.tuning.on = s["enabled"].flag() && std::find(what.begin(), what.end(), "channel") != what.end();
+    for (const std::string& b : s["radios"].strings())
+      if (const Band x = bandOf(b); x != Band::None) n.tuning.bands.push_back(x);
+    for (const std::string& m : s["exclude_devices"].strings()) n.tuning.except.push_back(fc::lower(m));
+    break;
+  }
 }
 void filters(Json data, Net& n) {
   n.filters.clear();

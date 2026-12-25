@@ -81,6 +81,9 @@ std::string listOf(const std::vector<std::string>& v) {
   }
   return out;
 }
+size_t lengthOf(std::string_view s) {
+  return static_cast<size_t>(std::count_if(s.begin(), s.end(), [](char x) { return (x & 0xC0) != 0x80; }));
+}
 std::string plural(long long n, const char* one, const char* many) { return fmt("%lld %s", n, n == 1 ? one : many); }
 std::string csv(const std::vector<std::vector<std::string>>& rows) {
   std::string out = "\xEF\xBB\xBF";  // tells Excel that it is UTF-8
@@ -138,7 +141,12 @@ bool JsonDoc::string(size_t& p, std::string_view& out) {
     p++;
     return true;
   }
-  std::string s = text_.substr(from, p - from);
+  // It can be a password. With all the room it can need from the start, no part of it stays behind somewhere when it grows.
+  size_t end = p;
+  while (end < text_.size() && text_[end] != '"') end += text_[end] == '\\' ? 2 : 1;
+  std::string& s = unescaped_.emplace_back();
+  s.reserve(std::min(end, text_.size()) - from);
+  s.append(text_, from, p - from);
   auto hex4 = [&](uint32_t& v) {
     if (p + 4 > text_.size()) return false;
     v = 0;
@@ -184,8 +192,7 @@ bool JsonDoc::string(size_t& p, std::string_view& out) {
   }
   if (p >= text_.size()) return false;
   p++;
-  unescaped_.push_back(std::move(s));
-  out = unescaped_.back();
+  out = s;
   return true;
 }
 bool JsonDoc::value(size_t& p, uint32_t at, int depth) {
@@ -542,7 +549,13 @@ std::string unprotect(std::string_view hexBlob) {
   return s;
 }
 void wipe(std::string& s) {
-  if (!s.empty()) SecureZeroMemory(s.data(), s.size());
+  s.resize(s.capacity());
+  SecureZeroMemory(s.data(), s.size());
+  s.clear();
+}
+void wipe(std::wstring& s) {
+  s.resize(s.capacity());
+  SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
   s.clear();
 }
 void nameThread(const wchar_t* name) { SetThreadDescription(GetCurrentThread(), name); }

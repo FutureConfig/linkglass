@@ -235,8 +235,8 @@ Change passing(const ContentFilter& x, const std::string& domain) {
 }
 bool toDomain(const Flow& f) { return f.way == Flow::Outgoing && !f.to.domain.empty() && f.to.port != 53 && f.to.port != 853; }
 Change allowing(const Net& n, const Flow& f, Blocking::What to) {
-  auto r = std::make_shared<Rule>();
-  Policy& p = r->policy;
+  auto r = std::make_shared<Policy>();
+  Policy& p = *r;
   const Zone *a = zoneOf(n, f, true), *b = zoneOf(n, f, false);
   const std::string from = a ? a->id : "", into = b ? b->id : "";
   const bool outside = (a && a->key == "external") || (b && b->key == "external"), domain = to == Blocking::Domain && toDomain(f);
@@ -282,8 +282,8 @@ Change blocking(const Net& n, const Flow& f, const Blocking& how, const std::str
   const Flow::Side &away = in ? f.from : f.to, &home = in ? f.to : f.from;
   const Zone *a = zoneOf(n, f, !in), *b = zoneOf(n, f, in);
   const std::string here = a ? a->id : "", there = b ? b->id : "", network = networkOf(n, home);
-  auto r = std::make_shared<Rule>();
-  Policy& p = r->policy;
+  auto r = std::make_shared<Policy>();
+  Policy& p = *r;
   Match &inner = in ? p.to : p.from, &outer = in ? p.from : p.to;
   std::string what = f.way == Flow::Local ? nameAt(n, away) : away.ip, who;
   switch (how.what) {
@@ -298,7 +298,9 @@ Change blocking(const Net& n, const Flow& f, const Blocking& how, const std::str
     case Blocking::Zone: inner.zoneId = here, who = zoneName(n, here); break;
   }
   p.action = "BLOCK", p.protocol = "all", p.ip = versionOf(p);
-  r->hours = how.hours, p.schedule = hoursText(how.hours);
+  // Whoever is in that country, or on the other network, still gets to answer. One address on the internet is cut off for good.
+  if (f.way == Flow::Local || (in && how.what == Blocking::Country)) p.states = usualStates(n, p.from.zoneId, p.to.zoneId);
+  p.hours = how.hours, p.schedule = hoursText(how.hours);
   std::string when = p.schedule;  // in a name, without a dash that not every keyboard has
   if (const size_t dash = when.find("\xE2\x80\x93"); dash != std::string::npos) when.replace(dash, 3, "-");
   if (fc::startsWith(when, "Every")) when[0] = 'e';

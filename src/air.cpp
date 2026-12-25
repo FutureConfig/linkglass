@@ -92,6 +92,20 @@ const Scan* scanOf(const Net& n, const std::string& ap, Band b) {
     if (s.ap == ap && s.band == b) return &s;
   return nullptr;
 }
+int usedAt(const Net& n, const std::string& ap, Band b, int channel, int width) {
+  const Scan* s = scanOf(n, ap, b);
+  int worst = -1;
+  for (const int part : s ? channelsIn(b, channel, width) : std::vector<int>{}) {
+    const auto [from, to] = spanOf(b, part, 20);
+    const ScanChannel* best = nullptr;  // the narrowest measurement that covers it
+    for (const ScanChannel& x : s->channels) {
+      const auto [f, t] = spanOf(b, x.channel, x.width);
+      if (f <= from && t >= to && (!best || x.width < best->width)) best = &x;
+    }
+    if (best) worst = std::max(worst, best->busy);
+  }
+  return worst;
+}
 std::vector<const Device*> meshedTo(const Net& n, const std::string& ap) {
   std::vector<const Device*> v;
   for (const Device& d : n.devices) {

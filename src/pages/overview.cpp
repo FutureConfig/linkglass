@@ -151,7 +151,7 @@ Drawing arrange(const net::Net& n, float W, float H) {
     double sum = 0;
     int used = 0;
     for (const net::Port& q : d.ports) used += q.up, sum += (q.rx + q.tx) / 2;
-    if (!d.online()) p.say[0] = net::stateName(d);
+    if (!d.online() || d.updating()) p.say[0] = net::stateName(d);
     else if (d.kind == net::Kind::Gateway) p.say[0] = d.cpu >= 0 ? fc::fmt("CPU %.0f%%", d.cpu) : "", p.say[1] = d.mem >= 0 ? fc::fmt("Memory %.0f%%", d.mem) : "";
     else p.say[0] = d.poeBudget > 0 ? fc::fmt("%.0f W PoE", d.poeUsed) : sum < 6000 ? "Idle" : rate0(sum), p.say[1] = std::to_string(used) + " of " + std::to_string(d.ports.size()) + " in use";
     p.ports = std::max(92.f, std::ceil(std::max(textW(F_BOLD, d.name), textW(F_NOTE, d.model))) + 32);
@@ -357,7 +357,7 @@ void wiring(const R& view) {
       card(r, 9, col(on ? pal::plate : 0x0C0F15), col(hov ? pal::borderHover : pal::edge));
       textB(r.x + 14, r.y + 27, F_BOLD, col(on ? pal::text : pal::dim), p.d->name);
       textB(r.x + 14, r.y + 44, F_NOTE, col(pal::dim), p.d->model);
-      textB(r.r() - 14, r.y + 27, F_SMALL, on ? col(pal::text3) : col(pal::badText), p.say[0], 2);
+      textB(r.r() - 14, r.y + 27, F_SMALL, col(p.d->updating() ? pal::warn : on ? pal::text3 : pal::badText), p.say[0], 2);
       textB(r.r() - 14, r.y + 44, F_NOTE, col(pal::dim), p.say[1], 2);
       if (hov) open = {Page::Device, p.d->mac};
     }
@@ -411,13 +411,13 @@ void wiring(const R& view) {
         if (!named) textB(s.x, s.y + radius(v) - 4, F_TINY, col(pal::dim), "\xE2\x88\x92" + std::to_string(-v), 1);
       }
       named = true;
-      std::string note = on ? s.d->model : net::stateName(*s.d);
+      std::string note = on && !s.d->updating() ? s.d->model : net::stateName(*s.d);
       if (on && textW(F_BOLD, s.d->name) + 7 + textW(F_NOTE, note) > s.room) note.clear();  // the name matters more than the model
       const float w2 = note.empty() ? 0 : 7 + textW(F_NOTE, note);
       const std::string name = fit(F_BOLD, s.d->name, s.room - w2);
       const float w1 = textW(F_BOLD, name), x0 = s.x - (w1 + w2) / 2, base = s.y + s.rad + 19;
       textB(x0, base, F_BOLD, col(on ? pal::text : pal::dim), name);
-      textB(x0 + w1 + 7, base, F_NOTE, col(on ? pal::dim : pal::badText), note);
+      textB(x0 + w1 + 7, base, F_NOTE, col(s.d->updating() ? pal::warn : on ? pal::dim : pal::badText), note);
       std::vector<const net::Client*> mine;
       if (auto it = N->onDevice.find(s.d->mac); it != N->onDevice.end() && on)
         for (int i : it->second)

@@ -101,35 +101,8 @@ void disconnect() {
 
 bool masked() { return g_mask; }
 
-/** The hardware addresses of this PC's network adapters. */
-static const std::vector<std::string>& ownMacs() {
-  static const std::vector<std::string> demo = {"02:00:5e:20:00:03"};
-  if (N->demo) return demo;
-  static std::vector<std::string> macs;
-  static double at = -1e9;
-  if (now() - at > 15) {
-    at = now();
-    macs.clear();
-    ULONG n = 64 * 1024;
-    std::vector<uint8_t> buf(n);
-    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &n) == ERROR_SUCCESS)
-      for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a; a = a->Next)
-        if (a->PhysicalAddressLength == 6 && a->OperStatus == IfOperStatusUp) {
-          const BYTE* m = a->PhysicalAddress;
-          macs.push_back(fc::fmt("%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]));
-        }
-  }
-  return macs;
-}
-const net::Client* thisPc() {
-  for (const std::string& m : ownMacs())
-    if (const net::Client* c = N->client(m); c && c->online) return c;
-  return nullptr;
-}
-bool isThisPc(const net::Client& c) {
-  const std::vector<std::string>& v = ownMacs();
-  return c.online && std::find(v.begin(), v.end(), c.mac) != v.end();
-}
+const net::Client* thisPc() { return N->thisPc(); }
+bool isThisPc(const net::Client& c) { return c.online && std::find(N->here.begin(), N->here.end(), c.mac) != N->here.end(); }
 
 // ---- settings ----------------------------------------------------------------------------------
 static constexpr std::pair<const char*, int> kTell[] = {{"internet", TELL_INTERNET}, {"devices", TELL_DEVICES}, {"links", TELL_LINKS}, {"threats", TELL_THREATS}, {"clients", TELL_CLIENTS}};

@@ -15,7 +15,7 @@
 using namespace net;
 
 static int g_failed = 0, g_passed = 0;
-#define CHECK(x) check((x), #x, __LINE__)
+#define CHECK(...) check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
 static void check(bool ok, const char* what, int line) {
   if (ok) g_passed++;
   else g_failed++, printf("  FAILED line %d: %s\n", line, what);
@@ -216,7 +216,7 @@ static void reading() {
   CHECK(sam && !sam->wired && sam->band == Band::G5 && sam->signal < -40 && sam->toMbps > 100 && sam->standard == "Wi-Fi 6");
   CHECK(n.wans.size() == 1 && n.wans[0].active && n.wans[0].isp == "Example Fiber" && n.wans[0].capDown == 1000 && n.wans[0].monitors.size() == 3);
   CHECK(n.networks.size() == 4 && n.networks[1].name == "Things" && n.networks[1].vlan == 20 && n.networks[0].pool == 150 && n.networks[0].clients > 5);
-  CHECK(n.wlans.size() == 3 && n.wlans[0].bands.size() == 2 && n.wlans[2].open && n.wlans[0].security == "WPA2 and WPA3" && n.wlans[0].clients > 5);
+  CHECK(n.wlans.size() == 3 && n.wlans[0].bands.size() == 2 && n.wlans[2].open && n.wlans[0].security == "WPA2/WPA3" && n.wlans[0].clients > 5);
   CHECK(n.line.size() == 288 && n.line.front().t < n.line.back().t && n.line.back().t < fc::unixNow() + 1);
   CHECK(n.alerts.size() == 2 && titleOf(n, n.alerts[0]) == "Internet: temporary internet disconnection");
   CHECK(n.joins.troubles.size() == 4 && n.joins.troubles[0].times == 5 && n.neighbours.size() == 19 && n.around && n.around->size() == 30 && n.scans.size() == 6);
@@ -293,6 +293,121 @@ static void firewall() {
   CHECK(dead({&any, &answers, &block}) == ".xx" && dead({&news, &answers, &block}) == "..x" && dead({&news, &block}) == "..");
   CHECK(dead({&off, &block, &off}) == "..." && dead({&v6, &block, &v6}) == "..x");
   CHECK(catchesAll(any) && catchesAll(news) && !catchesAll(answers) && !catchesAll(off) && !catchesAll(v6));
+  // Nobody is connected without replies, and those are for the policies of the other direction.
+  Net strict = n;
+  Policy* rest = nullptr;  // blocks what comes from Things
+  for (Policy& p : strict.policies)
+    if (p.name == "Block everything else" && p.from.zoneId == zone("Things") && p.to.zoneId == zone("Home")) rest = &p;
+  auto st = [&](End a, End b, const char* proto, int port, const Judge& judge = nullptr) { return tryConnection(strict, a, b, proto, port, nullptr, judge); };
+  const End atlas = who("ATLAS"), fridge = who("Fridge");
+  CHECK(rest && rest->states == "NEW,INVALID" && st(atlas, fridge, "tcp", 80).answer == Trial::Allowed);
+  rest->states.clear();
+  const Trial mute = st(atlas, fridge, "tcp", 80);
+  CHECK(mute.answer == Trial::Blocked && !mute.maybe && mute.decided == rest->id && mute.verdict == "Blocked. The custom policy \xE2\x80\x9C" "Block everything else\xE2\x80\x9D stops the replies." && mute.steps.back().text == "Replies: Block everything else" && mute.steps.back().mark == 2 && mute.steps.front().mark == 1);
+  CHECK(st(atlas, fridge, "udp", 53).answer == Trial::Blocked && st(atlas, fridge, "icmp", 0).answer == Trial::Blocked && st(who("Living room TV"), who("VAULT"), "tcp", 8096).answer == Trial::Allowed);
+  const Judge applies = [](const Policy&, Unsure what, bool) { return what == Unsure::Time ? 1 : -1; }, no = [](const Policy&, Unsure what, bool) { return what == Unsure::Time ? 0 : -1; };
+  const Judge worst = [](const Policy&, Unsure, bool) { return 1; };
+  auto replies = [&](const std::function<void(Policy&)>& how, const Judge& d = nullptr) {
+    const Policy was = *rest;
+    how(*rest);
+    const bool ok = st(atlas, fridge, "tcp", 80, d).answer == Trial::Allowed;
+    *rest = was;
+    return ok;
+  };
+  CHECK(replies([](Policy& p) { p.states = "INVALID"; }) && !replies([](Policy& p) { p.states = "ESTABLISHED"; }) && replies([](Policy& p) { p.on = false; }) && replies([](Policy& p) { p.ip = "IPV6"; }));
+  CHECK(!replies([](Policy& p) { p.protocol = "tcp"; }) && !replies([](Policy& p) { p.protocol = "6"; }) && replies([](Policy& p) { p.protocol = "udp"; }) && replies([](Policy& p) { p.protocol = "17"; }) && replies([](Policy& p) { p.protocol = "6", p.protocolNot = true; }));
+  CHECK(!replies([](Policy& p) { p.from.ports = "80"; }) && replies([](Policy& p) { p.from.ports = "443"; }) && !replies([](Policy& p) { p.from.ports = "443", p.from.portsNot = true; }));
+  // The port at the other end is a high one that ATLAS picks.
+  CHECK(!replies([](Policy& p) { p.to.ports = "1024-65535"; }) && !replies([](Policy& p) { p.to.ports = "50000-65535,1-40000,39000:52000"; }) && replies([](Policy& p) { p.to.ports = "1-1024,8080"; }) && !replies([](Policy& p) { p.to.ports = "80", p.to.portsNot = true; }) && replies([](Policy& p) { p.to.ports = "1-65535", p.to.portsNot = true; }));
+  auto some = [](Policy& p) { p.to.ports = "1024-50000"; };
+  auto night = [](Policy& p) { p.schedule = "Every day, 21:00"; };
+  CHECK(replies(some) && replies(some, applies) && !replies(some, worst) && replies(night) && replies(night, no) && !replies(night, applies) && !replies(night, worst));
+  CHECK(replies([](Policy& p) { p.from.what = Match::Regions, p.from.values = {"DE"}; }, worst) && !replies([](Policy& p) { p.from.what = Match::Regions, p.from.not_ = true, p.from.values = {"DE"}; }));
+  // One that lets them through comes first, or the console makes one for the policy that opened the way.
+  strict.policies.insert(strict.policies.begin(), *rest), rest = &strict.policies[0], rest->action = "ALLOW", rest->states = "ESTABLISHED,RELATED";
+  CHECK(st(atlas, fridge, "tcp", 80).answer == Trial::Allowed);
+  strict.policies.erase(strict.policies.begin());
+  CHECK(st(atlas, fridge, "tcp", 80).answer == Trial::Blocked);
+  // For a policy with return traffic the console makes another one, which comes after everybody's own and before its other ones.
+  auto pairs = [&](const Policy& p, const char* a, const char* b) { return p.from.zoneId == zone(a) && p.to.zoneId == zone(b); };
+  for (Policy& p : strict.policies)
+    if (p.name == "Block everything else" && pairs(p, "Things", "Home")) rest = &p;
+  auto opening = [&]() -> Policy& { return *std::find_if(strict.policies.begin(), strict.policies.end(), [&](const Policy& p) { return p.name == "Full access"; }); };
+  opening().answers = true;
+  CHECK(st(atlas, fridge, "tcp", 80).decided == rest->id && st(atlas, fridge, "tcp", 80, worst).answer == Trial::Blocked);
+  rest->states = kOpening;
+  CHECK(st(atlas, fridge, "tcp", 80).answer == Trial::Allowed);
+  std::erase_if(strict.policies, [&](const Policy& p) { return p.builtin && p.name == "Allow Return Traffic" && pairs(p, "Things", "Home"); });  // some consoles have none here
+  CHECK(st(atlas, fridge, "tcp", 80).answer == Trial::Allowed && st(atlas, fridge, "udp", 80).answer == Trial::Allowed && st(atlas, fridge, "icmp", 0).answer == Trial::Allowed);
+  opening().answers = false;
+  const Trial alone = st(atlas, fridge, "tcp", 80);
+  CHECK(alone.answer == Trial::Blocked && !alone.maybe && !alone.untold && alone.verdict == "Blocked. The built-in policy \xE2\x80\x9C" "Block All Traffic\xE2\x80\x9D stops the replies." && alone.steps.back().text == "Replies: Block All Traffic");
+  // It is about the same traffic as the one it is made for, and only at the same times.
+  std::vector<std::string> put;
+  const Judge noting = [&](const Policy& p, Unsure what, bool back) { return put.push_back(p.name + (what == Unsure::Time ? " time" : what == Unsure::Source ? " source" : what == Unsure::Destination ? " destination" : " hidden") + (back ? " back" : "")), 1; };
+  auto more = [&](const std::function<void(Policy&)>& how, const Judge& d = nullptr) {  // one more that lets the same through, with return traffic
+    Policy p = opening();
+    p.id = "more", p.name = "More", p.answers = true, how(p);
+    strict.policies.push_back(p);
+    const Trial r = st(atlas, fridge, "tcp", 80, d);
+    strict.policies.pop_back();
+    return r;
+  };
+  CHECK(more([](Policy&) {}).answer == Trial::Allowed && more([](Policy& p) { p.to.ports = "80"; }).answer == Trial::Allowed && more([](Policy& p) { p.to.ports = "81"; }).answer == Trial::Blocked && more([](Policy& p) { p.on = false; }).answer == Trial::Blocked && more([](Policy& p) { p.protocol = "udp"; }).answer == Trial::Blocked);
+  CHECK(more([](Policy& p) { p.from.what = Match::Networks, p.from.values = {"net-home"}; }).answer == Trial::Allowed && more([](Policy& p) { p.from.what = Match::Networks, p.from.values = {"net-guests"}; }).answer == Trial::Blocked && more([](Policy& p) { p.ip = "IPV6"; }).answer == Trial::Blocked);
+  const Trial timed = more([](Policy& p) { p.schedule = "Every day, 21:00"; });
+  CHECK(timed.answer == Trial::Blocked && timed.maybe && timed.steps[timed.steps.size() - 2].text == "Replies: More (Return)" && timed.steps[timed.steps.size() - 2].end == "conditional" && timed.steps[timed.steps.size() - 2].mark == 3);
+  CHECK(more([](Policy& p) { p.schedule = "Every day, 21:00"; }, noting).answer == Trial::Allowed && put == std::vector<std::string>({"More time"}));
+  put.clear();
+  CHECK(more([](Policy& p) { p.to.what = Match::Other, p.schedule = "Every day, 21:00"; }, noting).answer == Trial::Allowed && put == std::vector<std::string>({"More time", "More destination"}));
+  // What the console's own policies don't say: only the last one can stop everything, so another one that looks like it has a condition.
+  strict = n;
+  Policy hidden;
+  hidden.id = "h", hidden.name = "Block Unauthorized Traffic", hidden.action = "BLOCK", hidden.protocol = "all", hidden.ip = "IPV4", hidden.builtin = true, hidden.from.zoneId = zone("Home"), hidden.to.zoneId = zone("External");
+  strict.policies.insert(strict.policies.begin(), hidden);
+  CHECK(st(atlas, web, "tcp", 443).decided == "h");
+  strict.policies[0].vague = true;
+  const Trial guest = st(atlas, web, "tcp", 443);
+  CHECK(guest.answer == Trial::Allowed && guest.maybe && guest.steps[0].mark == 3 && guest.steps[0].end == "conditional" && !catchesAll(strict.policies[0]) && st(atlas, web, "tcp", 443, worst).decided == "h");
+  // A policy about IPsec is no policy about traffic that comes through no tunnel. Between tunnels there is no telling.
+  strict.policies[0].vague = false, strict.policies[0].ipsec = Policy::Inside;
+  CHECK(st(atlas, web, "tcp", 443).answer == Trial::Allowed && st(atlas, web, "tcp", 443).steps[0].end == "no match" && !catchesAll(strict.policies[0]));
+  strict.policies[0].ipsec = Policy::Outside;
+  CHECK(st(atlas, web, "tcp", 443).decided == "h" && !catchesAll(strict.policies[0]));
+  for (Zone& z : strict.zones) if (z.key == "external") z.key = "vpn";
+  strict.policies[0].to.zoneId = zone("Things"), strict.policies[0].ipsec = Policy::Inside;
+  for (Zone& z : strict.zones) if (z.name == "Things") z.key = "vpn";
+  CHECK(st(atlas, fridge, "tcp", 80).answer == Trial::Allowed && st(atlas, fridge, "tcp", 80).maybe && st(atlas, fridge, "tcp", 80, worst).decided == "h");
+  // The first packet of a connection can get through where the later ones don't. Without a connection, only the first of them counts.
+  strict = n;
+  Policy later;
+  later.id = "l", later.name = "Later", later.action = "BLOCK", later.protocol = "all", later.ip = "BOTH", later.states = "ESTABLISHED", later.from.zoneId = zone("Home"), later.to.zoneId = zone("Things");
+  strict.policies.insert(strict.policies.begin(), later);
+  const Trial cut = st(atlas, fridge, "tcp", 80);
+  CHECK(cut.answer == Trial::Blocked && !cut.maybe && cut.decided == "l" && cut.verdict == "Blocked. The custom policy \xE2\x80\x9C" "Later\xE2\x80\x9D stops the packets that follow the first one." && cut.steps.back().text == "Later packets: Later");
+  CHECK(st(atlas, fridge, "udp", 53).answer == Trial::Allowed && st(atlas, fridge, "icmp", 0).answer == Trial::Allowed && st(who("Living room TV"), who("VAULT"), "tcp", 8096).answer == Trial::Blocked);
+  strict.policies[0].schedule = "Every day, 21:00";
+  CHECK(st(atlas, fridge, "tcp", 80).answer == Trial::Allowed && st(atlas, fridge, "tcp", 80).maybe && st(atlas, fridge, "tcp", 80, worst).answer == Trial::Blocked);
+  // With other policies than the console's, what it says about two zones is no help.
+  const std::vector<Policy> none;
+  CHECK(tryConnection(n, atlas, fridge, "tcp", 80, &none).answer == Trial::Unknown && tryConnection(n, atlas, fridge, "tcp", 80, &none).untold);
+  // One kind of ping is a question, and the other one its answer.
+  strict = n, later.states.clear(), later.protocol = "icmp", later.icmp = "ECHO_REPLY";
+  strict.policies.insert(strict.policies.begin(), later);
+  CHECK(st(atlas, fridge, "icmp", 0).answer == Trial::Allowed && st(who("Fridge"), atlas, "icmp", 0).answer == Trial::Blocked);
+  strict.policies[0].icmp = "ECHO_REQUEST";
+  CHECK(st(atlas, fridge, "icmp", 0).decided == "l" && st(atlas, fridge, "tcp", 80).answer == Trial::Allowed);
+  // The gateway has an address in each network, whichever way it is asked for.
+  Policy shut;
+  shut.id = "shut", shut.name = "Shut", shut.action = "BLOCK", shut.protocol = "all", shut.from.zoneId = zone("Home"), shut.to.zoneId = zone("Gateway"), shut.to.what = Match::Ips, shut.to.values = {"192.168.1.1"};
+  strict = n, strict.policies.insert(strict.policies.begin(), shut);
+  CHECK(st(atlas, gate, "tcp", 443).decided == "shut" && st(atlas, {End::Address, "192.168.1.1"}, "tcp", 443).decided == "shut" && st(atlas, {End::Gateway, "192.168.1.1"}, "tcp", 443).decided == "shut" && st(atlas, {End::Address, "192.168.20.1"}, "tcp", 443).answer == Trial::Allowed && !st(atlas, gate, "tcp", 443).maybe);
+  CHECK(st(atlas, {End::Gateway, kEverybody}, "udp", 67).answer == Trial::Allowed);
+  // Which states are best for a new policy, and how they are called.
+  auto usual = [&](const char* a, const char* b) { return usualStates(n, zone(a), zone(b)); };
+  CHECK(usual("Home", "Things") == kOpening && usual("Things", "Home") == kOpening && usual("External", "Home") == kOpening && usual("Home", "External").empty() && usual("Home", "Gateway") == kOpening && usual("Cameras", "Guests").empty());
+  auto states = [](const char* s) { Policy p; p.states = s; return statesText(p); };
+  CHECK(states("") == "All" && states(kOpening) == "New and Invalid" && states("ESTABLISHED,RELATED") == "Established and Related" && states("INVALID") == "Invalid");
   // Every pair of ends gives an answer in words.
   int asked = 0;
   for (const Client& a : n.clients)
@@ -524,6 +639,32 @@ struct Bench {
     for (const Happening& h : *log)
       if (h.kind == Happening::Changed) v.first = h.text, v.second++;
     return v;
+  }
+  /** From now on the console does what it is told, but its answers get lost. */
+  void lose(bool on) {
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.lost = on;
+  }
+  /** Sends a change for somebody who knows `n`, without waiting for what the console's data says. */
+  Outcome direct(const Net& n, const Change& c) {
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      s.sent.clear();
+    }
+    return apply(s, n, c);
+  }
+  // What a person sees of a change.
+  std::string can(const Change& c) { return barred(*live.net(), c); }
+  std::string wrong(const Change& c) { return invalid(*live.net(), c); }
+  std::string tells(const Change& c) { return fc::join(effects(*live.net(), c), " "); }
+  bool only(const std::string& what) { return sent() == std::vector<std::string>{what}; }
+  bool said(const std::string& what) { return lastNote().first == what + " via Linkglass"; }
+  /** Whether a change works, with this one request and this line in the log. */
+  bool done(const Change& c, const std::string& what, const std::string& note) {
+    const Changing r = run(c);
+    const bool ok = r.phase == Changing::Done && r.text.empty() && only(what) && said(note) && shows(*live.net(), c);
+    if (!ok) printf("  got: %s | %s | %s\n", r.text.c_str(), sent().empty() ? "" : sent()[0].c_str(), lastNote().first.c_str());
+    return ok;
   }
 };
 
@@ -877,16 +1018,15 @@ static void disturbed() {
   const Change block{Change::Internet, tv, 0, false}, allow{Change::Internet, tv, 0, true};
   auto decided = [&] { const Trial t = tryConnection(*live.net(), {End::Client, tv}, {End::Internet}, "tcp", 443); return std::pair(t.answer, live.net()->policy(t.decided) ? live.net()->policy(t.decided)->name : ""); };
   const std::string own = "Block internet: Living room TV (" + tv + ")";
-  auto lose = [&](bool on) { std::lock_guard<std::mutex> lk(s.mu); s.lost = on; };
   CHECK(decided() == std::pair(Trial::Allowed, std::string("TV and speakers")));
-  lose(true);
+  b.lose(true);
   r = b.run(block);
   auto out = b.sent();
   CHECK(r.phase == Changing::Done && r.text.empty() && out.size() == 2 && fc::startsWith(out[0], "POST ") && has(out[1], "/ordering?"));
   CHECK(waitFor([&] { return decided() == std::pair(Trial::Blocked, own); }));
   r = b.run(allow);
   CHECK(r.phase == Changing::Done && b.sent().size() == 1 && decided().first == Trial::Allowed);
-  lose(false);
+  b.lose(false);
 
   // The second step doesn't work: the policy is there, but one before it still lets the TV out, and the app says so.
   b.meddle([](const std::string& what, fc::HttpReply& a) { return has(what, "/ordering?") ? a.sent = true, a.status = 500, true : false; });
@@ -913,7 +1053,7 @@ static void disturbed() {
   b.twist([&](const std::string&, fc::HttpReply& a) { a.body = replaced(a.body, "\"macs\":[\"" + tv + "\"]", "\"macs\":[\"" + tv + "\",\"02:00:5e:20:00:09\"]"); return true; });
   CHECK(waitFor([&] { live.refresh(); return blockOf(*live.net(), tv) && blockOf(*live.net(), tv)->from.values.size() == 2; }));
   r = b.run(allow);
-  CHECK(r.phase == Changing::Failed && r.text == "The policy that blocks this client has been edited. Change it in UniFi. Nothing was changed." && b.sent().empty());
+  CHECK(r.phase == Changing::Failed && r.text == "The policy that blocks this client has been edited. Change it on the Firewall page. Nothing was changed." && b.sent().empty());
   b.twist([&](const std::string&, fc::HttpReply& a) { a.body = replaced(a.body, "\"macs\":[\"" + tv + "\"]", "\"macs\":[\"02:00:5e:20:00:09\"]"); return true; });
   CHECK(waitFor([&] { live.refresh(); return blockOf(*live.net(), tv)->from.values == std::vector<std::string>{"02:00:5e:20:00:09"}; }));
   r = b.run(allow);
@@ -947,7 +1087,7 @@ static void disturbed() {
   CHECK(lives("net-things") && blockOf(*live.net(), tv) && !blockElsewhere(*live.net(), tv));
 
   // Somebody changes the policy in UniFi so that it doesn't block everything any more. Then it isn't called blocked, and Linkglass keeps its hands off.
-  const std::string lists = "/default/firewall-policies", mine = "\"name\":\"" + own + "\"", edited = "The policy that blocks this client has been edited. Change it in UniFi.";
+  const std::string lists = "/default/firewall-policies", mine = "\"name\":\"" + own + "\"", edited = "The policy that blocks this client has been edited. Change it on the Firewall page.";
   const auto stale = live.net();
   CHECK(barred(*stale, allow).empty() && barred(*stale, block) == "Internet access is already blocked.");
   const std::pair<const char*, const char*> edits[] = {
@@ -977,7 +1117,7 @@ static void disturbed() {
 
   // Linkglass's policy goes, and another one still keeps the TV off the internet. That isn't called allowed.
   b.twist([&](const std::string& p, fc::HttpReply& a) {
-    if (has(p, lists.c_str())) a.body.insert(a.body.find('[') + 1, R"({"_id":"theirs","name":"Things stay home","action":"BLOCK","protocol":"all","enabled":true,"predefined":false,"index":9500,"source":{"zone_id":"zone-2","matching_target":"ANY"},"destination":{"zone_id":"zone-0","matching_target":"ANY"}},)");
+    if (has(p, lists.c_str())) a.body.insert(a.body.find('[') + 1, R"({"_id":"theirs","name":"Things stay home","action":"BLOCK","protocol":"all","enabled":true,"predefined":false,"index":10001,"source":{"zone_id":"zone-2","matching_target":"ANY"},"destination":{"zone_id":"zone-0","matching_target":"ANY"}},)");
     return true;
   });
   CHECK(waitFor([&] { live.refresh(); return live.net()->policy("theirs") != nullptr; }) && decided() == std::pair(Trial::Blocked, own));
@@ -1056,15 +1196,12 @@ static void aboutClients() {
   const std::string A = "/proxy/network/api/s/default/", pad = macNamed(*first, "Ava's iPad"), tv = macNamed(*first, "Living room TV"), vault = macNamed(*first, "VAULT"), forge = macNamed(*first, "FORGE"), kindle = macNamed(*first, "Ava's Kindle"), user = A + "rest/user/cl-28 ";
   auto now = [&](const std::string& mac) { const auto n = live.net(); const Client* c = n->client(mac); return c ? *c : Client{}; };
   auto soon = [&](const std::function<bool()>& f) { return waitFor([&] { live.refresh(); Sleep(100); return f(); }, 12); };
-  auto only = [&](const std::string& what) { return b.sent() == std::vector<std::string>{what}; };
-  auto said = [&](const char* what) { return b.lastNote().first == std::string(what) + " via Linkglass"; };
-  auto can = [&](const Change& c) { return barred(*live.net(), c); };
 
   // Reconnecting. The client is away for a moment, and stays in the list.
-  CHECK(can({Change::Reconnect, pad}).empty() && can({Change::Reconnect, tv}) == "Only wireless clients can be reconnected." && can({Change::Reconnect, kindle}) == "The client is offline." && can({Change::Reconnect, "02:00:5e:00:00:00"}) == "The client is no longer listed.");
+  CHECK(b.can({Change::Reconnect, pad}).empty() && b.can({Change::Reconnect, tv}) == "Only wireless clients can be reconnected." && b.can({Change::Reconnect, kindle}) == "The client is offline." && b.can({Change::Reconnect, "02:00:5e:00:00:00"}) == "The client is no longer listed.");
   CHECK(question(*first, {Change::Reconnect, pad}) == "Reconnect Ava's iPad?" && cutsOff(*first, {Change::Reconnect, pad}, pad) && !cutsOff(*first, {Change::Reconnect, pad}, tv) && effects(*first, {Change::Reconnect, pad}).size() == 1);
   Changing r = b.run({Change::Reconnect, pad});
-  CHECK(r.phase == Changing::Done && r.text.empty() && only("POST " + A + "cmd/stamgr {\"cmd\":\"kick-sta\",\"mac\":\"" + pad + "\"}") && said("Ava's iPad: reconnect requested"));
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.only("POST " + A + "cmd/stamgr {\"cmd\":\"kick-sta\",\"mac\":\"" + pad + "\"}") && b.said("Ava's iPad: reconnect requested"));
   CHECK(soon([&] { return !now(pad).online; }));
   {
     const Client c = now(pad);
@@ -1074,11 +1211,11 @@ static void aboutClients() {
 
   // Blocking.
   const Change block{Change::Access, pad, 0, false}, unblock{Change::Access, pad, 0, true};
-  CHECK(can(block).empty() && can(unblock) == "This client isn't blocked." && question(*first, block) == "Block Ava's iPad?" && has(fc::join(effects(*first, block), " "), "use Internet Access instead") && cutsOff(*first, block, pad) && !cutsOff(*first, unblock, pad));
+  CHECK(b.can(block).empty() && b.can(unblock) == "This client isn't blocked." && question(*first, block) == "Block Ava's iPad?" && has(fc::join(effects(*first, block), " "), "use Internet Access instead") && cutsOff(*first, block, pad) && !cutsOff(*first, unblock, pad));
   r = b.run(block);
-  CHECK(r.phase == Changing::Done && r.text.empty() && only("POST " + A + "cmd/stamgr {\"cmd\":\"block-sta\",\"mac\":\"" + pad + "\"}") && said("Ava's iPad: blocked") && now(pad).blocked);
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.only("POST " + A + "cmd/stamgr {\"cmd\":\"block-sta\",\"mac\":\"" + pad + "\"}") && b.said("Ava's iPad: blocked") && now(pad).blocked);
   CHECK(soon([&] { return !now(pad).online; }) && now(pad).blocked && !now(pad).kept && nameOf(now(pad)) == "Ava's iPad" && live.net()->online == first->online - 1);
-  CHECK(can(block) == "This client is already blocked." && can(unblock).empty() && can({Change::Internet, pad, 0, false}) == "This client is blocked from the network. Unblock it first." && question(*live.net(), unblock) == "Unblock Ava's iPad?");
+  CHECK(b.can(block) == "This client is already blocked." && b.can(unblock).empty() && b.can({Change::Internet, pad, 0, false}) == "This client is blocked from the network. Unblock it first." && question(*live.net(), unblock) == "Unblock Ava's iPad?");
   for (const auto& [from, to] : {std::pair(End{End::Client, pad}, End{End::Internet}), std::pair(End{End::Client, forge}, End{End::Client, pad})}) {
     const Trial t = tryConnection(*live.net(), from, to, "tcp", 443);
     CHECK(t.answer == Trial::Blocked && t.verdict == "Blocked. Ava's iPad is blocked from the network.");
@@ -1086,7 +1223,7 @@ static void aboutClients() {
   size_t before = b.sent().size();
   CHECK(apply(s, *first, block).how == Outcome::Already && b.sent().size() == before);  // somebody else was quicker
   r = b.run(unblock);
-  CHECK(r.phase == Changing::Done && only("POST " + A + "cmd/stamgr {\"cmd\":\"unblock-sta\",\"mac\":\"" + pad + "\"}") && said("Ava's iPad: unblocked") && !now(pad).blocked && soon([&] { return now(pad).online; }));
+  CHECK(r.phase == Changing::Done && b.only("POST " + A + "cmd/stamgr {\"cmd\":\"unblock-sta\",\"mac\":\"" + pad + "\"}") && b.said("Ava's iPad: unblocked") && !now(pad).blocked && soon([&] { return now(pad).online; }));
 
   // Somebody who was blocked long ago is listed too, and doesn't get in the way of whoever has the address now.
   const std::string old = "02:00:5e:20:00:99", away = "02:00:5e:20:00:98";
@@ -1097,7 +1234,7 @@ static void aboutClients() {
     return true;
   });
   CHECK(soon([&] { return live.net()->client(old) != nullptr; }) && now(old).blocked && now(old).kept && !now(old).online && now(old).name == "Old phone" && !live.net()->client(away) && live.net()->online == first->online);
-  CHECK(whoHas(*live.net(), first->client(pad)->ip) == "Ava's iPad" && can({Change::Access, old, 0, true}).empty() && invalid(*live.net(), {Change::Address, pad, 0, false, "192.168.1.60"}) == "den-pc has this fixed IP.");
+  CHECK(whoHas(*live.net(), first->client(pad)->ip) == "Ava's iPad" && b.can({Change::Access, old, 0, true}).empty() && invalid(*live.net(), {Change::Address, pad, 0, false, "192.168.1.60"}) == "den-pc has this fixed IP.");
   b.twist(nullptr);
   CHECK(soon([&] { return !live.net()->client(old); }) && live.net()->clients.size() == first->clients.size());
 
@@ -1105,12 +1242,12 @@ static void aboutClients() {
   Change name{Change::Name, pad, 0, false, "Kids \"iPad\" \xC3\xA4"};
   CHECK(present(*live.net(), name) == "Ava's iPad" && verb(*live.net(), name) == "Rename" && question(*live.net(), name) == "Rename Ava's iPad" && invalid(*live.net(), name).empty());
   r = b.run(name);
-  CHECK(r.phase == Changing::Done && r.text.empty() && only("PUT " + user + "{\"name\":\"Kids \\\"iPad\\\" \xC3\xA4\",\"noted\":true}") && said("Ava's iPad: renamed to \xE2\x80\x9CKids \"iPad\" \xC3\xA4\xE2\x80\x9D") && r.noted == "Ava's iPad: renamed to \xE2\x80\x9CKids \"iPad\" \xC3\xA4\xE2\x80\x9D" && nameOf(now(pad)) == name.text);
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.only("PUT " + user + "{\"name\":\"Kids \\\"iPad\\\" \xC3\xA4\",\"noted\":true}") && b.said("Ava's iPad: renamed to \xE2\x80\x9CKids \"iPad\" \xC3\xA4\xE2\x80\x9D") && r.noted == "Ava's iPad: renamed to \xE2\x80\x9CKids \"iPad\" \xC3\xA4\xE2\x80\x9D" && nameOf(now(pad)) == name.text);
   CHECK(b.run(name).phase == Changing::Done && b.sent().empty());  // it is called that already
   name.text.clear();
   CHECK(invalid(*live.net(), name).empty() && verb(*live.net(), name) == "Remove Name");
   r = b.run(name);
-  CHECK(r.phase == Changing::Done && only("PUT " + user + "{\"name\":\"\"}") && said("Kids \"iPad\" \xC3\xA4: name removed") && soon([&] { return nameOf(now(pad)) == "avas-ipad"; }) && present(*live.net(), name).empty());
+  CHECK(r.phase == Changing::Done && b.only("PUT " + user + "{\"name\":\"\"}") && b.said("Kids \"iPad\" \xC3\xA4: name removed") && soon([&] { return nameOf(now(pad)) == "avas-ipad"; }) && present(*live.net(), name).empty());
   CHECK(invalid(*live.net(), name) == "Enter a name." && verb(*live.net(), name) == "Rename" && apply(s, *live.net(), name).text == "Enter a name. Nothing was changed.");
   for (int i = 0; i < 129; i++) name.text += "\xC3\xA4";
   CHECK(invalid(*live.net(), name) == "A name can have up to 128 characters.");
@@ -1126,15 +1263,15 @@ static void aboutClients() {
   CHECK(wrong(pad, "192.168.1.0") == "This address can't be given to a client." && wrong(pad, "192.168.1.255") == wrong(pad, "192.168.1.0") && wrong(pad, "192.168.1.1") == "The gateway uses this address." && wrong(pad, "192.168.1.2") == "Core uses this address." && wrong(pad, "192.168.1.10") == "VAULT uses this address.");
   CHECK(wrong(vault, "") == "The local DNS name of this client needs it. Remove that first." && wrong(vault, "192.168.1.12").empty() && wrong(forge, "").empty());
   Change fixed{Change::Address, pad, 0, false, "192.168.1.77"};
-  CHECK(can(fixed).empty() && present(*live.net(), fixed).empty() && verb(*live.net(), fixed) == "Set Fixed IP" && question(*live.net(), fixed) == "Fixed IP for Ava's iPad");
+  CHECK(b.can(fixed).empty() && present(*live.net(), fixed).empty() && verb(*live.net(), fixed) == "Set Fixed IP" && question(*live.net(), fixed) == "Fixed IP for Ava's iPad");
   r = b.run(fixed);
-  CHECK(r.phase == Changing::Done && r.text.empty() && only("PUT " + user + "{\"use_fixedip\":true,\"fixed_ip\":\"192.168.1.77\",\"network_id\":\"net-home\"}") && said("Ava's iPad: fixed IP set to 192.168.1.77") && now(pad).fixedIp == "192.168.1.77" && now(pad).ip != "192.168.1.77");
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.only("PUT " + user + "{\"use_fixedip\":true,\"fixed_ip\":\"192.168.1.77\",\"network_id\":\"net-home\"}") && b.said("Ava's iPad: fixed IP set to 192.168.1.77") && now(pad).fixedIp == "192.168.1.77" && now(pad).ip != "192.168.1.77");
   CHECK(b.run({Change::Reconnect, pad}).phase == Changing::Done && soon([&] { return now(pad).online && now(pad).ip == "192.168.1.77"; }));
   CHECK(b.run({Change::Address, kindle, 0, false, "192.168.1.88"}).phase == Changing::Done && now(kindle).fixedIp == "192.168.1.88" && wrong(pad, "192.168.1.88") == "Ava's Kindle has this fixed IP.");  // one that is away
   fixed.text.clear();
   CHECK(verb(*live.net(), fixed) == "Remove Fixed IP");
   r = b.run(fixed);
-  CHECK(r.phase == Changing::Done && only("PUT " + user + "{\"use_fixedip\":false}") && said("Ava's iPad: fixed IP removed") && now(pad).fixedIp.empty());
+  CHECK(r.phase == Changing::Done && b.only("PUT " + user + "{\"use_fixedip\":false}") && b.said("Ava's iPad: fixed IP removed") && now(pad).fixedIp.empty());
   {  // without a DHCP server there is nobody to give it out, but one that is set can go
     Net n = *live.net();
     for (Network& w : n.networks) w.dhcp = false;
@@ -1178,21 +1315,21 @@ static void aboutClients() {
     CHECK(soon([&] { return present(*live.net(), name) == "Tablet"; }));
     Change shown = name;
     shown.was = "Ava's iPad";
-    CHECK(can(shown) == "The name has been changed on the console in the meantime. Check it and try again.");
+    CHECK(b.can(shown) == "The name has been changed on the console in the meantime. Check it and try again.");
     r = b.run(shown);
-    CHECK(r.phase == Changing::Failed && r.text == can(shown) + " Nothing was changed." && b.sent().empty());
+    CHECK(r.phase == Changing::Failed && r.text == b.can(shown) + " Nothing was changed." && b.sent().empty());
     shown.was = "Tablet";
-    CHECK(can(shown).empty());
+    CHECK(b.can(shown).empty());
     b.twist(nullptr);
-    CHECK(soon([&] { return present(*live.net(), name) == "Ava's iPad"; }) && !can(shown).empty());
+    CHECK(soon([&] { return present(*live.net(), name) == "Ava's iPad"; }) && !b.can(shown).empty());
     shown = fixed, shown.was = "192.168.1.70";
-    CHECK(can(shown) == "The fixed IP has been changed on the console in the meantime. Check it and try again.");
+    CHECK(b.can(shown) == "The fixed IP has been changed on the console in the meantime. Check it and try again.");
     shown.was = "";
-    CHECK(can(shown).empty());
+    CHECK(b.can(shown).empty());
   }
   {  // Where the console isn't the gateway, it can be one of the clients.
     Net n = *live.net();
-    CHECK(n.consoleAt == std::vector<std::string>{"192.168.1.1"} && can({Change::Access, vault, 0, false}).empty());
+    CHECK(n.consoleAt == std::vector<std::string>{"192.168.1.1"} && b.can({Change::Access, vault, 0, false}).empty());
     n.consoleAt.push_back(n.client(vault)->ip);
     auto says = [&](const Change& c, const char* what) { return has(fc::join(effects(n, c), " "), what); };
     CHECK(barred(n, {Change::Access, vault, 0, false}) == "The console runs on this client. Blocking it would cut the console off." && barred(n, {Change::Access, forge, 0, false}).empty());
@@ -1207,14 +1344,13 @@ static void aboutClients() {
   b.twist(nullptr);
 
   // Answers go missing: it looks for itself, and never sends anything twice.
-  auto lose = [&](bool on) { std::lock_guard<std::mutex> lk(s.mu); s.lost = on; };
-  lose(true);
+  b.lose(true);
   name.text = "Ava's iPad";
   for (const Change& c : {name, fixed, block, unblock}) CHECK((r = b.run(c)).phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && shows(*live.net(), c));
   CHECK(soon([&] { return now(pad).online; }));
   r = b.run({Change::Reconnect, pad});  // nothing would show that
   CHECK(r.phase == Changing::Unsure && r.text == "The console didn't confirm the change. Check whether it was applied before trying again." && b.sent().size() == 1 && b.lastNote().first == "Ava's iPad: reconnect requested via Linkglass (not confirmed by the console)");
-  lose(false);
+  b.lose(false);
   b.meddle([](const std::string&, fc::HttpReply& a) { return a.sent = true, a.status = 200, true; });  // says yes, does nothing
   name.text = "Kids iPad", fixed.text = "192.168.1.78";
   for (const Change& c : {name, fixed, block}) CHECK((r = b.run(c)).phase == Changing::Unsure && r.text == "The console accepted the change but still reports the previous setting." && b.sent().size() == 1);
@@ -1332,15 +1468,12 @@ static void aboutDevices() {
   Live::settling = 2;
   const std::string A = "/proxy/network/api/s/default/", core = "02:00:5e:10:00:02", gate = "02:00:5e:10:00:01", loft = "02:00:5e:10:00:06", dev = A + "rest/device/dev-1 ", cmd = "POST " + A + "cmd/devmgr ";
   auto now = [&](const std::string& mac) { return *live.net()->device(mac); };
-  auto only = [&](const std::string& what) { return b.sent() == std::vector<std::string>{what}; };
-  auto said = [&](const char* what) { return b.lastNote().first == std::string(what) + " via Linkglass"; };
-  auto can = [&](const Change& c) { return barred(*live.net(), c); };
 
   // A name.
   Change title{Change::Title, core, 0, false, "Core \"10G\""};
-  CHECK(typed(title) && can(title).empty() && present(*live.net(), title) == "Core" && question(*live.net(), title) == "Rename Core" && verb(*live.net(), title) == "Rename" && effects(*live.net(), title).size() == 1);
+  CHECK(typed(title) && b.can(title).empty() && present(*live.net(), title) == "Core" && question(*live.net(), title) == "Rename Core" && verb(*live.net(), title) == "Rename" && effects(*live.net(), title).size() == 1);
   Changing r = b.run(title);
-  CHECK(r.phase == Changing::Done && r.text.empty() && only("PUT " + dev + "{\"name\":\"Core \\\"10G\\\"\"}") && said("Core: renamed to \xE2\x80\x9C" "Core \"10G\"\xE2\x80\x9D") && now(core).name == title.text);
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.only("PUT " + dev + "{\"name\":\"Core \\\"10G\\\"\"}") && b.said("Core: renamed to \xE2\x80\x9C" "Core \"10G\"\xE2\x80\x9D") && now(core).name == title.text);
   CHECK(b.run(title).phase == Changing::Done && b.sent().empty());
   title.text.clear();
   CHECK(invalid(*live.net(), title) == "Enter a name." && apply(s, *live.net(), title).how == Outcome::Failed);
@@ -1358,24 +1491,24 @@ static void aboutDevices() {
   CHECK(twisted("dev-1", "dev-9", title) == "The device is no longer on the console. Nothing was changed." && twisted(core, loft, title) == "The device is no longer on the console. Nothing was changed.");
   Change shown = title;
   shown.was = "Attic";
-  CHECK(has(can(shown), "in the meantime"));
+  CHECK(has(b.can(shown), "in the meantime"));
   CHECK(b.run(title).phase == Changing::Done && now(core).name == "Core");
 
   // The LED.
   Change led{Change::Led, loft, 0, false, "off"};
-  CHECK(!typed(led) && can(led).empty() && present(*live.net(), led) == "default" && can({Change::Led, gate, 0, false, "off"}) == "The LED of this device can't be changed." && invalid(*live.net(), {Change::Led, loft, 0, false, "blue"}) == "Select what the LED does.");
+  CHECK(!typed(led) && b.can(led).empty() && present(*live.net(), led) == "default" && b.can({Change::Led, gate, 0, false, "off"}) == "The LED of this device can't be changed." && invalid(*live.net(), {Change::Led, loft, 0, false, "blue"}) == "Select what the LED does.");
   r = b.run(led);
-  CHECK(r.phase == Changing::Done && only("PUT " + A + "rest/device/dev-5 {\"led_override\":\"off\"}") && said("Loft: LED turned off") && now(loft).led == "off");
+  CHECK(r.phase == Changing::Done && b.only("PUT " + A + "rest/device/dev-5 {\"led_override\":\"off\"}") && b.said("Loft: LED turned off") && now(loft).led == "off");
   led.text = "default";
-  CHECK(b.run(led).phase == Changing::Done && said("Loft: LED follows the site setting") && now(loft).led == "default");
+  CHECK(b.run(led).phase == Changing::Done && b.said("Loft: LED follows the site setting") && now(loft).led == "default");
 
   // Finding it.
   const Change find{Change::Locate, loft, 0, true}, stop{Change::Locate, loft, 0, false};
   CHECK(question(*live.net(), find) == "Locate Loft?" && verb(*live.net(), stop) == "Stop Locating");
   r = b.run(find);
-  CHECK(r.phase == Changing::Done && only(cmd + "{\"cmd\":\"set-locate\",\"mac\":\"" + loft + "\"}") && said("Loft: locating started") && now(loft).locating && !now(core).locating);
+  CHECK(r.phase == Changing::Done && b.only(cmd + "{\"cmd\":\"set-locate\",\"mac\":\"" + loft + "\"}") && b.said("Loft: locating started") && now(loft).locating && !now(core).locating);
   r = b.run(stop);
-  CHECK(r.phase == Changing::Done && only(cmd + "{\"cmd\":\"unset-locate\",\"mac\":\"" + loft + "\"}") && said("Loft: locating stopped") && !now(loft).locating);
+  CHECK(r.phase == Changing::Done && b.only(cmd + "{\"cmd\":\"unset-locate\",\"mac\":\"" + loft + "\"}") && b.said("Loft: locating stopped") && !now(loft).locating);
   {
     Net n = *live.net();
     for (Device& d : n.devices) d.state = 0;
@@ -1401,7 +1534,7 @@ static void aboutDevices() {
   Change test = speedTest(*live.net());
   CHECK(waitFor([&] { live.want("speeds", 1); return live.net()->told("speeds"); }));
   test = speedTest(*live.net());
-  CHECK(test.id == gate && test.since > fc::unixNow() - 3 * 86400 && can(test).empty() && question(*live.net(), test) == "Start a speed test?" && verb(*live.net(), test) == "Start Test" && effects(*live.net(), test).size() == 1);
+  CHECK(test.id == gate && test.since > fc::unixNow() - 3 * 86400 && b.can(test).empty() && question(*live.net(), test) == "Start a speed test?" && verb(*live.net(), test) == "Start Test" && effects(*live.net(), test).size() == 1);
   b.meddle([](const std::string& what, fc::HttpReply& a) { return a.sent = true, a.status = 404, a.body = R"({"meta":{"rc":"error","msg":"api.err.NotFound"},"data":[]})", !has(what, "devmgr/speedtest"); });
   r = b.run(test);
   CHECK(r.phase == Changing::Failed && b.sent().size() == 2 && b.sent()[1] == cmd.substr(0, cmd.size() - 1) + "/speedtest {}" && has(r.text, "The console rejected the change (error 404)"));
@@ -1410,8 +1543,8 @@ static void aboutDevices() {
   CHECK(r.phase == Changing::Unsure && b.sent().size() == 1 && r.text == "The console didn't confirm the change. Check whether it was applied before trying again.");
   b.meddle(nullptr);
   r = b.run(test);
-  CHECK(r.phase == Changing::Done && only(cmd + "{\"cmd\":\"speedtest\",\"mac\":\"" + gate + "\"}") && said("Speed test started") && live.net()->testing);
-  CHECK(can(test) == "A speed test is already running." && apply(s, *live.net(), test).text == "A speed test is already running. No speed test was started.");
+  CHECK(r.phase == Changing::Done && b.only(cmd + "{\"cmd\":\"speedtest\",\"mac\":\"" + gate + "\"}") && b.said("Speed test started") && live.net()->testing);
+  CHECK(b.can(test) == "A speed test is already running." && apply(s, *live.net(), test).text == "A speed test is already running. No speed test was started.");
   {
     Net n = *live.net();
     n.testing = false;
@@ -1436,50 +1569,42 @@ static void clientSettings() {
   const std::string hall = "02:00:5e:10:00:05", loft = "02:00:5e:10:00:06", old = "02:00:5e:20:01:01", nas = "02:00:5e:20:01:04", user = "PUT " + A + "rest/user/cl-28 ";
   auto now = [&](const std::string& mac) { const Client* c = live.net()->record(mac); return c ? *c : Client{}; };
   auto soon = [&](const std::function<bool()>& f) { return waitFor([&] { live.refresh(); Sleep(100); return f(); }, 12); };
-  auto only = [&](const std::string& what) { return b.sent() == std::vector<std::string>{what}; };
-  auto said = [&](const std::string& what) { return b.lastNote().first == what + " via Linkglass"; };
-  auto can = [&](const Change& c) { return barred(*live.net(), c); };
-  auto wrong = [&](const Change& c) { return invalid(*live.net(), c); };
-  auto done = [&](const Change& c, const std::string& sent, const std::string& note) {
-    const Changing r = b.run(c);
-    return r.phase == Changing::Done && r.text.empty() && only(sent) && said(note) && shows(*live.net(), c);
-  };
 
   // A note, over more than one line, and also for somebody who hasn't been here for months.
   Change note{Change::Note, pad, 0, false, "Screen \"cracked\"\nWarranty until May"};
-  CHECK(typed(note) && can(note).empty() && wrong(note).empty() && present(*live.net(), note).empty() && question(*live.net(), note) == "Note for Ava's iPad" && verb(*live.net(), note) == "Save Note");
-  CHECK(done(note, user + "{\"note\":\"Screen \\\"cracked\\\"\\nWarranty until May\",\"noted\":true}", "Ava's iPad: note changed") && now(pad).note == note.text);
+  CHECK(typed(note) && b.can(note).empty() && b.wrong(note).empty() && present(*live.net(), note).empty() && question(*live.net(), note) == "Note for Ava's iPad" && verb(*live.net(), note) == "Save Note");
+  CHECK(b.done(note, user + "{\"note\":\"Screen \\\"cracked\\\"\\nWarranty until May\",\"noted\":true}", "Ava's iPad: note changed") && now(pad).note == note.text);
   note.text.clear();
-  CHECK(verb(*live.net(), note) == "Remove Note" && done(note, user + "{\"note\":\"\"}", "Ava's iPad: note removed") && now(pad).note.empty() && wrong(note) == "Enter a note.");
+  CHECK(verb(*live.net(), note) == "Remove Note" && b.done(note, user + "{\"note\":\"\"}", "Ava's iPad: note removed") && now(pad).note.empty() && b.wrong(note) == "Enter a note.");
   note.text = std::string(1001, 'x');
-  CHECK(wrong(note) == "A note can have up to 1,000 characters.");
-  CHECK(!live.net()->client(old) && done({Change::Note, old, 0, false, "Given away"}, "PUT " + A + "rest/user/cl-44 {\"note\":\"Given away\",\"noted\":true}", "Ava's old iPhone: note changed") && now(old).note == "Given away");
+  CHECK(b.wrong(note) == "A note can have up to 1,000 characters.");
+  CHECK(!live.net()->client(old) && b.done({Change::Note, old, 0, false, "Given away"}, "PUT " + A + "rest/user/cl-44 {\"note\":\"Given away\",\"noted\":true}", "Ava's old iPhone: note changed") && now(old).note == "Given away");
 
   // A name in the house's DNS. It needs a fixed IP, and nobody else may have it.
   Change host{Change::Host, pad, 0, false, "pad.home.arpa"};
-  CHECK(can(host) == "A local DNS name needs a fixed IP. Set one first." && can({Change::Host, vault}).empty() && wrong({Change::Host, vault}).empty() && present(*live.net(), {Change::Host, vault}) == "vault.home.arpa");
-  CHECK(b.run({Change::Address, pad, 0, false, "192.168.1.77"}).phase == Changing::Done && can(host).empty() && wrong(host).empty());
-  CHECK(done(host, user + "{\"local_dns_record_enabled\":true,\"local_dns_record\":\"pad.home.arpa\"}", "Ava's iPad: local DNS name set to pad.home.arpa") && now(pad).dns == "pad.home.arpa");
-  CHECK(wrong({Change::Address, pad}) == "The local DNS name of this client needs it. Remove that first.");
-  for (const char* no : {"pad home", "*.home.arpa", "-x", "pad..arpa"}) CHECK(wrong({Change::Host, pad, 0, false, no}) == "Enter a name such as nas.home.arpa.");
-  CHECK(wrong({Change::Host, pad, 0, false, "VAULT.home.arpa"}) == "VAULT has this local DNS name.");
-  CHECK(waitFor([&] { live.want("site", 60), live.want("dns", 1); return live.net()->told("dns"); }) && wrong({Change::Host, pad, 0, false, "Jellyfin.home.arpa"}) == "There is a DNS record for this name." && wrong({Change::Host, pad, 0, false, "lab.home.arpa"}).empty());
+  CHECK(b.can(host) == "A local DNS name needs a fixed IP. Set one first." && b.can({Change::Host, vault}).empty() && b.wrong({Change::Host, vault}).empty() && present(*live.net(), {Change::Host, vault}) == "vault.home.arpa");
+  CHECK(b.run({Change::Address, pad, 0, false, "192.168.1.77"}).phase == Changing::Done && b.can(host).empty() && b.wrong(host).empty());
+  CHECK(b.done(host, user + "{\"local_dns_record_enabled\":true,\"local_dns_record\":\"pad.home.arpa\"}", "Ava's iPad: local DNS name set to pad.home.arpa") && now(pad).dns == "pad.home.arpa");
+  CHECK(b.wrong({Change::Address, pad}) == "The local DNS name of this client needs it. Remove that first.");
+  for (const char* no : {"pad home", "*.home.arpa", "-x", "pad..arpa"}) CHECK(b.wrong({Change::Host, pad, 0, false, no}) == "Enter a name such as nas.home.arpa.");
+  CHECK(b.wrong({Change::Host, pad, 0, false, "VAULT.home.arpa"}) == "VAULT has this local DNS name.");
+  CHECK(waitFor([&] { live.want("site", 60), live.want("dns", 1); return live.net()->told("dns"); }) && b.wrong({Change::Host, pad, 0, false, "Jellyfin.home.arpa"}) == "There is a DNS record for this name." && b.wrong({Change::Host, pad, 0, false, "lab.home.arpa"}).empty());
   host.text.clear();
-  CHECK(verb(*live.net(), host) == "Remove Name" && done(host, user + "{\"local_dns_record_enabled\":false,\"local_dns_record\":\"\"}", "Ava's iPad: local DNS name removed") && now(pad).dns.empty() && wrong(host) == "Enter a name such as nas.home.arpa.");
+  CHECK(verb(*live.net(), host) == "Remove Name" && b.done(host, user + "{\"local_dns_record_enabled\":false,\"local_dns_record\":\"\"}", "Ava's iPad: local DNS name removed") && now(pad).dns.empty() && b.wrong(host) == "Enter a name such as nas.home.arpa.");
   CHECK(has(fc::join(effects(*live.net(), {Change::Host, vault}), " "), "192.168.1.10") && has(fc::join(effects(*live.net(), {Change::Host, vault}), " "), "DNS is interrupted"));
 
   // A speed limit: one that is there, one that has to be made first, and none.
   auto limited = [&](const std::string& mac, SpeedLimit l) { Change c{Change::Limit, mac}; c.limit = std::make_shared<const SpeedLimit>(std::move(l)); return c; };
-  CHECK(present(*live.net(), limited(pad, {})) == "ug-1" && can(limited(tv, {})) == "Speed limits only apply to wireless clients." && can(limited(sam, {})).empty() && wrong(limited(sam, {})) == "Select or enter a speed limit.");
-  CHECK(verb(*live.net(), limited(pad, {})) == "Remove Limit" && done(limited(pad, {}), user + "{\"usergroup_id\":\"\"}", "Ava's iPad: speed limit removed") && now(pad).limit.empty());
-  CHECK(done(limited(pad, {"ug-1", "Tablets", 50000, 10000}), user + "{\"usergroup_id\":\"ug-1\"}", "Ava's iPad: speed limit set to 50 Mbps down, 10 Mbps up") && live.net()->limit(now(pad).limit)->name == "Tablets");
+  CHECK(present(*live.net(), limited(pad, {})) == "ug-1" && b.can(limited(tv, {})) == "Speed limits only apply to wireless clients." && b.can(limited(sam, {})).empty() && b.wrong(limited(sam, {})) == "Select or enter a speed limit.");
+  CHECK(verb(*live.net(), limited(pad, {})) == "Remove Limit" && b.done(limited(pad, {}), user + "{\"usergroup_id\":\"\"}", "Ava's iPad: speed limit removed") && now(pad).limit.empty());
+  CHECK(b.done(limited(pad, {"ug-1", "Tablets", 50000, 10000}), user + "{\"usergroup_id\":\"ug-1\"}", "Ava's iPad: speed limit set to 50 Mbps down, 10 Mbps up") && live.net()->limit(now(pad).limit)->name == "Tablets");
   Changing r = b.run(limited(pad, {"", "", 5000, -1}));
   const std::vector<std::string> both = {"POST " + A + "rest/usergroup {\"name\":\"5 Mbps down\",\"qos_rate_max_down\":5000,\"qos_rate_max_up\":-1}", user + "{\"usergroup_id\":\"ug-own-1\"}"};
   CHECK(r.phase == Changing::Done && r.text.empty() && b.sent() == both && live.net()->limits.size() == 3 && shows(*live.net(), limited(pad, {"", "", 5000, -1})));
   CHECK(soon([&] { return live.net()->client(pad)->down <= 5000 * 125.0 * 1.01; }));  // and the house keeps to it
   CHECK(b.run(limited(pad, {"", "", 5000, -1})).phase == Changing::Done && b.sent().empty());                // it has that already
-  CHECK(done(limited(sam, {"", "", 5000, -1}), "PUT " + A + "rest/user/cl-20 {\"usergroup_id\":\"ug-own-1\"}", "Sam's iPhone: speed limit set to 5 Mbps down"));  // the same one, not a second
-  for (const SpeedLimit& l : {SpeedLimit{"", "", 1, -1}, SpeedLimit{"", "", 0, 5000}, SpeedLimit{"", "", 100001, -1}, SpeedLimit{"", "", 5000, -2}}) CHECK(wrong(limited(pad, l)) == "Enter a speed of up to 100 Mbps.");
+  CHECK(b.done(limited(sam, {"", "", 5000, -1}), "PUT " + A + "rest/user/cl-20 {\"usergroup_id\":\"ug-own-1\"}", "Sam's iPhone: speed limit set to 5 Mbps down"));  // the same one, not a second
+  for (const SpeedLimit& l : {SpeedLimit{"", "", 1, -1}, SpeedLimit{"", "", 0, 5000}, SpeedLimit{"", "", 100001, -1}, SpeedLimit{"", "", 5000, -2}}) CHECK(b.wrong(limited(pad, l)) == "Enter a speed of up to 100 Mbps.");
   r = b.run(limited(pad, {"ug-9", "Gone", 9000, -1}));
   CHECK(r.phase == Changing::Failed && r.text == "The speed limit is no longer on the console. Nothing was changed." && b.sent().empty());
   b.meddle([](const std::string& what, fc::HttpReply& a) { return a.sent = true, a.status = 400, a.body = R"({"meta":{"rc":"error","msg":"api.err.InvalidPayload"},"data":[]})", has(what, "rest/user/"); });
@@ -1492,25 +1617,25 @@ static void clientSettings() {
 
   // The lock to an access point. The client leaves the one it is on.
   Change lock{Change::Lock, pad, 0, false, hall};
-  CHECK(can(lock).empty() && wrong(lock).empty() && can({Change::Lock, tv, 0, false, hall}) == "Only wireless clients can be locked to an access point." && wrong({Change::Lock, pad, 0, false, "02:00:5e:10:00:02"}) == "Select an access point." && wrong({Change::Lock, pad}) == "Select an access point.");
+  CHECK(b.can(lock).empty() && b.wrong(lock).empty() && b.can({Change::Lock, tv, 0, false, hall}) == "Only wireless clients can be locked to an access point." && b.wrong({Change::Lock, pad, 0, false, "02:00:5e:10:00:02"}) == "Select an access point." && b.wrong({Change::Lock, pad}) == "Select an access point.");
   CHECK(cutsOff(*live.net(), lock, pad) && !cutsOff(*live.net(), {Change::Lock, pad, 0, false, loft}, pad) && has(fc::join(effects(*live.net(), lock), " "), "It is connected to Loft now"));
-  CHECK(done(lock, user + "{\"fixed_ap_enabled\":true,\"fixed_ap_mac\":\"" + hall + "\"}", "Ava's iPad: locked to Hallway") && now(pad).lock == hall);
+  CHECK(b.done(lock, user + "{\"fixed_ap_enabled\":true,\"fixed_ap_mac\":\"" + hall + "\"}", "Ava's iPad: locked to Hallway") && now(pad).lock == hall);
   CHECK(soon([&] { const auto n = live.net(); return n->client(pad)->online && n->client(pad)->at == hall; }));
   lock.text.clear();
-  CHECK(verb(*live.net(), lock) == "Remove Lock" && done(lock, user + "{\"fixed_ap_enabled\":false}", "Ava's iPad: access point lock removed") && now(pad).lock.empty());
+  CHECK(verb(*live.net(), lock) == "Remove Lock" && b.done(lock, user + "{\"fixed_ap_enabled\":false}", "Ava's iPad: access point lock removed") && now(pad).lock.empty());
 
   // The device type goes another way, and only changes what is shown.
   Change type{Change::Type, pad, 0, false, "Kindle"};
   type.type = 113;
-  CHECK(can(type).empty() && wrong(type).empty() && wrong({Change::Type, pad}) == "Select a device type." && question(*live.net(), type) == "Device type of Ava's iPad");
-  CHECK(done(type, "PUT " + V + "station/" + pad + "/fingerprint_override {\"mac\":\"" + pad + "\",\"dev_id_override\":113,\"search_query\":\"\"}", "Ava's iPad: device type set to Kindle") && now(pad).type == 113 && soon([&] { return live.net()->client(pad)->model == "Kindle"; }));
-  CHECK(verb(*live.net(), {Change::Type, pad}) == "Reset" && done({Change::Type, pad}, "DELETE " + V + "station/" + pad + "/fingerprint_override ", "Ava's iPad: device type reset") && !now(pad).type);
+  CHECK(b.can(type).empty() && b.wrong(type).empty() && b.wrong({Change::Type, pad}) == "Select a device type." && question(*live.net(), type) == "Device type of Ava's iPad");
+  CHECK(b.done(type, "PUT " + V + "station/" + pad + "/fingerprint_override {\"mac\":\"" + pad + "\",\"dev_id_override\":113,\"search_query\":\"\"}", "Ava's iPad: device type set to Kindle") && now(pad).type == 113 && soon([&] { return live.net()->client(pad)->model == "Kindle"; }));
+  CHECK(verb(*live.net(), {Change::Type, pad}) == "Reset" && b.done({Change::Type, pad}, "DELETE " + V + "station/" + pad + "/fingerprint_override ", "Ava's iPad: device type reset") && !now(pad).type);
 
   // Removing one. Only the console's record goes, and only of somebody who isn't here.
-  CHECK(can({Change::Forget, pad}) == "The client is connected, and would be listed again." && can({Change::Forget, old}).empty() && can({Change::Forget, kindle}).empty() && question(*live.net(), {Change::Forget, old}) == "Remove Ava's old iPhone?");
+  CHECK(b.can({Change::Forget, pad}) == "The client is connected, and would be listed again." && b.can({Change::Forget, old}).empty() && b.can({Change::Forget, kindle}).empty() && question(*live.net(), {Change::Forget, old}) == "Remove Ava's old iPhone?");
   CHECK(has(effects(*live.net(), {Change::Forget, nas})[0], "its name, its fixed IP (192.168.1.14), its note and its history. This can't be undone."));
-  CHECK(wrong({Change::Address, pad, 0, false, "192.168.1.14"}) == "Old NAS has this fixed IP." && done({Change::Forget, nas}, "POST " + A + "cmd/stamgr {\"cmd\":\"forget-sta\",\"macs\":[\"" + nas + "\"]}", "Old NAS: removed from the console"));
-  CHECK(!live.net()->record(nas) && wrong({Change::Address, pad, 0, false, "192.168.1.14"}).empty() && can({Change::Forget, nas}) == "The client is no longer listed.");
+  CHECK(b.wrong({Change::Address, pad, 0, false, "192.168.1.14"}) == "Old NAS has this fixed IP." && b.done({Change::Forget, nas}, "POST " + A + "cmd/stamgr {\"cmd\":\"forget-sta\",\"macs\":[\"" + nas + "\"]}", "Old NAS: removed from the console"));
+  CHECK(!live.net()->record(nas) && b.wrong({Change::Address, pad, 0, false, "192.168.1.14"}).empty() && b.can({Change::Forget, nas}) == "The client is no longer listed.");
   CHECK(live.net()->client(kindle) && b.run({Change::Forget, kindle}).phase == Changing::Done && soon([&] { return !live.net()->client(kindle) && !live.net()->record(kindle); }));
   b.twist([&](const std::string& p, fc::HttpReply& a) { if (has(p, "/rest/user/")) a.body = replaced(a.body, "\"blocked\":false", "\"blocked\":true"); return true; });
   r = b.run({Change::Forget, old});
@@ -1538,7 +1663,7 @@ static void clientSettings() {
   { std::lock_guard<std::mutex> lk(s.mu); s.lost = false; }
   b.meddle([](const std::string&, fc::HttpReply& a) { return a.sent = true, a.status = 200, true; });
   for (const Change& c : {Change{Change::Note, pad}, Change{Change::Host, pad}, Change{Change::Lock, pad}, Change{Change::Type, pad}, limited(pad, {}), Change{Change::Forget, "02:00:5e:20:01:02"}})
-    CHECK((r = b.run(c)).phase == Changing::Unsure && r.text == "The console accepted the change but still reports the previous setting." && b.sent().size() == 1);
+    CHECK((r = b.run(c)).phase == Changing::Unsure && r.text == std::string("The console accepted the change but still ") + (c.kind == Change::Forget ? "lists it." : "reports the previous setting.") && b.sent().size() == 1);
   b.meddle(nullptr);
   {  // a console that keeps these settings to itself
     Net n = *live.net();
@@ -1563,17 +1688,6 @@ static void aboutItems() {
   };
   CHECK(waitFor(all));
   const std::string A = "/proxy/network/api/s/default/", V = "/proxy/network/v2/api/site/default/", D = "/proxy/network/integration/v1/sites/site-1/dns/policies", none = " Nothing was changed.";
-  auto only = [&](const std::string& what) { return b.sent() == std::vector<std::string>{what}; };
-  auto said = [&](const std::string& what) { return b.lastNote().first == what + " via Linkglass"; };
-  auto can = [&](const Change& c) { return barred(*live.net(), c); };
-  auto wrong = [&](const Change& c) { return invalid(*live.net(), c); };
-  auto tells = [&](const Change& c) { return fc::join(effects(*live.net(), c), " "); };
-  auto done = [&](const Change& c, const std::string& sent, const std::string& note) {
-    const Changing r = b.run(c);
-    const bool ok = r.phase == Changing::Done && r.text.empty() && only(sent) && said(note) && shows(*live.net(), c);
-    if (!ok) printf("  got: %s | %s | %s\n", r.text.c_str(), b.sent().empty() ? "" : b.sent()[0].c_str(), b.lastNote().first.c_str());
-    return ok;
-  };
   auto forward = [&](const char* name) {
     for (const Forward& f : live.net()->forwards)
       if (f.name == name) return f;
@@ -1597,35 +1711,35 @@ static void aboutItems() {
 
   // ---- port forwards
   Forward f = forward("Jellyfin");
-  CHECK(f.id == "pf-2" && can(switching(f, false)).empty() && question(*live.net(), switching(f, false)) == "Disable port forward \xE2\x80\x9CJellyfin\xE2\x80\x9D?" && verb(*live.net(), switching(f, false)) == "Disable");
-  CHECK(tells(switching(f, false)) == "Connections from the internet to TCP 8096 are no longer passed on to VAULT (192.168.1.10). The port forward is kept and can be enabled again.");
-  CHECK(done(switching(f, false), "PUT " + A + "rest/portforward/pf-2 {\"enabled\":false}", "Port forward Jellyfin disabled") && !forward("Jellyfin").on);
-  CHECK(tells(switching(f, true)) == "Connections from the internet to TCP 8096 are passed on to VAULT (192.168.1.10). Anyone on the internet can reach it, unless a firewall policy blocks that.");
-  CHECK(done(switching(f, true), "PUT " + A + "rest/portforward/pf-2 {\"enabled\":true}", "Port forward Jellyfin enabled") && forward("Jellyfin").on);
+  CHECK(f.id == "pf-2" && b.can(switching(f, false)).empty() && question(*live.net(), switching(f, false)) == "Disable port forward \xE2\x80\x9CJellyfin\xE2\x80\x9D?" && verb(*live.net(), switching(f, false)) == "Disable");
+  CHECK(b.tells(switching(f, false)) == "Connections from the internet to TCP 8096 are no longer passed on to VAULT (192.168.1.10). The port forward is kept and can be enabled again.");
+  CHECK(b.done(switching(f, false), "PUT " + A + "rest/portforward/pf-2 {\"enabled\":false}", "Port forward Jellyfin disabled") && !forward("Jellyfin").on);
+  CHECK(b.tells(switching(f, true)) == "Connections from the internet to TCP 8096 are passed on to VAULT (192.168.1.10). Anyone on the internet can reach it, unless a firewall policy blocks that.");
+  CHECK(b.done(switching(f, true), "PUT " + A + "rest/portforward/pf-2 {\"enabled\":true}", "Port forward Jellyfin enabled") && forward("Jellyfin").on);
   Changing r = b.run(switching(f, true));
   CHECK(r.phase == Changing::Done && b.sent().empty());  // it is on already
   Forward e = f;
   e.port = "443, 8096", e.toPort = "8920, 8096", e.from = "203.0.113.0/24", e.proto = "tcp_udp";
   const Item was = f;
-  CHECK(wrong(saving(e, &was)).empty() && question(*live.net(), saving(e, &was)) == "Edit port forward \xE2\x80\x9CJellyfin\xE2\x80\x9D" && verb(*live.net(), saving(e, &was)) == "Save" && has(tells(saving(e, &was)), "Only 203.0.113.0/24 gets through."));
-  CHECK(done(saving(e, &was), "PUT " + A + "rest/portforward/pf-2 {\"proto\":\"tcp_udp\",\"dst_port\":\"443, 8096\",\"fwd_port\":\"8920, 8096\",\"src_limiting_enabled\":true,\"src\":\"203.0.113.0/24\",\"src_limiting_type\":\"ip\"}", "Port forward Jellyfin changed"));
+  CHECK(b.wrong(saving(e, &was)).empty() && question(*live.net(), saving(e, &was)) == "Edit port forward \xE2\x80\x9CJellyfin\xE2\x80\x9D" && verb(*live.net(), saving(e, &was)) == "Save" && has(b.tells(saving(e, &was)), "Only 203.0.113.0/24 gets through."));
+  CHECK(b.done(saving(e, &was), "PUT " + A + "rest/portforward/pf-2 {\"proto\":\"tcp_udp\",\"dst_port\":\"443, 8096\",\"fwd_port\":\"8920, 8096\",\"src_limiting_enabled\":true,\"src\":\"203.0.113.0/24\",\"src_limiting_type\":\"ip\"}", "Port forward Jellyfin changed"));
   CHECK(forward("Jellyfin").from == "203.0.113.0/24" && forward("Jellyfin").bytes > 1e9);
   const Item edited = forward("Jellyfin");
   CHECK(b.run(saving(f, &edited)).phase == Changing::Done && forward("Jellyfin").from == "any" && forward("Jellyfin").port == "8096");
   Forward fresh{"", "Web", "tcp", "443", "192.168.1.10", "", "any", "wan"};
   fresh.on = true;
-  CHECK(can(saving(fresh)).empty() && question(*live.net(), saving(fresh)) == "Add port forward" && verb(*live.net(), saving(fresh)) == "Add");
-  CHECK(done(saving(fresh), "POST " + A + "rest/portforward {\"enabled\":true,\"name\":\"Web\",\"pfwd_interface\":\"wan\",\"destination_ip\":\"any\",\"destination_ips\":[],\"proto\":\"tcp\",\"dst_port\":\"443\",\"fwd\":\"192.168.1.10\",\"fwd_port\":\"443\",\"log\":false,\"src_limiting_enabled\":false,\"src\":\"any\"}", "Port forward Web added"));
+  CHECK(b.can(saving(fresh)).empty() && question(*live.net(), saving(fresh)) == "Add port forward" && verb(*live.net(), saving(fresh)) == "Add");
+  CHECK(b.done(saving(fresh), "POST " + A + "rest/portforward {\"enabled\":true,\"name\":\"Web\",\"pfwd_interface\":\"wan\",\"destination_ip\":\"any\",\"destination_ips\":[],\"proto\":\"tcp\",\"dst_port\":\"443\",\"fwd\":\"192.168.1.10\",\"fwd_port\":\"443\",\"log\":false,\"src_limiting_enabled\":false,\"src\":\"any\"}", "Port forward Web added"));
   CHECK(live.net()->forwards.size() == 5 && forward("Web").id == "pf-own-1" && forward("Web").toPort == "443");
-  CHECK(tells(deleting(forward("Web"))) == "Connections from the internet to TCP 443 are no longer passed on to VAULT (192.168.1.10). To keep the port forward for later, disable it instead.");
-  CHECK(done(deleting(forward("Web")), "DELETE " + A + "rest/portforward/pf-own-1 ", "Port forward Web deleted") && live.net()->forwards.size() == 4);
+  CHECK(b.tells(deleting(forward("Web"))) == "Connections from the internet to TCP 443 are no longer passed on to VAULT (192.168.1.10). To keep the port forward for later, disable it instead.");
+  CHECK(b.done(deleting(forward("Web")), "DELETE " + A + "rest/portforward/pf-own-1 ", "Port forward Web deleted") && live.net()->forwards.size() == 4);
   // What can't be: one that a program opened, one that somebody else changed or deleted, and settings that make no sense.
-  CHECK(has(can(switching(live.net()->forwards.back(), false)), "opened the port with UPnP") && has(can(deleting(live.net()->forwards.back())), "opened the port with UPnP"));
-  CHECK(can(deleting(fresh)) == "The port forward is no longer listed.");
+  CHECK(has(b.can(switching(live.net()->forwards.back(), false)), "opened the port with UPnP") && has(b.can(deleting(live.net()->forwards.back())), "opened the port with UPnP"));
+  CHECK(b.can(deleting(fresh)) == "The port forward is no longer listed.");
   Forward other = f;
   other.to = "192.168.1.11";
-  CHECK(can(switching(other, false)) == "The port forward has been changed on the console in the meantime. Check it and try again." && b.run(switching(other, false)).text == can(switching(other, false)) + none && b.sent().empty());
-  auto bad = [&](const std::function<void(Forward&)>& how) { Forward x = fresh; how(x); return wrong(saving(x)); };
+  CHECK(b.can(switching(other, false)) == "The port forward has been changed on the console in the meantime. Check it and try again." && b.run(switching(other, false)).text == b.can(switching(other, false)) + none && b.sent().empty());
+  auto bad = [&](const std::function<void(Forward&)>& how) { Forward x = fresh; how(x); return b.wrong(saving(x)); };
   CHECK(bad([](Forward& x) { x.name = " "; }) == "Enter a name." && bad([](Forward& x) { x.port = ""; }) == "Enter a port such as 443, or a range such as 8000-8100." && bad([](Forward& x) { x.port = "0"; }) == bad([](Forward& x) { x.port = "90-80"; }) && bad([](Forward& x) { x.toPort = "x"; }) == "Enter an internal port such as 443, or a range such as 8000-8100.");
   CHECK(bad([](Forward& x) { x.toPort = "80,81"; }) == "Enter as many internal ports as external ones." && bad([](Forward& x) { x.port = "80-90", x.toPort = "80-91"; }) == "Enter as many internal ports as external ones." && bad([](Forward& x) { x.port = "80-90", x.toPort = "180-190"; }).empty());
   CHECK(bad([](Forward& x) { x.port = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"; }) == "A port forward can have up to 15 ports and ranges.");
@@ -1634,21 +1748,21 @@ static void aboutItems() {
   for (const char* from : {"", "x", "203.0.113.9/24", "2001:db8::1"}) CHECK(bad([&](Forward& x) { x.from = from; }) == "Enter an IPv4 address, or a subnet such as 203.0.113.0/24.");
   CHECK(bad([](Forward& x) { x.port = "8000-9000", x.toPort = ""; }) == "This port is already forwarded to VAULT (Jellyfin)." && bad([](Forward& x) { x.port = "7777", x.proto = "udp"; }).empty() && bad([](Forward& x) { x.port = "7777", x.proto = "tcp_udp"; }) == "This port is already forwarded to FORGE (Terraria).");
   CHECK(bad([](Forward& x) { x.port = "9308", x.proto = "udp"; }) == "This port is already forwarded to Game console (Game console)." && bad([](Forward& x) { x.port = "8096", x.on = false; }).empty());
-  auto warns = [&](const std::function<void(Forward&)>& how) { Forward x = fresh; how(x); return tells(saving(x)); };
+  auto warns = [&](const std::function<void(Forward&)>& how) { Forward x = fresh; how(x); return b.tells(saving(x)); };
   CHECK(has(warns([](Forward& x) { x.port = "3389"; }), "This is the usual port of Remote Desktop, which is attacked all the time. A VPN is the safer way in.") && has(warns([](Forward& x) { x.port = "2222", x.toPort = "22"; }), "SSH") && !has(warns([](Forward& x) { x.port = "22", x.from = "203.0.113.7"; }), "attacked"));
   CHECK(has(warns([](Forward& x) { x.port = "20-25"; }), "These are the usual ports of FTP, SSH, Telnet and SMTP, which are attacked all the time.") && has(warns([](Forward& x) { x.to = "192.168.1.200"; }), "No client has this address at the moment.") && has(warns([](Forward& x) { x.to = "10.9.8.7"; }), "This address isn't in any of your networks."));
-  CHECK(has(tells(saving([&] { Forward x = fresh; x.to = live.net()->client(macNamed(*live.net(), "ATLAS"))->ip; return x; }())), "ATLAS has no fixed IP. If its address changes, the port forward leads nowhere."));
+  CHECK(has(b.tells(saving([&] { Forward x = fresh; x.to = live.net()->client(macNamed(*live.net(), "ATLAS"))->ip; return x; }())), "ATLAS has no fixed IP. If its address changes, the port forward leads nowhere."));
   CHECK(warns([](Forward& x) { x.on = false; }) == "The port forward is disabled and has no effect until it is enabled.");
 
   // ---- DNS records, in the official API
   DnsRecord a = record("jellyfin.home.arpa");
-  CHECK(done(switching(a, false), "PUT " + D + "/dns-1 {\"enabled\":false,\"type\":\"A_RECORD\",\"domain\":\"jellyfin.home.arpa\",\"ipv4Address\":\"192.168.1.10\",\"ttlSeconds\":0}", "DNS record jellyfin.home.arpa disabled") && !record("jellyfin.home.arpa").on);
+  CHECK(b.done(switching(a, false), "PUT " + D + "/dns-1 {\"enabled\":false,\"type\":\"A_RECORD\",\"domain\":\"jellyfin.home.arpa\",\"ipv4Address\":\"192.168.1.10\",\"ttlSeconds\":0}", "DNS record jellyfin.home.arpa disabled") && !record("jellyfin.home.arpa").on);
   a = record("jellyfin.home.arpa");
   DnsRecord c = a;
   c.value = "192.168.1.11", c.ttl = 600, c.on = true;
   const Item before = a;
-  CHECK(has(tells(saving(c, &before)), "The gateway answers jellyfin.home.arpa with 192.168.1.11.") && has(tells(saving(c, &before)), "DNS is interrupted for a second or two."));
-  CHECK(done(saving(c, &before), "PUT " + D + "/dns-1 {\"type\":\"A_RECORD\",\"enabled\":true,\"domain\":\"jellyfin.home.arpa\",\"ipv4Address\":\"192.168.1.11\",\"ttlSeconds\":600}", "DNS record jellyfin.home.arpa changed") && record("jellyfin.home.arpa").value == "192.168.1.11" && record("jellyfin.home.arpa").on);
+  CHECK(has(b.tells(saving(c, &before)), "The gateway answers jellyfin.home.arpa with 192.168.1.11.") && has(b.tells(saving(c, &before)), "DNS is interrupted for a second or two."));
+  CHECK(b.done(saving(c, &before), "PUT " + D + "/dns-1 {\"type\":\"A_RECORD\",\"enabled\":true,\"domain\":\"jellyfin.home.arpa\",\"ipv4Address\":\"192.168.1.11\",\"ttlSeconds\":600}", "DNS record jellyfin.home.arpa changed") && record("jellyfin.home.arpa").value == "192.168.1.11" && record("jellyfin.home.arpa").on);
   struct New {
     DnsRecord r;
     const char *sent, *called;
@@ -1665,18 +1779,18 @@ static void aboutItems() {
                                     {made(DnsRecord::Forward, "corp.example", "198.51.100.53"), "\"FORWARD_DOMAIN\",\"enabled\":true,\"domain\":\"corp.example\",\"ipAddress\":\"198.51.100.53\"", "corp.example"}};
   const size_t had = live.net()->dns.size();
   for (const New& x : records) {
-    CHECK(can(saving(x.r)).empty() && wrong(saving(x.r)).empty() && effects(*live.net(), saving(x.r)).size() >= 2);
-    CHECK(done(saving(x.r), "POST " + D + " {\"type\":" + x.sent + "}", std::string("DNS record ") + x.called + " added"));
-    CHECK(wrong(saving(x.r)) == "This record already exists.");
+    CHECK(b.can(saving(x.r)).empty() && b.wrong(saving(x.r)).empty() && effects(*live.net(), saving(x.r)).size() >= 2);
+    CHECK(b.done(saving(x.r), "POST " + D + " {\"type\":" + x.sent + "}", std::string("DNS record ") + x.called + " added"));
+    CHECK(b.wrong(saving(x.r)) == "This record already exists.");
   }
-  CHECK(live.net()->dns.size() == had + records.size() && b.run(deleting(record("corp.example"))).phase == Changing::Done && only("DELETE " + D + "/dns-own-7 ") && said("DNS record corp.example deleted") && live.net()->dns.size() == had + records.size() - 1);
-  auto no = [&](DnsRecord::Type t, const char* domain, const char* value, const std::function<void(DnsRecord&)>& how = nullptr) { DnsRecord x = made(t, domain, value); if (t == DnsRecord::Srv) x.service = "_sip", x.protocol = "_udp", x.port = 5060; if (how) how(x); return wrong(saving(x)); };
+  CHECK(live.net()->dns.size() == had + records.size() && b.run(deleting(record("corp.example"))).phase == Changing::Done && b.only("DELETE " + D + "/dns-own-7 ") && b.said("DNS record corp.example deleted") && live.net()->dns.size() == had + records.size() - 1);
+  auto no = [&](DnsRecord::Type t, const char* domain, const char* value, const std::function<void(DnsRecord&)>& how = nullptr) { DnsRecord x = made(t, domain, value); if (t == DnsRecord::Srv) x.service = "_sip", x.protocol = "_udp", x.port = 5060; if (how) how(x); return b.wrong(saving(x)); };
   CHECK(no(DnsRecord::A, "", "192.0.2.1") == "Enter a domain such as nas.home.arpa." && no(DnsRecord::A, "a b", "192.0.2.1") == no(DnsRecord::A, "", "192.0.2.1") && no(DnsRecord::Cname, "*.home.arpa", "x.y") == "Only A and AAAA records can have a wildcard.");
   CHECK(no(DnsRecord::A, "x.y", "2001:db8::1") == "Enter an IPv4 address." && no(DnsRecord::A, "x.y", "192.0.2.0/24") == "Enter an IPv4 address." && no(DnsRecord::Aaaa, "x.y", "192.0.2.1") == "Enter an IPv6 address." && no(DnsRecord::Forward, "x.y", "dns.example") == "Enter the IP address of a DNS server." && no(DnsRecord::Forward, "x.y", "2001:db8::1").empty());
   CHECK(no(DnsRecord::Cname, "x.y", "") == "Enter the domain it points to." && no(DnsRecord::Mx, "x.y", "*.y") == "Enter the domain of the server." && no(DnsRecord::Txt, "x.y", "") == "Enter a text." && no(DnsRecord::Txt, "x.y", std::string(1025, 'x').c_str()) == "A text can have up to 1,024 characters.");
   CHECK(no(DnsRecord::Srv, "x.y", "z.y", [](DnsRecord& x) { x.service = "sip"; }) == "Enter a service such as _sip." && no(DnsRecord::Srv, "x.y", "z.y", [](DnsRecord& x) { x.protocol = "udp"; }) == "Enter a protocol such as _tcp." && no(DnsRecord::Srv, "x.y", "z.y", [](DnsRecord& x) { x.port = 0; }) == "Enter a port from 1 to 65535." && no(DnsRecord::Srv, "x.y", "z.y", [](DnsRecord& x) { x.weight = -1; }) == "Enter a weight from 0 to 65535." && no(DnsRecord::Srv, "x.y", "z.y").empty());
   CHECK(no(DnsRecord::Mx, "x.y", "z.y", [](DnsRecord& x) { x.priority = 65536; }) == "Enter a priority from 0 to 65535." && no(DnsRecord::A, "x.y", "192.0.2.1", [](DnsRecord& x) { x.ttl = 86401; }) == "Enter a TTL from 0 to 86400 seconds." && no(DnsRecord::Cname, "x.y", "z.y", [](DnsRecord& x) { x.ttl = 86401; }).empty());
-  CHECK(has(tells(saving(made(DnsRecord::A, "jellyfin.home.arpa", "192.168.1.12"))), "Another record of this type has the same domain: 192.168.1.11. Clients can get either answer.") && has(tells(saving(made(DnsRecord::A, "vault.home.arpa", "192.168.1.12"))), "VAULT has this local DNS name too."));
+  CHECK(has(b.tells(saving(made(DnsRecord::A, "jellyfin.home.arpa", "192.168.1.12"))), "Another record of this type has the same domain: 192.168.1.11. Clients can get either answer.") && has(b.tells(saving(made(DnsRecord::A, "vault.home.arpa", "192.168.1.12"))), "VAULT has this local DNS name too."));
   {
     Net n = *live.net();
     n.consoleAt.push_back("jellyfin.home.arpa");
@@ -1687,36 +1801,36 @@ static void aboutItems() {
     CHECK(barred(n, saving(mail)) == "This console doesn't give access to these settings.");
     DnsRecord odd = record("jellyfin.home.arpa");
     odd.type = DnsRecord::Other;
-    CHECK(can(deleting(odd)) == "This type of record can only be changed in UniFi.");
+    CHECK(b.can(deleting(odd)) == "This type of record can only be changed in UniFi.");
   }
   r = b.run(saving(made(DnsRecord::A, "photos.home.arpa", "192.168.1.300")));
   CHECK(r.phase == Changing::Failed && r.text == "Enter an IPv4 address." + none && b.sent().empty());
 
   // ---- policy-based routes: only on and off
   const Detour guests = route("Guests through the VPN");
-  CHECK(can(switching(guests, true)).empty() && tells(switching(guests, true)) == "Traffic from Guests to the internet goes over Sweden VPN. If that is down, the traffic is stopped. Connections that are open can break off.");
+  CHECK(b.can(switching(guests, true)).empty() && b.tells(switching(guests, true)) == "Traffic from Guests to the internet goes over Sweden VPN. If that is down, the traffic is stopped. Connections that are open can break off.");
   r = b.run(switching(guests, true));
-  CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && fc::startsWith(b.sent()[0], "PUT " + V + "trafficroutes/tr-2 {\"_id\":\"tr-2\",") && has(b.sent()[0], "\"enabled\":true") && has(b.sent()[0], "\"kill_switch_enabled\":true") && has(b.sent()[0], "\"target_devices\":[{\"network_id\":\"net-guests\",\"type\":\"NETWORK\"}]") && said("Policy-based route Guests through the VPN enabled") && route("Guests through the VPN").on);
-  CHECK(can(deleting(guests)) == "Policy-based routes can only be edited in UniFi." && can(saving(guests)) == can(deleting(guests)));
-  CHECK(tells(switching(route("TV over Sweden"), false)) == "Traffic from Living room TV to films.example.com and audio.example.net takes the default route instead of Sweden VPN. The policy-based route is kept and can be enabled again. Connections that are open can break off.");
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && fc::startsWith(b.sent()[0], "PUT " + V + "trafficroutes/tr-2 {\"_id\":\"tr-2\",") && has(b.sent()[0], "\"enabled\":true") && has(b.sent()[0], "\"kill_switch_enabled\":true") && has(b.sent()[0], "\"target_devices\":[{\"network_id\":\"net-guests\",\"type\":\"NETWORK\"}]") && b.said("Policy-based route Guests through the VPN enabled") && route("Guests through the VPN").on);
+  CHECK(b.can(deleting(guests)) == "Policy-based routes can only be edited in UniFi." && b.can(saving(guests)) == b.can(deleting(guests)));
+  CHECK(b.tells(switching(route("TV over Sweden"), false)) == "Traffic from Living room TV to films.example.com and audio.example.net takes the default route instead of Sweden VPN. The policy-based route is kept and can be enabled again. Connections that are open can break off.");
 
   // ---- content filters
   const ContentFilter tablets = filter("Tablets"), ads = filter("Ads");
-  CHECK(tells(switching(ads, true)) == "The gateway blocks Ads for Home and Guests. Some websites and apps don't work properly while their ads are blocked. You can allow single domains.");
+  CHECK(b.tells(switching(ads, true)) == "The gateway blocks Ads for Home and Guests. Some websites and apps don't work properly while their ads are blocked. You can allow single domains.");
   r = b.run(switching(ads, false));
-  CHECK(r.phase == Changing::Done && r.text.empty() && fc::startsWith(b.sent()[0], "PUT " + V + "content-filtering/cf-1 {\"_id\":\"cf-1\",") && has(b.sent()[0], "\"enabled\":false") && said("Content filter Ads disabled") && !filter("Ads").on && filter("Ads").categories.size() == 1);
+  CHECK(r.phase == Changing::Done && r.text.empty() && fc::startsWith(b.sent()[0], "PUT " + V + "content-filtering/cf-1 {\"_id\":\"cf-1\",") && has(b.sent()[0], "\"enabled\":false") && b.said("Content filter Ads disabled") && !filter("Ads").on && filter("Ads").categories.size() == 1);
   ContentFilter t = tablets;
   t.categories.push_back("SOCIAL_NETWORKS"), t.allowed = {"kids.example.org"}, t.blocked.clear();
   const Item shown = tablets;
-  CHECK(wrong(saving(t, &shown)).empty() && tells(saving(t, &shown)) == "The gateway blocks Gambling, Adult and Social Networks for Ava's iPad and Kitchen tablet.");
+  CHECK(b.wrong(saving(t, &shown)).empty() && b.tells(saving(t, &shown)) == "The gateway blocks Gambling, Adult and Social Networks for Ava's iPad and Kitchen tablet.");
   r = b.run(saving(t, &shown));
   CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && fc::startsWith(b.sent()[0], "PUT " + V + "content-filtering/cf-2 {\"enabled\":true,\"name\":\"Tablets\",\"categories\":[\"GAMBLING\",\"ADULT\",\"SOCIAL_NETWORKS\"],\"network_ids\":[],\"client_macs\":[") && has(b.sent()[0], "\"allow_list\":[\"kids.example.org\"],\"block_list\":[],\"safe_search\":[\"YOUTUBE\"]") && has(b.sent()[0], "\"schedule\":{\"mode\":\"ALWAYS\",\"repeat_on_days\":[],\"time_all_day\":true}"));
   CHECK(filter("Tablets").categories.size() == 3 && filter("Tablets").allowed.size() == 1 && filter("Tablets").blocked.empty() && filter("Tablets").safe.size() == 1);
   ContentFilter things;
   things.name = "Things", things.networks = {"net-things"}, things.categories = {"MALWARE", "PHISHING"}, things.on = true;
-  CHECK(done(saving(things), "POST " + V + "content-filtering/create {\"enabled\":true,\"name\":\"Things\",\"categories\":[\"MALWARE\",\"PHISHING\"],\"network_ids\":[\"net-things\"],\"client_macs\":[],\"allow_list\":[],\"block_list\":[],\"safe_search\":[],\"schedule\":{\"mode\":\"ALWAYS\",\"repeat_on_days\":[],\"time_all_day\":true}}", "Content filter Things added"));
-  CHECK(done(deleting(filter("Things")), "DELETE " + V + "content-filtering/cf-own-1 ", "Content filter Things deleted") && live.net()->filters.size() == 2);
-  auto off = [&](const std::function<void(ContentFilter&)>& how) { ContentFilter x = things; how(x); return wrong(saving(x)); };
+  CHECK(b.done(saving(things), "POST " + V + "content-filtering/create {\"enabled\":true,\"name\":\"Things\",\"categories\":[\"MALWARE\",\"PHISHING\"],\"network_ids\":[\"net-things\"],\"client_macs\":[],\"allow_list\":[],\"block_list\":[],\"safe_search\":[],\"schedule\":{\"mode\":\"ALWAYS\",\"repeat_on_days\":[],\"time_all_day\":true}}", "Content filter Things added"));
+  CHECK(b.done(deleting(filter("Things")), "DELETE " + V + "content-filtering/cf-own-1 ", "Content filter Things deleted") && live.net()->filters.size() == 2);
+  auto off = [&](const std::function<void(ContentFilter&)>& how) { ContentFilter x = things; how(x); return b.wrong(saving(x)); };
   CHECK(off([](ContentFilter& x) { x.name.clear(); }) == "Enter a name." && off([](ContentFilter& x) { x.categories.clear(); }) == "Select at least one category." && off([](ContentFilter& x) { x.networks.clear(); }) == "Select at least one network or client." && off([](ContentFilter& x) { x.clients = {"02:00:5e:20:00:01"}; }) == "Select either networks or clients.");
   CHECK(off([](ContentFilter& x) { x.networks = {"net-gone"}; }) == "One of the networks is no longer listed." && off([](ContentFilter& x) { x.blocked = {"a b"}; }) == "\xE2\x80\x9C" "a b\xE2\x80\x9D isn't a domain." && off([](ContentFilter& x) { x.blocked = {"x.y"}, x.allowed = {"x.y"}; }) == "x.y is both allowed and blocked.");
 
@@ -1731,10 +1845,10 @@ static void aboutItems() {
     const ContentFilter* x = filterOf(n, hit, cause);
     CHECK(x && x->name == "Ads" && cause.empty());
     const Change pass = passing(*x, hit.to.domain);
-    CHECK(question(n, pass) == "Allow tracker.example.net?" && verb(n, pass) == "Allow" && can(pass).empty() && wrong(pass).empty());
-    CHECK(tells(pass) == "Content filter \xE2\x80\x9C" "Ads\xE2\x80\x9D no longer blocks this domain for Home and Guests. It is added to the filter's allowed domains, and can be removed there.");
+    CHECK(question(n, pass) == "Allow tracker.example.net?" && verb(n, pass) == "Allow" && b.can(pass).empty() && b.wrong(pass).empty());
+    CHECK(b.tells(pass) == "Content filter \xE2\x80\x9C" "Ads\xE2\x80\x9D no longer blocks this domain for Home and Guests. It is added to the filter's allowed domains, and can be removed there.");
     r = b.run(pass);
-    CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && fc::startsWith(b.sent()[0], "PUT " + V + "content-filtering/cf-1 {") && has(b.sent()[0], "\"allow_list\":[\"tracker.example.net\"],\"block_list\":[]") && said("tracker.example.net allowed"));
+    CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && fc::startsWith(b.sent()[0], "PUT " + V + "content-filtering/cf-1 {") && has(b.sent()[0], "\"allow_list\":[\"tracker.example.net\"],\"block_list\":[]") && b.said("tracker.example.net allowed"));
     CHECK(!filterOf(*live.net(), hit, cause) && cause == "This domain has been allowed since then.");
     ContentFilter own = *x;
     own.blocked = {"Casino.example.org", "b.example.org"}, own.allowed = {"a.example.org"};
@@ -1774,77 +1888,69 @@ static void aboutItems() {
 
   // ---- region blocking
   const Regions idle = live.net()->regions;
-  CHECK(!idle.on && idle.codes.empty() && can(switching(idle, true)) == "Select at least one country.");
+  CHECK(!idle.on && idle.codes.empty() && b.can(switching(idle, true)) == "Select at least one country.");
   Regions two{true, false, "ingress", {"KP", "RU"}};
   const Item empty = idle;
-  CHECK(can(saving(two, &empty)).empty() && question(*live.net(), saving(two, &empty)) == "Edit region blocking" && has(tells(saving(two, &empty)), "Traffic from ") && has(tells(saving(two, &empty)), " is blocked. Websites and services with servers there can stop working.") && !has(tells(saving(two, &empty)), "Your internet connection"));
-  CHECK(done(saving(two, &empty), "PUT " + A + "set/setting/usg_geo {\"_id\":\"set-geo\",\"key\":\"usg_geo\",\"ip_filtering\":{\"enabled\":true,\"action\":\"block\",\"traffic_direction\":\"ingress\",\"countries\":\"KP,RU\"}}", "Region blocking changed") && live.net()->regions.on && live.net()->regions.codes.size() == 2);
-  CHECK(done(switching(live.net()->regions, false), "PUT " + A + "set/setting/usg_geo {\"_id\":\"set-geo\",\"key\":\"usg_geo\",\"ip_filtering\":{\"enabled\":false,\"action\":\"block\",\"traffic_direction\":\"ingress\",\"countries\":\"KP,RU\"}}", "Region blocking disabled") && live.net()->regions.codes.size() == 2);
-  CHECK(can(switching(live.net()->regions, true)).empty() && question(*live.net(), switching(live.net()->regions, true)) == "Enable region blocking?");
+  CHECK(b.can(saving(two, &empty)).empty() && question(*live.net(), saving(two, &empty)) == "Edit region blocking" && has(b.tells(saving(two, &empty)), "Traffic from ") && has(b.tells(saving(two, &empty)), " is blocked. Websites and services with servers there can stop working.") && !has(b.tells(saving(two, &empty)), "Your internet connection"));
+  CHECK(b.done(saving(two, &empty), "PUT " + A + "set/setting/usg_geo {\"_id\":\"set-geo\",\"key\":\"usg_geo\",\"ip_filtering\":{\"enabled\":true,\"action\":\"block\",\"traffic_direction\":\"ingress\",\"countries\":\"KP,RU\"}}", "Region blocking changed") && live.net()->regions.on && live.net()->regions.codes.size() == 2);
+  CHECK(b.done(switching(live.net()->regions, false), "PUT " + A + "set/setting/usg_geo {\"_id\":\"set-geo\",\"key\":\"usg_geo\",\"ip_filtering\":{\"enabled\":false,\"action\":\"block\",\"traffic_direction\":\"ingress\",\"countries\":\"KP,RU\"}}", "Region blocking disabled") && live.net()->regions.codes.size() == 2);
+  CHECK(b.can(switching(live.net()->regions, true)).empty() && question(*live.net(), switching(live.net()->regions, true)) == "Enable region blocking?");
   Regions home{true, false, "both", {"US"}}, inside{true, true, "both", {"SE", "DE"}};
-  CHECK(has(tells(saving(home, &empty)), "This includes the country of your internet connection (") && has(tells(saving(inside, &empty)), "every country except ") && has(tells(saving(inside, &empty)), "). Most of the internet could stop working.") && !has(tells(saving(Regions{true, true, "both", {"US"}}, &empty)), "This includes"));
+  CHECK(has(b.tells(saving(home, &empty)), "This includes the country of your internet connection (") && has(b.tells(saving(inside, &empty)), "every country except ") && has(b.tells(saving(inside, &empty)), "). Most of the internet could stop working.") && !has(b.tells(saving(Regions{true, true, "both", {"US"}}, &empty)), "This includes"));
   Regions many{true, false, "both", {}};
-  CHECK(wrong(saving(many, &empty)) == "Select at least one country.");
+  CHECK(b.wrong(saving(many, &empty)) == "Select at least one country.");
   for (int i = 0; i < 151; i++) many.codes.push_back({static_cast<char>('A' + i / 26), static_cast<char>('A' + i % 26)});
-  CHECK(wrong(saving(many, &empty)) == "Up to 150 countries can be selected.");
+  CHECK(b.wrong(saving(many, &empty)) == "Up to 150 countries can be selected.");
 
   // ---- all of them: somebody else was quicker, the console says no, answers go missing
   const Item items[] = {forward("Jellyfin"), record("jellyfin.home.arpa"), route("TV over Sweden"), filter("Tablets"), live.net()->regions};
   const char* const lists[] = {"rest/portforward", "dns/policies/", "trafficroutes", "content-filtering", "get/setting/usg_geo"};
   const std::pair<const char*, const char*> edits[] = {{"\"fwd_port\":\"8096\"", "\"fwd_port\":\"9\""}, {"192.168.1.11", "192.168.1.99"}, {"films.example.com", "shows.example.com"}, {"GAMBLING", "GAMING"}, {"KP,RU", "KP"}};
   const char* const nouns[] = {"The port forward", "The DNS record", "The policy-based route", "The content filter", "Region blocking"};
-  auto direct = [&](const Net& n, const Change& x) {  // without waiting for what the console's data says
-    {
-      std::lock_guard<std::mutex> lk(s.mu);
-      s.sent.clear();
-    }
-    return apply(s, n, x);
-  };
-  auto lose = [&](bool on) { std::lock_guard<std::mutex> lk(s.mu); s.lost = on; };
   for (size_t i = 0; i < std::size(items); i++) {
     const bool on = i != 4;  // region blocking is off by now
     const Change flip = switching(items[i], !on), back = switching(items[i], on);
-    auto settled = [&] { return waitFor([&] { return all() && can(flip).empty() && shows(*live.net(), back); }); };
+    auto settled = [&] { return waitFor([&] { return all() && b.can(flip).empty() && shows(*live.net(), back); }); };
     CHECK(settled());
     const Net n = *live.net();
     b.twist([=](const std::string& p, fc::HttpReply& x) { if (has(p, lists[i])) x.body = replaced(x.body, edits[i].first, edits[i].second); return true; });
-    Outcome o = direct(n, flip);
+    Outcome o = b.direct(n, flip);
     CHECK(o.how == Outcome::Failed && o.text == std::string(nouns[i]) + " has been changed on the console in the meantime. Check it and try again." + none && b.sent().empty());
     if (i < 4) {
       b.twist([=](const std::string& p, fc::HttpReply& x) {
         if (has(p, lists[i])) x.body = i == 1 ? "" : "[]", x.status = i == 1 ? 404 : 200;
         return true;
       });
-      o = direct(n, flip);
+      o = b.direct(n, flip);
       CHECK(o.how == Outcome::Failed && o.text == std::string(nouns[i]) + " is no longer on the console." + none && b.sent().empty());
     }
     b.twist([&, i](const std::string& p, fc::HttpReply& x) { if (has(p, lists[i]) && !s.sent.empty()) x.body = replaced(x.body, edits[i].first, edits[i].second); return true; });
-    o = direct(n, flip);  // it was changed, and so was something else
+    o = b.direct(n, flip);  // it was changed, and so was something else
     CHECK(o.how == Outcome::Done && has(o.text, "Other settings of this ") && b.sent().size() == 1);
     b.twist(nullptr);
-    CHECK(direct(n, back).how == Outcome::Done && direct(n, back).how == Outcome::Already && b.sent().empty());
+    CHECK(b.direct(n, back).how == Outcome::Done && b.direct(n, back).how == Outcome::Already && b.sent().empty());
     b.meddle([](const std::string&, fc::HttpReply& x) { return x.sent = true, x.status = 400, x.body = R"({"statusCode":400,"message":"That doesn't work"})", true; });
-    o = direct(n, flip);
+    o = b.direct(n, flip);
     CHECK(o.how == Outcome::Failed && o.text == "The console rejected the change (error 400): That doesn't work" && b.sent().size() == 1);
     CHECK(settled());
     b.meddle([](const std::string&, fc::HttpReply& x) { return x.sent = true, x.status = 200, true; });
     CHECK((r = b.run(flip)).phase == Changing::Unsure && r.text == "The console accepted the change but still reports the previous setting.");
     b.meddle(nullptr);
-    lose(true);
+    b.lose(true);
     CHECK((r = b.run(flip)).phase == Changing::Done && b.sent().size() == 1 && shows(*live.net(), flip));
-    lose(false);
+    b.lose(false);
     CHECK(b.run(back).phase == Changing::Done);
     Net less = n;
     less.fetched.erase(i == 0 ? "forwards" : i == 1 ? "dns" : i == 2 ? "detours" : i == 3 ? "filters" : "regions");
-    CHECK(barred(less, flip) == "Loading the settings." && direct(less, flip).how == Outcome::Failed && b.sent().empty());
+    CHECK(barred(less, flip) == "Loading the settings." && b.direct(less, flip).how == Outcome::Failed && b.sent().empty());
   }
   // A new one whose answer got lost is found again, and isn't added twice.
   const Net earlier = *live.net();
   for (const Change& x : {saving(fresh), saving(things), saving(made(DnsRecord::A, "tv.home.arpa", "192.168.20.9"))}) {
-    lose(true);
+    b.lose(true);
     CHECK((r = b.run(x)).phase == Changing::Done && r.text.empty() && b.sent().size() == 1);
-    lose(false);
-    CHECK(direct(earlier, x).how == Outcome::Already && b.sent().empty());
+    b.lose(false);
+    CHECK(b.direct(earlier, x).how == Outcome::Already && b.sent().empty());
   }
   // The console says yes, but has something else by then than what was asked for.
   const Forward web = forward("Web");
@@ -1860,13 +1966,1380 @@ static void aboutItems() {
   // The simulated console does what it is told: from then on it blocks by country, and what came before stays as it was.
   const double then = fc::unixNow();
   const Item earlierOnes = live.net()->regions;
-  CHECK(waitFor([&] { return all() && can(saving(Regions{true, true, "both", {"AQ"}}, &earlierOnes)).empty(); }));
+  CHECK(waitFor([&] { return all() && b.can(saving(Regions{true, true, "both", {"AQ"}}, &earlierOnes)).empty(); }));
   CHECK(b.run(saving(Regions{true, true, "both", {"AQ"}}, &earlierOnes)).phase == Changing::Done);
   FlowFilter stopped;
   stopped.action = 2, stopped.type = "PROTECTION";
   FlowList seen;
   CHECK(waitFor([&] { Sleep(500); return !(seen = flowsOf(s, stopped)).empty(); }, 60));
   for (const auto& x : seen) CHECK(x->t > then && x->policy == "Region Blocking" && reasonOf(*live.net(), *x) == Reason::Region && !unallowable(*live.net(), *x).empty());
+}
+
+/** Everything about the firewall's policies that the editor can do: new ones, edits, their order, and deleting them. */
+static void editingPolicies() {
+  printf("editing firewall policies\n");
+  Bench b;
+  Script& s = b.s;
+  Live& live = b.live;
+  Live::settling = 5;
+  const std::string P = "/proxy/network/integration/v1/sites/site-1/firewall/policies", V = "/v2/api/site/default/firewall-policies", none = " Nothing was changed.";
+  const std::string meanwhile = "The policy has been changed on the console in the meantime. Check it and try again.";
+  auto fresh = [](const char* name, const char* from, const char* to, const char* action = "ALLOW") {
+    Policy p;
+    p.name = name, p.action = action, p.protocol = "all", p.ip = "BOTH", p.reports = true, p.from.zoneId = from, p.to.zoneId = to;
+    return p;
+  };
+  auto order = [&](const char* from, const char* to) {
+    const auto n = live.net();
+    std::vector<std::string> v;
+    for (const Policy* p : between(*n, from, to))
+      if (!p->builtin) v.push_back(p->name);
+    return fc::join(v, ", ");
+  };
+  const std::string tv = macNamed(*live.net(), "Living room TV"), vacuum = macNamed(*live.net(), "Robot vacuum"), pad = macNamed(*live.net(), "Ava's iPad");
+
+  // ---- a new one
+  Policy p = fresh("Printers", "zone-1", "zone-2");
+  p.protocol = "tcp", p.answers = true, p.note = "For the office", p.hours = {31, 480, 1080};
+  p.from.what = Match::Networks, p.from.values = {"net-home"};
+  p.to.what = Match::Ips, p.to.values = {"192.168.20.5", "192.168.20.32/28", "192.168.20.100-192.168.20.110"}, p.to.ports = "631,9100-9102";
+  CHECK(b.can(editing(p)).empty() && b.wrong(editing(p)).empty() && question(*live.net(), editing(p)) == "Add firewall policy" && verb(*live.net(), editing(p)) == "Add" && !untouched(editing(p)));
+  CHECK(b.tells(editing(p)) == "Home to Things: TCP 631 and 9100\xE2\x80\x93" "9102 to 3 addresses from Home, scheduled (allow). It comes last among your policies for Home to Things. The first match decides, so you may have to move it up. An earlier policy already decides about all of this traffic, so this one has no effect.");
+  CHECK(b.done(editing(p), "POST " + P + R"( {"enabled":true,"name":"Printers","description":"For the office","action":{"type":"ALLOW","allowReturnTraffic":true},"source":{"zoneId":"zone-ext-1","trafficFilter":{"type":"NETWORK","networkFilter":{"networkIds":["net-ext-0"],"matchOpposite":false}}},"destination":{"zoneId":"zone-ext-2","trafficFilter":{"type":"IP_ADDRESS","ipAddressFilter":{"type":"IP_ADDRESSES","matchOpposite":false,"items":[{"type":"IP_ADDRESS","value":"192.168.20.5"},{"type":"SUBNET","value":"192.168.20.32/28"},{"type":"IP_ADDRESS_RANGE","start":"192.168.20.100","stop":"192.168.20.110"}]},"portFilter":{"type":"PORTS","matchOpposite":false,"items":[{"type":"PORT_NUMBER","value":631},{"type":"PORT_NUMBER_RANGE","start":9100,"stop":9102}]}}},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"TCP"},"matchOpposite":false}},"loggingEnabled":false,"reportFlowEnabled":true,"schedule":{"mode":"EVERY_WEEK","repeatOnDays":["MONDAY","TUESDAY","WEDNESDAY","THURSDAY","FRIDAY"],"timeFilter":{"startTime":"08:00","stopTime":"18:00"}}})", "Firewall policy Printers created"));
+  const Policy printers = b.policyNamed("Printers", "Home");
+  CHECK(order("zone-1", "zone-2") == "Full access, Printers" && alike(printers.from, p.from) && alike(printers.to, p.to) && printers.hours == p.hours && printers.schedule == "Monday to Friday, 08:00\xE2\x80\x93" "18:00" && printers.note == p.note);
+  CHECK(printers.on && printers.answers && printers.reports && !printers.log && !printers.dated && !ours(printers) && b.wrong(editing(p)) == "Another policy for these zones has this name.");
+
+  // ---- whatever one can be about comes back the way it was entered
+  struct Way {
+    const char *name, *from, *to, *action;
+    std::function<void(Policy&)> how;
+    const char *sent, *says;
+  };
+  const Way ways[] = {
+      {"Not at home", "zone-1", "zone-0", "BLOCK", [](Policy& x) { x.from.what = Match::Networks, x.from.not_ = true, x.from.values = {"net-home"}; }, R"("source":{"zoneId":"zone-ext-1","trafficFilter":{"type":"NETWORK","networkFilter":{"networkIds":["net-ext-0"],"matchOpposite":true}}},"destination":{"zoneId":"zone-ext-0"},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6"})", "Any traffic from all except Home"},
+      {"Two at night", "zone-2", "zone-0", "REJECT", [&](Policy& x) { x.from.what = Match::Macs, x.from.values = {tv, vacuum}, x.hours = {127, 1260, 420}, x.log = true, x.reports = false; }, R"("loggingEnabled":true,"reportFlowEnabled":false,"schedule":{"mode":"EVERY_DAY","timeFilter":{"startTime":"21:00","stopTime":"07:00"}}})", "Any traffic from Living room TV and Robot vacuum, scheduled"},
+      {"Elsewhere", "zone-1", "zone-0", "BLOCK", [](Policy& x) { x.protocol = "tcp", x.to.what = Match::Ips, x.to.not_ = x.to.portsNot = true, x.to.values = {"198.51.100.0/24"}, x.to.ports = "443"; }, R"({"type":"IP_ADDRESS","ipAddressFilter":{"type":"IP_ADDRESSES","matchOpposite":true,"items":[{"type":"SUBNET","value":"198.51.100.0/24"}]},"portFilter":{"type":"PORTS","matchOpposite":true,"items":[{"type":"PORT_NUMBER","value":443}]}})", "All ports except 443 to all except 198.51.100.0/24"},
+      {"Sites", "zone-1", "zone-0", "BLOCK", [](Policy& x) { x.protocol = "tcp_udp", x.to.what = Match::Domains, x.to.values = {"example.com", "example.org"}, x.hours = {96, 0, 0}; }, R"("trafficFilter":{"type":"DOMAIN","domainFilter":{"type":"DOMAINS","domains":["example.com","example.org"]}}},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6","protocolFilter":{"type":"PRESET","preset":{"name":"TCP_UDP"}}},"loggingEnabled":false,"reportFlowEnabled":true,"schedule":{"mode":"EVERY_WEEK","repeatOnDays":["SATURDAY","SUNDAY"]}})", "TCP/UDP to example.com and example.org, scheduled"},
+      {"Countries", "zone-1", "zone-0", "BLOCK", [](Policy& x) { x.to.what = Match::Regions, x.to.values = {"DE", "FR"}; }, R"({"type":"REGION","regionFilter":{"regions":["DE","FR"]}})", "Any traffic to Germany and France"},
+      {"From a country", "zone-0", "zone-1", "BLOCK", [](Policy& x) { x.from.what = Match::Regions, x.from.values = {"DE"}; }, R"("source":{"zoneId":"zone-ext-0","trafficFilter":{"type":"REGION","regionFilter":{"regions":["DE"]}}})", "Any traffic from Germany"},
+      {"Discovery", "zone-2", "zone-1", "ALLOW", [](Policy& x) { x.protocol = "udp", x.from.ports = "1900,5353", x.to.ports = "5353"; }, R"("source":{"zoneId":"zone-ext-2","trafficFilter":{"type":"PORT","portFilter":{"type":"PORTS","matchOpposite":false,"items":[{"type":"PORT_NUMBER","value":1900},{"type":"PORT_NUMBER","value":5353}]}}})", "UDP 5353, source ports 1900 and 5353"},
+      {"Ping", "zone-1", "zone-3", "ALLOW", [](Policy& x) { x.protocol = "icmp", x.ip = "IPV4", x.answers = true; }, R"("ipProtocolScope":{"ipVersion":"IPV4","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"ICMP"},"matchOpposite":false}})", "Ping"},
+      {"Ping 6", "zone-1", "zone-3", "ALLOW", [](Policy& x) { x.protocol = "icmpv6", x.ip = "IPV6", x.from.what = Match::Ips, x.from.values = {"2001:db8::10"}; }, R"("ipProtocolScope":{"ipVersion":"IPV6","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"ICMPV6"},"matchOpposite":false}})", "Ping (IPv6) from 2001:db8::10"},
+      {"Tunnel", "zone-1", "zone-2", "BLOCK", [](Policy& x) { x.protocol = "gre", x.ip = "IPV4"; }, R"("name":"GRE")", "GRE"}};
+  for (const Way& w : ways) {
+    Policy x = fresh(w.name, w.from, w.to, w.action);
+    w.how(x);
+    const Changing r = b.run(editing(x));
+    const auto n = live.net();
+    const Policy back = b.policyNamed(w.name, zoneName(*n, w.from).c_str());
+    const bool same = alike(back.from, x.from) && alike(back.to, x.to) && back.protocol == x.protocol && back.ip == x.ip && back.hours == x.hours && back.action == x.action && back.answers == x.answers && back.log == x.log && back.reports == x.reports;
+    const bool ok = r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && has(b.sent()[0], w.sent) && same && describe(*n, back) == w.says && untouched(editing(back, &back));
+    CHECK(ok);
+    if (!ok) printf("  %s: %s | %s | %s\n", w.name, r.text.c_str(), describe(*n, back).c_str(), b.sent().empty() ? "" : b.sent()[0].c_str());
+  }
+
+  // ---- edits: what is different is written anew, and all the rest goes back word for word
+  const Policy tvs = b.policyNamed("TV and speakers", "Things");
+  Policy q = tvs;
+  q.name = "Television";
+  CHECK(untouched(editing(tvs, &tvs)) && !untouched(editing(q, &tvs)) && question(*live.net(), editing(q, &tvs)) == "Edit policy \xE2\x80\x9CTV and speakers\xE2\x80\x9D" && verb(*live.net(), editing(q, &tvs)) == "Save");
+  CHECK(b.tells(editing(q, &tvs)) == "Things to Internet: Any traffic from 4 devices (allow).");  // a name alone changes nothing about the traffic
+  CHECK(b.done(editing(q, &tvs), "PUT " + P + "/of-" + tvs.id + R"( {"enabled":true,"name":"Television","action":{"type":"ALLOW","allowReturnTraffic":false},"source":{"zoneId":"zone-ext-2","trafficFilter":{"type":"MAC_ADDRESS","macAddressFilter":{"macAddresses":["02:00:5e:20:00:23","02:00:5e:20:00:1f","02:00:5e:20:00:06","02:00:5e:20:00:04"]}}},"destination":{"zoneId":"zone-ext-0"},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6"},"loggingEnabled":false,"reportFlowEnabled":true})", "Firewall policy TV and speakers changed"));
+  const Policy television = b.policyNamed("Television", "Things");
+  CHECK(television.id == tvs.id && television.index == tvs.index && alike(television.from, tvs.from) && television.origin == tvs.origin);
+  const Policy bad = b.policyNamed("Known bad addresses", "Internet");  // its list is kept somewhere else, and stays
+  q = bad, q.note = "Kept in a list";
+  CHECK(b.wrong(editing(q, &bad)).empty() && b.done(editing(q, &bad), "PUT " + P + "/of-" + bad.id + R"( {"enabled":true,"name":"Known bad addresses","action":{"type":"BLOCK"},"source":{"zoneId":"zone-ext-0","trafficFilter":{"type":"IP_ADDRESS","ipAddressFilter":{"type":"TRAFFIC_MATCHING_LIST","matchOpposite":false,"trafficMatchingListId":"list-ext-1"}}},"destination":{"zoneId":"zone-ext-1"},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6"},"loggingEnabled":false,"reportFlowEnabled":false,"description":"Kept in a list"})", "Firewall policy Known bad addresses changed"));
+  const Policy rest = b.policyNamed("Block everything else", "Things");  // answers still get through, which stays as it is
+  CHECK(has(rest.states, "NEW") && has(rest.states, "INVALID"));
+  q = rest, q.action = "REJECT", q.to.what = Match::Networks, q.to.values = {"net-home"};
+  CHECK(b.done(editing(q, &rest), "PUT " + P + "/of-" + rest.id + R"( {"enabled":true,"name":"Block everything else","action":{"type":"REJECT"},"source":{"zoneId":"zone-ext-2"},"destination":{"zoneId":"zone-ext-1","trafficFilter":{"type":"NETWORK","networkFilter":{"networkIds":["net-ext-0"],"matchOpposite":false}}},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6"},"connectionStateFilter":["INVALID","NEW"],"loggingEnabled":false,"reportFlowEnabled":false})", "Firewall policy Block everything else changed"));
+  const Policy cameras = b.policyNamed("Watch the cameras", "Home");
+  q = cameras, q.protocol = "tcp_udp", q.to.ports = "443,554,8554", q.note = "Two of them", q.hours = {127, 420, 1380};
+  CHECK(b.done(editing(q, &cameras), "PUT " + P + "/of-" + cameras.id + R"( {"enabled":true,"name":"Watch the cameras","action":{"type":"ALLOW","allowReturnTraffic":true},"source":{"zoneId":"zone-ext-1"},"destination":{"zoneId":"zone-ext-3","trafficFilter":{"type":"PORT","portFilter":{"type":"PORTS","matchOpposite":false,"items":[{"type":"PORT_NUMBER","value":443},{"type":"PORT_NUMBER","value":554},{"type":"PORT_NUMBER","value":8554}]}}},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6","protocolFilter":{"type":"PRESET","preset":{"name":"TCP_UDP"}}},"loggingEnabled":false,"reportFlowEnabled":true,"description":"Two of them","schedule":{"mode":"EVERY_DAY","timeFilter":{"startTime":"07:00","stopTime":"23:00"}}})", "Firewall policy Watch the cameras changed"));
+  const Policy later = b.policyNamed("Watch the cameras", "Home");
+  q = later, q.note.clear(), q.hours = {};  // and what is taken away is gone
+  CHECK(b.run(editing(q, &later)).phase == Changing::Done && !has(b.sent()[0], "description") && !has(b.sent()[0], "schedule") && b.policyNamed("Watch the cameras", "Home").note.empty() && b.policyNamed("Watch the cameras", "Home").schedule.empty());
+  CHECK(b.run({Change::Policy, printers.id, 0, false}).phase == Changing::Done);
+  const Policy off = b.policyNamed("Printers", "Home");  // one that is disabled stays so
+  q = off, q.to.ports = "631", q.hours = {};
+  CHECK(!off.on && b.tells(editing(q, &off)) == "Home to Things: TCP 631 to 3 addresses from Home (allow). The policy is disabled and has no effect until it is enabled.");
+  CHECK(b.run(editing(q, &off)).phase == Changing::Done && has(b.sent()[0], "{\"enabled\":false,") && !b.policyNamed("Printers", "Home").on && b.policyNamed("Printers", "Home").to.ports == "631");
+  const Policy still = b.policyNamed("Printers", "Home");
+  q = still, q.name = "Office printers", q.to = {}, q.to.zoneId = "zone-3", q.to.ports = "443";  // for other zones it goes to the end there
+  CHECK(has(b.tells(editing(q, &still)), "It comes last among your policies for Home to Cameras.") && b.run(editing(q, &still)).phase == Changing::Done && order("zone-1", "zone-2") == "Full access, Tunnel" && order("zone-1", "zone-3") == "Watch the cameras, Ping, Ping 6, Office printers");
+  CHECK(b.run(editing(b.policyNamed("Office printers", "Home"), &still)).text == meanwhile + none && b.sent().empty());  // whoever still has the old one open has to look again
+
+  // ---- somebody else was quicker, and other answers than expected
+  const Net n = *live.net();
+  const Policy watch = b.policyNamed("Watch the cameras", "Home"), nobody = b.policyNamed("Block everything else", "Things");
+  Policy to = watch;
+  to.to.ports = "443";
+  const Change edit = editing(to, &watch);
+  Policy named = nobody;
+  named.name = "Nothing else";
+  const Change name = editing(named, &nobody);
+  auto answer = [&](const std::string& path, const std::string& was, const std::string& is, bool after = false) {
+    b.twist([&s, path, was, is, after](const std::string& at, fc::HttpReply& x) {
+      if (has(at, path.c_str()) && (!after || !s.sent.empty())) x.body = replaced(x.body, was, is);
+      return true;
+    });
+  };
+  auto fails = [&](const Change& c, const std::string& why) {
+    const Outcome o = b.direct(n, c);
+    const bool ok = o.how == Outcome::Failed && o.text == why + none && b.sent().empty();
+    if (!ok) printf("  got: %d %s\n", o.how, o.text.c_str());
+    return ok;
+  };
+  answer(V, "\"port\":\"8554,554,443\"", "\"port\":\"443,555\"");  // the official API gives lists back in another order
+  CHECK(fails(edit, meanwhile));
+  answer(V, "\"_id\":\"" + watch.id + "\"", "\"_id\":\"pol-other\"");
+  CHECK(fails(edit, "The policy is no longer on the console.") && fails(removal(watch), "The policy is no longer on the console."));
+  answer("firewall/policies?", "\"name\":\"Watch the cameras\"", "\"name\":\"Look at the cameras\"");
+  CHECK(fails(edit, "This policy can't be identified in the official API."));
+  answer("firewall/policies/of-", "\"enabled\":true", "\"enabled\":false");
+  CHECK(fails(edit, "This policy can't be identified in the official API."));
+  answer("firewall/policies/of-", "USER_DEFINED", "ORCHESTRATED");
+  CHECK(fails(edit, "The console manages this policy itself. It can't be edited."));
+  // What the official API leaves out would be gone after an edit, and the policy would match more than before.
+  const std::string lost = "The official API doesn't know every condition of this policy, and an edit could lose one. Edit it in UniFi.";
+  answer("firewall/policies/of-", "\"connectionStateFilter\":[\"INVALID\",\"NEW\"],", "");
+  CHECK(fails(name, lost));
+  answer("firewall/policies/of-", "\"portFilter\"", "\"sockets\"");
+  CHECK(fails(edit, lost));
+  answer("firewall/policies/of-", "\"protocolFilter\"", "\"protocols\"");
+  CHECK(fails(edit, lost));
+  answer("firewall/policies/of-", "\"ipVersion\":\"IPV4_AND_IPV6\"", "\"ipVersion\":\"IPV4\"");
+  CHECK(fails(edit, lost));
+  answer(V, "\"create_allow_respond\":true", "\"create_allow_respond\":false");
+  CHECK(fails(edit, meanwhile));
+  for (const char* body : {"", "[]", "{\"data\":[]}", "<html>"})  // whatever else comes back, nothing is sent
+    for (const char* path : {"firewall/policies/of-", "firewall/policies?", "firewall-policies", "/sites"}) {
+      b.twist([body, path](const std::string& at, fc::HttpReply& x) { if (has(at, path)) x.body = body; return true; });
+      for (const Change& c : {edit, removal(watch), moving(n, *n.policy(watch.id), b.policyNamed("Ping 6", "Home").id)}) CHECK(b.direct(n, c).how == Outcome::Failed && b.sent().empty());
+    }
+  // Enabled or disabled in the meantime, it isn't what somebody has looked at either.
+  b.twist(nullptr);
+  CHECK(waitFor([&] { live.refresh(); Sleep(300); return live.net()->policies.size() == n.policies.size() && live.net()->policy(watch.id); }));
+  CHECK(b.run({Change::Policy, watch.id, 0, false}).phase == Changing::Done);
+  for (const Change& c : {edit, removal(watch), moving(n, *n.policy(watch.id), b.policyNamed("Ping 6", "Home").id)}) CHECK(fails(c, meanwhile));
+  CHECK(b.run({Change::Policy, watch.id, 0, true}).phase == Changing::Done);
+  // It is changed, and something else with it. Or that can't be seen.
+  answer(V, "\"logging\":false", "\"logging\":true", true);
+  Outcome o = b.direct(n, edit);
+  CHECK(o.how == Outcome::Done && o.text == "Other settings of this policy changed too: logging." && b.sent().size() == 1);
+  b.twist(nullptr);
+  auto ports = [&](const char* what) { return waitFor([&] { live.refresh(); Sleep(300); return b.policyNamed("Watch the cameras", "Home").to.ports == what; }); };
+  auto cut = [&](const char* what) { const Policy x = b.policyNamed("Watch the cameras", "Home"); Policy y = x; y.to.ports = what; return editing(y, &x); };
+  CHECK(ports("443"));
+  Change next = cut("443,554");
+  b.twist([&s](const std::string& at, fc::HttpReply& x) { if (!s.sent.empty() && has(at, "firewall-policies")) x.status = 500, x.body.clear(); return true; });
+  o = b.direct(*live.net(), next);
+  CHECK(o.how == Outcome::Done && o.text == "The change was accepted, but the other settings of this policy couldn't be compared.");
+  b.twist(nullptr);
+  CHECK(ports("443,554"));
+  // The console says no, says yes and does nothing, or doesn't say anything.
+  Policy one = fresh("One more", "zone-1", "zone-2", "BLOCK");
+  one.protocol = "udp", one.to.ports = "9";
+  const Change narrower = cut("443"), gone = removal(b.policyNamed("Watch the cameras", "Home")), first = moving(*live.net(), b.policyNamed("Tunnel", "Home"), "");
+  auto replies = [&](int status, const char* body) { b.meddle([status, body](const std::string&, fc::HttpReply& x) { return x.sent = true, x.status = status, x.body = body, true; }); };
+  replies(400, R"({"statusCode":400,"message":"Unknown property 'x'"})");
+  for (const Change& c : {narrower, editing(one), gone, first}) {
+    const Changing r = b.run(c);
+    CHECK(r.phase == Changing::Failed && r.text == "The console rejected the change (error 400): Unknown property 'x'" && b.sent().size() == 1);
+  }
+  const std::pair<Change, const char*> tries[] = {{narrower, "still reports the previous setting."}, {editing(one), "doesn't list it."}, {gone, "still lists it."}, {first, "still reports the previous setting."}};
+  replies(200, "{}"), Live::settling = 1;
+  for (const auto& [c, how] : tries) {
+    const Changing r = b.run(c);
+    CHECK(r.phase == Changing::Unsure && r.text == std::string("The console accepted the change but ") + how && b.sent().size() == 1 && has(b.lastNote().first, "(not confirmed by the console)"));
+  }
+  replies(0, "");
+  for (const auto& [c, how] : tries) {
+    const Changing r = b.run(c);
+    CHECK(r.phase == Changing::Unsure && r.text == std::string("The console didn't confirm the change and ") + how && b.sent().size() == 1);
+  }
+  b.meddle(nullptr), Live::settling = 5;
+  b.lose(true);  // it did all of them, and only the answers are missing
+  for (const Change& c : {narrower, editing(one), first}) {
+    const Net before = *live.net();
+    const Changing r = b.run(c);
+    CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && shows(*live.net(), c));
+    CHECK(c.kind != Change::Edit || c.before || (b.direct(before, c).how == Outcome::Already && b.sent().empty()));  // a second one isn't made
+  }
+  const Policy extra = b.policyNamed("One more", "Home");
+  CHECK(b.run(removal(extra)).phase == Changing::Done && b.sent().size() == 1 && !live.net()->policy(extra.id));
+  b.lose(false);
+  next = cut("443,554");  // it took it, and made something else of it
+  replies(200, "{}"), Live::settling = 1;
+  b.twist([&](const std::string& at, fc::HttpReply& x) {
+    const size_t mine = has(at, "firewall-policies") && !s.sent.empty() ? x.body.find("\"_id\":\"" + watch.id + "\"") : std::string::npos;
+    if (const size_t k = mine == std::string::npos ? mine : x.body.find("\"port\":\"443\"", mine); k != std::string::npos) x.body.replace(k, 12, "\"port\":\"445\"");
+    return true;
+  });
+  Changing r = b.run(next);
+  CHECK(r.phase == Changing::Unsure && r.text == "The console accepted the change, but reports other values than these. Check it." && b.sent().size() == 1);
+  b.meddle(nullptr), b.twist(nullptr), Live::settling = 5;
+
+  // ---- their order: the first that matches decides
+  CHECK(waitFor([&] { live.refresh(); Sleep(300); return order("zone-2", "zone-0") == "Television, Vacuum stays home, Everything else, Two at night" && b.policyNamed("Watch the cameras", "Home").to.ports == "443"; }));
+  const Policy night = b.policyNamed("Two at night", "Things"), stays = b.policyNamed("Vacuum stays home", "Things"), every = b.policyNamed("Everything else", "Things");
+  const std::string O = P + "/ordering?sourceFirewallZoneId=zone-ext-2&destinationFirewallZoneId=zone-ext-0";
+  auto lists = [](std::initializer_list<const Policy*> before, std::initializer_list<const Policy*> after = {}) {
+    auto ids = [](std::initializer_list<const Policy*> v) { std::string t; for (const Policy* x : v) t += (t.empty() ? "\"of-" : ",\"of-") + x->id + "\""; return t; };
+    return "{\"orderedFirewallPolicyIds\":{\"beforeSystemDefined\":[" + ids(before) + "],\"afterSystemDefined\":[" + ids(after) + "]}}";
+  };
+  Change up = moving(*live.net(), night, "");
+  CHECK(movable(*live.net(), *live.net()->policy(night.id)).size() == 4 && b.can(up).empty() && b.wrong(up).empty() && question(*live.net(), up) == "Move policy \xE2\x80\x9CTwo at night\xE2\x80\x9D" && verb(*live.net(), up) == "Move" && *up.was == every.id);
+  CHECK(b.tells(up) == "Things to Internet: Any traffic from Living room TV and Robot vacuum, scheduled (reject). It is applied before all of your other policies for these zones. The first one that matches decides.");
+  CHECK(b.done(up, "PUT " + O + " " + lists({&night, &television, &stays, &every}), "Firewall policy Two at night moved") && order("zone-2", "zone-0") == "Two at night, Television, Vacuum stays home, Everything else");
+  const Net earlier = *live.net();
+  up = moving(earlier, night, stays.id);
+  CHECK(b.tells(up) == "Things to Internet: Any traffic from Living room TV and Robot vacuum, scheduled (reject). It is applied right after \xE2\x80\x9CVacuum stays home\xE2\x80\x9D. The first policy that matches decides.");
+  CHECK(b.done(up, "PUT " + O + " " + lists({&television, &stays, &night, &every}), "Firewall policy Two at night moved") && order("zone-2", "zone-0") == "Television, Vacuum stays home, Two at night, Everything else");
+  CHECK(b.direct(earlier, up).how == Outcome::Already && b.sent().empty() && b.wrong(up) == "Select another position.");
+  const std::string moved = "The order of these policies has been changed on the console in the meantime. Check it and try again.";
+  CHECK(b.can(moving(earlier, night, television.id)) == moved);  // somebody still has the old order open
+  o = b.direct(earlier, moving(earlier, every, ""));
+  CHECK(o.how == Outcome::Failed && o.text == moved + none && b.sent().empty());
+  answer("ordering", "\"of-" + stays.id + "\",", "");  // the two ways to read them don't agree
+  o = b.direct(*live.net(), moving(*live.net(), every, ""));
+  CHECK(o.how == Outcome::Failed && o.text == "The official API lists these policies in another order. Move the policy in UniFi." + none && b.sent().empty());
+  b.twist(nullptr);
+  Policy builtin;
+  for (const Policy& x : std::vector<Policy>(live.net()->policies))
+    if (x.builtin) builtin = x;
+  const Policy alone = b.policyNamed("DNS and time only", "Things");
+  CHECK(b.can(moving(*live.net(), builtin, "")) == "Built-in policies can't be moved." && b.can(moving(*live.net(), alone, "")) == "There is no other custom policy for these zones." && b.can({Change::Move, "gone"}) == "The policy is no longer listed.");
+  // Some come after the built-in ones. Those only change places with each other.
+  CHECK(s.house->send(fc::HttpsWriter::Put, O, lists({&television, &stays}, {&night, &every})).status == 200);
+  CHECK(waitFor([&] { live.refresh(); Sleep(300); const auto x = live.net(); return movable(*x, *x->policy(every.id)).size() == 2 && movable(*x, *x->policy(stays.id)).size() == 2; }));
+  CHECK(b.done(moving(*live.net(), every, ""), "PUT " + O + " " + lists({&television, &stays}, {&every, &night}), "Firewall policy Everything else moved"));
+
+  // ---- two of the same name, which the console has nothing against: their places tell them apart
+  Policy twin = fresh("Twin", "zone-3", "zone-2");
+  twin.protocol = "tcp", twin.to.ports = "80";
+  CHECK(b.run(editing(twin)).phase == Changing::Done);
+  CHECK(s.house->send(fc::HttpsWriter::Post, P, replaced(b.sent()[0].substr(b.sent()[0].find('{')), "\"value\":80", "\"value\":81")).done());
+  auto twins = [&] {
+    const auto x = live.net();
+    std::vector<Policy> v;
+    for (const Policy* y : between(*x, "zone-3", "zone-2"))
+      if (y->name == "Twin") v.push_back(*y);
+    return v;
+  };
+  CHECK(waitFor([&] { live.refresh(); Sleep(300); return twins().size() == 2; }));
+  const auto two = twins();
+  Policy second = two[1];
+  second.to.ports = "82", second.name = "Second twin";
+  Policy kept = two[1], same_ = two[0];
+  kept.to.ports = "82", same_.name = "Another twin";
+  CHECK(b.wrong(editing(kept, &two[1])).empty() && b.wrong(editing(same_, &two[0])).empty() && b.wrong(editing(twin)) == "Another policy for these zones has this name.");
+  CHECK(two[0].to.ports == "80" && two[1].to.ports == "81" && b.run(editing(second, &two[1])).phase == Changing::Done && fc::startsWith(b.sent()[0], "PUT " + P + "/of-" + two[1].id + " ") && twins().size() == 1 && twins()[0].to.ports == "80");
+
+  // ---- which connections: a new policy can leave those alone that are open already, and an edit can change that
+  Policy opening = fresh("No way in", "zone-2", "zone-4", "BLOCK");
+  opening.states = kOpening;
+  CHECK(b.done(editing(opening), "POST " + P + R"( {"enabled":true,"name":"No way in","action":{"type":"BLOCK"},"source":{"zoneId":"zone-ext-2"},"destination":{"zoneId":"zone-ext-4"},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6"},"connectionStateFilter":["NEW","INVALID"],"loggingEnabled":false,"reportFlowEnabled":true})", "Firewall policy No way in created"));
+  opening = b.policyNamed("No way in", "Things");
+  CHECK(opening.states == kOpening && untouched(editing(opening, &opening)));
+  Policy closed = opening;
+  closed.states.clear();
+  CHECK(!untouched(editing(closed, &opening)) && b.run(editing(closed, &opening)).phase == Changing::Done && live.changing()->text.empty() && b.sent().size() == 1 && !has(b.sent()[0], "connectionStateFilter") && b.policyNamed("No way in", "Things").states.empty());
+  closed = b.policyNamed("No way in", "Things"), opening = closed, opening.states = kOpening;
+  CHECK(b.run(editing(opening, &closed)).phase == Changing::Done && live.changing()->text.empty() && b.sent().size() == 1 && has(b.sent()[0], R"("connectionStateFilter":["NEW","INVALID"])") && b.policyNamed("No way in", "Things").states == kOpening);
+  CHECK(b.run(removal(b.policyNamed("No way in", "Things"))).phase == Changing::Done);
+
+  // ---- a protocol by its number, which has to be made in UniFi, and what stays goes with another protocol or IP version
+  CHECK(s.house->send(fc::HttpsWriter::Post, P, R"({"enabled":true,"name":"Routing","action":{"type":"ALLOW","allowReturnTraffic":false},"source":{"zoneId":"zone-ext-3","trafficFilter":{"type":"IP_ADDRESS","ipAddressFilter":{"type":"IP_ADDRESSES","matchOpposite":false,"items":[{"type":"IP_ADDRESS","value":"192.168.30.9"}]}}},"destination":{"zoneId":"zone-ext-4"},"ipProtocolScope":{"ipVersion":"IPV4_AND_IPV6","protocolFilter":{"type":"PROTOCOL_NUMBER","protocolNumber":89,"matchOpposite":true}},"loggingEnabled":false})").done());
+  CHECK(waitFor([&] { live.refresh(); Sleep(300); return !b.policyNamed("Routing", "Cameras").id.empty(); }));
+  Policy routing = b.policyNamed("Routing", "Cameras"), routes = routing;
+  routes.ip = "IPV4";
+  CHECK(routing.protocol == "89" && routing.protocolNot && describe(*live.net(), routing) == "All except Protocol 89 from 192.168.30.9");
+  CHECK(b.run(editing(routes, &routing)).phase == Changing::Done && live.changing()->text.empty() && has(b.sent()[0], R"("ipProtocolScope":{"ipVersion":"IPV4","protocolFilter":{"type":"PROTOCOL_NUMBER","protocolNumber":89,"matchOpposite":true}})"));
+  routing = b.policyNamed("Routing", "Cameras"), routes = routing, routes.protocol = "50", routes.protocolNot = false;
+  CHECK(routing.ip == "IPV4" && b.run(editing(routes, &routing)).phase == Changing::Done && has(b.sent()[0], R"("ipProtocolScope":{"ipVersion":"IPV4","protocolFilter":{"type":"PROTOCOL_NUMBER","protocolNumber":50,"matchOpposite":false}})") && b.policyNamed("Routing", "Cameras").protocol == "50");
+  routing = b.policyNamed("Routing", "Cameras"), routes = routing, routes.ip = "IPV6";
+  CHECK(b.wrong(editing(routes, &routing)) == "This policy is only about IPv6, but has an IPv4 address.");
+  routes = routing, routes.name = "Routes", routes.from.values = {"192.168.30.9", "2001:db8::9"};
+  CHECK(b.wrong(editing(routes, &routing)) == "This policy is only about IPv4, but has an IPv6 address." && b.run(removal(routing)).phase == Changing::Done);
+  {
+    const Policy tcp = b.policyNamed("Watch the cameras", "Home");
+    Policy any = tcp;
+    any.protocol = "all";
+    CHECK(b.wrong(editing(any, &tcp)) == "Ports need the protocol TCP or UDP.");
+    any.protocol = "tcp", any.protocolNot = true;
+    CHECK(b.wrong(editing(any, &tcp)) == "Ports can't be combined with an excluded protocol.");
+    any.protocolNot = false, any.protocol = "udp";
+    CHECK(b.wrong(editing(any, &tcp)).empty());
+  }
+  CHECK(canonical("192.168.1.77/24") == "192.168.1.0/24" && canonical("192.168.1.5/32") == "192.168.1.5" && canonical("192.168.1.9 - 192.168.1.20") == "192.168.1.9-192.168.1.20" && canonical("2001:DB8::0001") == "2001:db8::1" && canonical("2001:db8:0:1::7/64") == "2001:db8:0:1::/64" && canonical("house") == "house" && canonical("").empty());
+
+  // ---- deleting
+  CHECK(b.tells(removal(every)) == "Things to Internet: Any traffic (allow). Traffic it matches is decided by the policies after it. To keep the policy for later, disable it instead." && question(*live.net(), removal(every)) == "Delete policy \xE2\x80\x9C" "Everything else\xE2\x80\x9D?" && verb(*live.net(), removal(every)) == "Delete");
+  CHECK(b.done(removal(every), "DELETE " + P + "/of-" + every.id + " ", "Firewall policy Everything else deleted") && !live.net()->policy(every.id));
+  CHECK(b.can(removal(every)) == "The policy is no longer listed." && b.can(removal(builtin)) == "Built-in policies can't be deleted." && b.can(editing(builtin, &builtin)) == "Built-in policies can't be edited.");
+  CHECK(b.tells(removal(alone)) == "Things to Gateway: UDP 53 and 123 (allow). Traffic it matches is decided by the policies after it. To keep the policy for later, disable it instead. Clients on Things can't use the gateway's DNS server, and can't open websites without another one.");
+
+  // ---- what can't be
+  auto no = [&](const std::function<void(Policy&)>& how, const char* from = "zone-1", const char* there = "zone-0") {
+    Policy x = fresh("X", from, there, "BLOCK");
+    how(x);
+    return b.wrong(editing(x));
+  };
+  const std::string port = "Enter a port such as 443, or a range such as 8000-8100.";
+  CHECK(no([](Policy&) {}).empty() && no([](Policy& x) { x.name = " "; }) == "Enter a name." && no([](Policy& x) { x.name = std::string(129, 'x'); }) == "A name can have up to 128 characters.");
+  CHECK(no([](Policy& x) { x.name.clear(); for (int i = 0; i < 128; i++) x.name += "\xC3\xBC"; }).empty());
+  CHECK(no([](Policy& x) { x.hours.days = 0; }) == "Select at least one day." && no([](Policy& x) { x.from.zoneId.clear(); }) == "Select a zone." && no([](Policy& x) { x.to.zoneId = "gone"; }) == "Select a zone.");
+  CHECK(no([](Policy& x) { x.from.what = Match::Networks; }) == "Select at least one network." && no([](Policy& x) { x.from.what = Match::Networks, x.from.values = {"net-things"}; }) == "Things isn't in the zone Home.");
+  CHECK(no([](Policy& x) { x.from.what = Match::Networks, x.from.values = {"gone"}; }) == "One of the networks is no longer listed." && no([](Policy& x) { x.from.what = Match::Macs; }) == "Select at least one client.");
+  CHECK(no([](Policy& x) { x.to.what = Match::Ips; }) == "Enter an IP address or subnet." && no([](Policy& x) { x.to.what = Match::Domains; }) == "Enter a domain." && no([](Policy& x) { x.to.what = Match::Regions; }) == "Select at least one country.");
+  CHECK(no([](Policy& x) { x.to.what = Match::Apps; }) == "Select at least one app." && no([](Policy& x) { x.to.what = Match::AppKinds; }) == "Select at least one category." && no([](Policy& x) { x.to.what = Match::Other; }) == "This condition can only be changed in UniFi.");
+  for (const char* ip : {"x", "10.0.0.9-10.0.0.1", "10.0.0.1-", "10.0.0.1-10.0.0.1", "300.1.1.1", "10.0.0.0/40"}) CHECK(no([&](Policy& x) { x.to.what = Match::Ips, x.to.values = {"192.0.2.1", ip}; }) == "\xE2\x80\x9C" + std::string(ip) + "\xE2\x80\x9D isn't an IP address, subnet or range.");
+  CHECK(no([](Policy& x) { x.to.what = Match::Ips, x.to.values = {"2001:db8::1"}, x.ip = "IPV4"; }) == "This policy is only about IPv4, but has an IPv6 address." && no([](Policy& x) { x.to.what = Match::Ips, x.to.values = {"192.0.2.1-192.0.2.9"}, x.ip = "IPV6"; }) == "This policy is only about IPv6, but has an IPv4 address.");
+  CHECK(no([](Policy& x) { x.to.what = Match::Domains, x.to.values = {"example.com", "a b"}; }) == "\xE2\x80\x9C" "a b\xE2\x80\x9D isn't a domain." && no([&](Policy& x) { x.to.what = Match::Macs, x.to.values = {tv}; }) == "A destination can't be selected by its MAC address.");
+  for (const char* x : {"0", "65536", "90-80", "http", "1,,x", "-"}) CHECK(no([&](Policy& y) { y.protocol = "tcp", y.to.ports = x; }) == port);
+  CHECK(no([](Policy& x) { x.protocol = "tcp", x.to.portsNot = true; }) == port && no([](Policy& x) { x.to.ports = "443"; }) == "Ports need the protocol TCP or UDP." && no([](Policy& x) { x.protocol = "icmp", x.ip = "IPV4", x.to.ports = "443"; }) == "Ports need the protocol TCP or UDP.");
+  CHECK(no([](Policy& x) { x.protocol = "tcp", x.protocolNot = true, x.to.ports = "443"; }) == "Ports can't be combined with an excluded protocol." && no([](Policy& x) { x.protocol = "tcp", x.to.ports = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"; }) == "A policy can have up to 15 ports and ranges.");
+  CHECK(no([](Policy& x) { x.protocol = "icmp"; }) == "ICMP is part of IPv4." && no([](Policy& x) { x.protocol = "icmpv6"; }) == "ICMPv6 is part of IPv6.");
+  CHECK(no([](Policy& x) { x.action = "ALLOW", x.answers = true; }) == "Return traffic can't be allowed between these zones." && no([](Policy& x) { x.action = "ALLOW", x.answers = true; }, "zone-1", "zone-3").empty());
+  {
+    Net x = *live.net();
+    for (Network& w : x.networks) w.ext.clear();
+    Policy nets = fresh("X", "zone-1", "zone-2");
+    CHECK(invalid(x, editing(nets)).empty());
+    nets.from.what = Match::Networks, nets.from.values = {"net-home"};
+    CHECK(invalid(x, editing(nets)) == "This console doesn't offer the official API for this network.");
+    for (Zone& z : x.zones) z.ext.clear();
+    CHECK(invalid(x, editing(nets)) == "This console doesn't offer the official API for firewall zones.");
+    x.fetched.erase("policies");
+    CHECK(barred(x, editing(nets)) == "Firewall policies aren't available." && barred(x, {Change::Edit}) == "Unknown change.");
+    Policy other = b.policyNamed("Television", "Things"), same = other;
+    other.from.values.pop_back();
+    CHECK(b.can(editing(same, &other)) == meanwhile);
+    other = same, other.on = false;
+    CHECK(b.can(editing(same, &other)) == meanwhile && b.can(editing(same, &same)).empty());
+    // What the official API has no words for would be lost.
+    auto partly = [&](const std::function<void(Match&)>& how) {
+      Net y = *live.net();
+      Policy odd;
+      for (Policy& q : y.policies)
+        if (q.id == same.id) how(q.from), odd = q;
+      const std::string no = barred(y, editing(odd, &odd));
+      CHECK(no.empty() || no == "The official API doesn't know every condition of this policy, and an edit could lose one. Edit it in UniFi.");
+      return !no.empty();
+    };
+    CHECK(partly([](Match& m) { m = {m.zoneId, Match::Regions, {"DE"}, true}; }) && !partly([](Match& m) { m = {m.zoneId, Match::Regions, {"DE"}}; }) && partly([](Match& m) { m.what = Match::Macs, m.not_ = true; }));
+    CHECK(!partly([](Match& m) { m = {m.zoneId, Match::Networks, {"net-things"}, true, {"02:00:5e:20:00:23"}}; }) && partly([](Match& m) { m = {m.zoneId, Match::Networks, {"net-things"}, false, {"02:00:5e:20:00:23", "02:00:5e:20:00:1f"}}; }));
+    CHECK(partly([](Match& m) { m = {m.zoneId, Match::Apps, {"1"}, false, {"02:00:5e:20:00:23"}}; }) && !partly([](Match& m) { m = {m.zoneId, Match::Any, {}, false, {"02:00:5e:20:00:23", "02:00:5e:20:00:1f"}}; }) && !partly([](Match& m) { m = {m.zoneId, Match::Other}; }));
+  }
+
+  // ---- this PC, which must not lose its way to the console: nobody could undo that from here
+  {
+    Net x = *live.net();
+    const std::string stuck = "This PC could no longer reach the console, and the change couldn't be undone from here.";
+    x.here = {macNamed(x, "ATLAS")};
+    CHECK(x.thisPc() && x.consoleAt == std::vector<std::string>{"192.168.1.1"});
+    Policy gate = fresh("X", "zone-1", "zone-5", "BLOCK");
+    CHECK(invalid(x, editing(gate)) == stuck);
+    gate.protocol = "tcp", gate.to.ports = "443";
+    CHECK(invalid(x, editing(gate)) == stuck);
+    gate.hours = {1, 0, 60};  // an hour a week is enough
+    CHECK(invalid(x, editing(gate)) == stuck);
+    gate.to.ports = "80";
+    CHECK(invalid(x, editing(gate)).empty());
+    gate.to.ports = "443", x.consolePort = 8443;
+    CHECK(invalid(x, editing(gate)).empty());
+    x.consolePort = 443, gate.from.what = Match::Macs, gate.from.values = {pad};
+    CHECK(invalid(x, editing(gate)).empty());
+    gate.from.values = {pad, x.here[0]};
+    CHECK(invalid(x, editing(gate)) == stuck && b.wrong(editing(gate)).empty());
+    // An address of the gateway is the gateway, but only the one on this PC's network.
+    gate = fresh("X", "zone-1", "zone-5", "BLOCK"), gate.to.what = Match::Ips, gate.to.values = {"192.168.1.1"};
+    CHECK(invalid(x, editing(gate)) == stuck);
+    gate.to.values = {"192.168.20.1"};
+    CHECK(invalid(x, editing(gate)).empty());
+    // What the gateway answers goes the other way.
+    const std::string unclear = "This PC might no longer reach the console, and Linkglass can't check every condition here. Make this change in UniFi.";
+    Policy back = fresh("X", "zone-5", "zone-1", "BLOCK");
+    CHECK(invalid(x, editing(back)) == stuck);
+    back.states = kOpening;
+    CHECK(invalid(x, editing(back)).empty());
+    back.states.clear(), back.protocol = "tcp", back.from.ports = "443";
+    CHECK(invalid(x, editing(back)) == stuck);
+    back.from.ports = "80";
+    CHECK(invalid(x, editing(back)).empty());
+    back.from.ports.clear(), back.to.ports = "1024-65535";
+    CHECK(invalid(x, editing(back)) == stuck);
+    back.to.ports = "443";
+    CHECK(invalid(x, editing(back)).empty());
+    back.to.ports = "1024-50000";
+    CHECK(invalid(x, editing(back)) == unclear);
+    // One that lets it through can't go, be disabled, or fall behind one that doesn't.
+    Policy in = fresh("In", "zone-1", "zone-5"), out = fresh("Out", "zone-1", "zone-5", "BLOCK");
+    in.id = "in", in.index = 10000, out.id = "out", out.index = 10001;
+    x.policies.push_back(in), x.policies.push_back(out);
+    std::stable_sort(x.policies.begin(), x.policies.end(), [](const Policy& a, const Policy& c) { return a.index < c.index; });
+    x.index();
+    CHECK(barred(x, removal(in)) == stuck && barred(x, {Change::Policy, "in", 0, false}) == stuck && barred(x, removal(out)).empty());
+    CHECK(invalid(x, moving(x, in, "out")) == stuck && invalid(x, moving(x, out, "")) == stuck);
+    Policy less = in;
+    less.protocol = "tcp", less.to.ports = "80";
+    CHECK(invalid(x, editing(less, &in)) == stuck);
+    less.to.ports = "80,443";
+    CHECK(invalid(x, editing(less, &in)).empty());
+    CHECK(invalid(x, moving(x, in, "gone")) == "Select a position.");
+    // With a schedule, or a condition that can't be checked here, the other one may not apply. At some time it will.
+    auto with = [&](const std::function<void(Policy&, Policy&)>& how) {
+      Net y = x;
+      Policy *a = nullptr, *z = nullptr;
+      for (Policy& q : y.policies) (q.id == "in" ? a : q.id == "out" ? z : a) = q.id == "in" || q.id == "out" ? &q : a;
+      how(*a, *z);
+      return y;
+    };
+    Net y = with([](Policy&, Policy& z) { z.schedule = "Every day, 21:00\xE2\x80\x93" "07:00", z.hours = {127, 1260, 420}; });
+    const Policy nights = *y.policy("out");
+    CHECK(barred(y, removal(in)) == stuck && barred(y, {Change::Policy, "in", 0, false}) == stuck && invalid(y, moving(y, in, "out")) == stuck && invalid(y, moving(y, nights, "")) == stuck && barred(y, removal(nights)).empty() && barred(y, {Change::Policy, "out", 0, false}).empty());
+    // Two that take turns: which of them comes first, or whether one of them is there, makes nothing worse. Other times do.
+    y = with([](Policy& a, Policy& z) { a.action = z.action = "BLOCK", a.schedule = "Sunday", a.hours = {64, 0, 0}, z.schedule = "Monday", z.hours = {1, 0, 0}; });
+    const Policy sunday = *y.policy("in"), monday = *y.policy("out");
+    CHECK(barred(y, removal(sunday)).empty() && barred(y, {Change::Policy, "in", 0, false}).empty() && invalid(y, moving(y, monday, "")).empty() && invalid(y, moving(y, sunday, "out")).empty());
+    Policy shifted = monday;
+    shifted.name = "Mondays";
+    CHECK(invalid(y, editing(shifted, &monday)).empty());
+    shifted.schedule = "Monday to Friday", shifted.hours = {31, 0, 0};
+    CHECK(invalid(y, editing(shifted, &monday)) == stuck);
+    y = with([](Policy&, Policy& z) { z.from.what = Match::Other; });
+    CHECK(barred(y, removal(in)) == unclear && barred(y, {Change::Policy, "in", 0, false}) == unclear && invalid(y, moving(y, *y.policy("out"), "")) == unclear);
+    y = with([](Policy&, Policy& z) { z.on = false, z.to.ports = "ports of a list", z.protocol = "tcp"; });
+    CHECK(barred(y, {Change::Policy, "out", 0, true}).empty() && invalid(y, moving(y, *y.policy("out"), "")).empty());  // `in` comes first, and a disabled one doesn't matter
+    // Or this PC is only let through by one of those.
+    y = with([](Policy& a, Policy&) { a.schedule = "Every day, 06:00\xE2\x80\x93" "23:00", a.hours = {127, 360, 1380}; });
+    const Policy timed = *y.policy("in");
+    Policy other = timed;
+    other.name = "Renamed";
+    CHECK(barred(y, removal(timed)) == stuck && barred(y, {Change::Policy, "in", 0, false}) == stuck && invalid(y, moving(y, timed, "out")) == stuck && invalid(y, editing(other, &timed)).empty() && barred(y, removal(*y.policy("out"))).empty());
+    other.protocol = "udp";
+    CHECK(invalid(y, editing(other, &timed)) == stuck);
+    other = in, other.schedule = timed.schedule, other.hours = timed.hours;  // a schedule for one that has none
+    CHECK(invalid(x, editing(other, &in)) == stuck);
+    y = with([](Policy& a, Policy&) { a.from.what = Match::Other; });
+    other = *y.policy("in"), other.name = "Renamed";
+    CHECK(barred(y, removal(*y.policy("in"))) == unclear && barred(y, {Change::Policy, "in", 0, false}) == unclear && invalid(y, moving(y, *y.policy("in"), "out")) == unclear && invalid(y, editing(other, y.policy("in"))).empty());
+    // A date is in no week, so nobody can tell from here when it comes.
+    y = with([](Policy&, Policy& z) { z.schedule = "24 December 2026, 21:00\xE2\x80\x93" "23:00", z.dated = true; });
+    CHECK(barred(y, removal(in)) == unclear && invalid(y, moving(y, *y.policy("out"), "")) == unclear && barred(y, removal(*y.policy("out"))).empty());
+    // However many there are that can't be checked, a policy about something else can be changed.
+    y = x;
+    for (int i = 0; i < 60; i++) {
+      Policy row = fresh(("List " + std::to_string(i)).c_str(), "zone-1", "zone-5", i % 3 ? "BLOCK" : "ALLOW");
+      row.id = "list-" + std::to_string(i), row.from.what = Match::Other;
+      y.policies.insert(y.policies.begin() + i, row);
+    }
+    Policy tablet = fresh("Tablet", "zone-1", "zone-5", "BLOCK");
+    tablet.id = "tablet", tablet.from.what = Match::Macs, tablet.from.values = {pad};
+    y.policies.insert(y.policies.begin() + 30, tablet), y.index();
+    other = tablet, other.to.ports = "53", other.protocol = "udp";
+    CHECK(barred(y, {Change::Policy, "tablet", 0, false}).empty() && invalid(y, moving(y, tablet, "")).empty() && invalid(y, editing(other, &tablet)).empty() && barred(y, removal(in)) == stuck);
+    // Blocked from the internet, this PC would lose a console that is out there.
+    y = x, y.consoleAt = {"203.0.113.9"};
+    CHECK(barred(y, {Change::Internet, y.here[0], 0, false}) == stuck && barred(y, {Change::Internet, pad, 0, false}).empty() && barred(x, {Change::Internet, x.here[0], 0, false}).empty());
+
+    // ---- how this PC is connected, as the connection itself tells
+    {
+      const Client atlas = *x.thisPc();
+      const std::string foreign = "This PC isn't among the clients of the console. Linkglass can't tell whether it would lose its own connection.", away = "The address of the console isn't in any of these networks. Linkglass can't tell whether it would lose its own connection.";
+      Policy wall = fresh("X", "zone-1", "zone-5", "BLOCK");
+      Net z = *live.net();
+      auto verdict = [&] {  // what becomes of it, or what the question says about that
+        const std::string no = invalid(z, editing(wall)), all = fc::join(effects(z, editing(wall)), " ");
+        return !no.empty() ? no : has(all, "Linkglass can't tell") ? all.substr(all.rfind("Linkglass can't tell") - (has(all, foreign.c_str()) ? foreign.find("Linkglass") : away.find("Linkglass"))) : "";
+      };
+      z.here = {atlas.mac};
+      CHECK(verdict() == stuck);
+      z.consoleAt = {"unifi.example"};  // by its name, which says nothing about where that is
+      CHECK(verdict() == away);
+      z.way = {atlas.ip, "192.168.1.1", atlas.mac};
+      CHECK(verdict() == stuck);
+      z.way.to = z.wans[0].ip;  // at the address it has on the internet
+      CHECK(!z.wans[0].ip.empty() && verdict() == stuck);
+      Forward f;
+      f.id = "pf", f.port = "443", f.proto = "tcp_udp", f.to = "192.168.1.10", f.on = true;
+      z.forwards.push_back(f);  // which leads somewhere else then
+      CHECK(verdict() == away);
+      z.forwards.pop_back(), z.way.to = "198.51.100.7";  // somewhere out there
+      CHECK(verdict().empty());
+      wall.to.zoneId = "zone-0";
+      CHECK(verdict() == stuck);
+      wall.to.zoneId = "zone-5", z.way.to = "10.9.8.7";  // at an address that is in none of the networks
+      CHECK(verdict() == away);
+      wall.protocol = "udp";
+      CHECK(verdict().empty());
+      wall.protocol = "all";
+      // This PC with two adapters: what counts is the one in use.
+      const Client* thing = nullptr;
+      for (const Client& k : z.clients)
+        if (k.networkId == "net-things" && k.online) thing = &k;
+      z.here = {thing->mac, atlas.mac}, z.way = {atlas.ip, "192.168.1.1", atlas.mac};
+      CHECK(z.thisPc()->mac == atlas.mac && verdict() == stuck);
+      z.way = {thing->ip, "192.168.20.1", thing->mac};
+      CHECK(z.thisPc()->mac == thing->mac && verdict().empty());
+      // It isn't listed, but its address is in one of the networks. Or it comes from somewhere else, through a VPN for one.
+      z.here = {"02:00:5e:99:99:99"}, z.way = {"192.168.1.250", "192.168.1.1", "02:00:5e:99:99:99"};
+      CHECK(!z.thisPc() && verdict() == stuck);
+      z.way = {"10.9.8.7", "192.168.1.1", ""};
+      CHECK(verdict() == foreign);
+      // Over IPv6.
+      z.here = {atlas.mac}, z.way = {"2001:db8::50", "2001:db8::1", atlas.mac};
+      CHECK(verdict() == stuck);
+      wall.ip = "IPV4";
+      CHECK(verdict().empty());
+      wall.ip = "IPV6", wall.to.what = Match::Ips, wall.to.values = {"2001:db8::/64"};
+      CHECK(verdict() == stuck);
+      wall.to.values = {"2001:db8:1::/64"};
+      CHECK(verdict().empty());
+      // The console runs on this PC: no firewall comes between the two.
+      wall = fresh("X", "zone-1", "zone-5", "BLOCK");
+      for (const char* self : {"127.0.0.1", "::1"}) z.way = {self, self, ""}, CHECK(verdict().empty());
+      z.way = {atlas.ip, atlas.ip, atlas.mac};
+      CHECK(verdict().empty());
+      // What is only about tunnels, or about packets that belong to nothing. And what lets a connection begin, but not go on.
+      z.way = {atlas.ip, "192.168.1.1", atlas.mac}, wall.ipsec = Policy::Inside;
+      CHECK(verdict().empty());
+      wall.ipsec = Policy::Outside;
+      CHECK(verdict() == stuck);
+      wall.ipsec = Policy::Either, wall.states = "INVALID";
+      CHECK(verdict().empty());
+      wall.states = "ESTABLISHED,RELATED";
+      CHECK(verdict() == stuck);
+      // Two lists are two lists, also those of ports, and those at the two ends of one policy.
+      Policy one_ = fresh("One", "zone-1", "zone-5"), two_ = one_;
+      one_.id = "one", two_.id = "two", two_.name = "Two", one_.protocol = two_.protocol = "tcp", one_.to.ports = two_.to.ports = "a port list";
+      z.policies.insert(z.policies.begin(), {one_, two_}), z.index();
+      Policy stop = two_;
+      stop.action = "BLOCK";
+      CHECK(invalid(z, editing(stop, &two_)) == unclear);
+      stop = one_, stop.action = "BLOCK";
+      CHECK(invalid(z, editing(stop, &one_)) == unclear && barred(z, removal(two_)).empty());
+      z = *live.net();
+      Network servers = *z.network("net-home");
+      servers.id = "net-servers", servers.name = "Servers", servers.subnet = "192.168.50.1/24", servers.address = "192.168.50.1";
+      z.networks.push_back(servers);
+      for (Zone& k : z.zones) if (k.id == "zone-1") k.networks.push_back("net-servers");
+      z.here = {atlas.mac}, z.way = {atlas.ip, "192.168.50.10", atlas.mac};  // the console is in the same zone, so its policies are about both directions
+      one_ = fresh("One", "zone-1", "zone-1"), two_ = fresh("Two", "zone-1", "zone-1", "BLOCK");
+      one_.id = "one", one_.states = "ESTABLISHED,RELATED", two_.id = "two", two_.from.what = two_.to.what = Match::Other;
+      z.policies.insert(z.policies.begin(), {one_, two_}), z.index();
+      CHECK(barred(z, removal(one_)) == unclear && barred(z, removal(two_)).empty());
+      z = *live.net(), z.here = {atlas.mac}, z.way = {atlas.ip, "192.168.1.1", atlas.mac};
+      // Without the console's own policies, nothing would be left that lets it in.
+      Policy only = fresh("In", "zone-1", "zone-5");
+      only.id = "only";
+      std::erase_if(z.policies, [](const Policy& row) { return row.from.zoneId == "zone-1" && row.to.zoneId == "zone-5"; });
+      z.policies.push_back(only), z.index();
+      CHECK(barred(z, removal(only)) == unclear && barred(z, {Change::Policy, "only", 0, false}) == unclear);
+      // It is connected, whatever the policies say. So there must be more to them, and only what surely does no harm is left.
+      z = *live.net(), z.here = {atlas.mac};
+      Policy shut = fresh("Shut", "zone-1", "zone-5", "BLOCK"), more = shut;
+      shut.id = "shut", more.name = "More", more.protocol = "tcp";
+      z.policies.insert(z.policies.begin(), shut), z.index();
+      wall = more;
+      CHECK(verdict() == unclear && barred(z, removal(shut)).empty() && barred(z, {Change::Policy, "shut", 0, false}).empty());
+      Policy named_ = shut;
+      named_.name = "Closed", named_.note = "By hand";
+      CHECK(invalid(z, editing(named_, &shut)).empty() && invalid(z, editing(more, &shut)) == unclear);
+      wall = fresh("Open", "zone-1", "zone-5");
+      CHECK(verdict().empty());
+    }
+
+    // ---- the same by brute force: packet by packet, in each half hour of a week, with each list matching or not
+    uint32_t seed = 2026;
+    auto any = [&](int below) { return static_cast<int>((seed = seed * 1103515245 + 12345) >> 16 & 0x7fff) % below; };
+    auto dress = [&](Policy& row) {
+      row.hours = {}, row.schedule.clear();
+      if (any(3)) row.hours = {static_cast<uint8_t>(1 + any(127)), any(48) * 30, any(48) * 30}, row.schedule = hoursText(row.hours);
+      if (!any(3)) row.hours = {static_cast<uint8_t>(1 + any(127)), 0, 0}, row.schedule = hoursText(row.hours);
+      row.action = any(2) ? "ALLOW" : "BLOCK", row.states = any(3) ? "" : kOpening, row.answers = row.action == "ALLOW" && any(2);
+    };
+    /** Whether a connection of this PC to the gateway works in some half hour. `met`: a bit for each policy, for the list it has. `mute`: the console's own policies let nothing out of the gateway. */
+    auto open = [](const std::vector<Policy>& list, const std::vector<std::vector<bool>>& weeks, bool mute, int half, unsigned met) {
+      auto applies = [&](size_t i) { return list[i].on && weeks[i][static_cast<size_t>(half) * 30] && (list[i].from.what != Match::Other || (met >> (list[i].id.empty() ? 4 : list[i].id[0] == 'R' ? 3 : list[i].id[0] - 'A') & 1)); };
+      auto passes = [&](bool back, bool first) {
+        for (size_t i = 0; i < list.size(); i++)
+          if ((list[i].from.zoneId == "zone-5") == back && (first || list[i].states.empty()) && applies(i)) return list[i].action == "ALLOW";
+        for (size_t i = 0; i < list.size() && !first; i++)  // behind those are the ones that the console makes for return traffic
+          if ((list[i].from.zoneId == "zone-5") != back && list[i].answers && applies(i)) return true;
+        return !back || !mute;
+      };
+      return passes(false, true) && passes(false, false) && passes(true, false);
+    };
+    const std::vector<Policy> theirs = live.net()->policies;
+    std::vector<Policy> strict = theirs;
+    std::erase_if(strict, [](const Policy& row) { return row.builtin && row.from.zoneId == "zone-5" && row.to.zoneId == "zone-1" && !catchesAll(row); });
+    for (Policy& row : strict)
+      if (row.builtin && row.from.zoneId == "zone-5" && row.to.zoneId == "zone-1") row.action = "BLOCK";
+    int odd = 0, seen[3] = {};
+    y = x;
+    for (int round = 0; round < 4000; round++) {
+      const bool mute = round % 3 == 0;
+      std::vector<Policy> was;
+      for (const char* called : {"A", "B", "C", "R"}) {
+        Policy row = *called == 'R' ? fresh(called, "zone-5", "zone-1") : fresh(called, "zone-1", "zone-5");
+        row.id = called, dress(row), row.on = any(6) != 0;
+        if (!any(3)) row.from.what = Match::Other;
+        was.push_back(row);
+      }
+      const std::vector<Policy>& others = mute ? strict : theirs;
+      y.policies = was, y.policies.insert(y.policies.end(), others.begin(), others.end()), y.index();
+      std::vector<Policy> is = was;
+      Change c;
+      const int which = any(4), how = any(5);
+      const Policy old = was[static_cast<size_t>(which)];
+      Policy& row = is[static_cast<size_t>(which)];
+      bool fine = false;  // it takes nothing away that could be missed
+      if (how == 0) {
+        c = removal(old), is.erase(is.begin() + which), fine = old.action == "BLOCK";
+      } else if (how == 1) {
+        row.on = !row.on, c = {Change::Policy, row.id, 0, row.on}, fine = row.on == (row.action == "ALLOW");
+      } else if (how == 2 && which && which < 3) {
+        c = moving(y, row, ""), std::rotate(is.begin(), is.begin() + which, is.begin() + which + 1);
+      } else if (how == 3) {
+        dress(row), c = editing(row, &old), fine = row.action == old.action && row.schedule == old.schedule && row.states == old.states && row.answers == old.answers;
+      } else {
+        Policy z = fresh("D", "zone-1", "zone-5");
+        dress(z), c = editing(z), is.insert(is.begin() + 3, z), fine = z.action == "ALLOW";
+      }
+      std::vector<std::vector<bool>> before, after;
+      for (const Policy& each : was) before.push_back(weekOf({each.hours}));
+      for (const Policy& each : is) after.push_back(weekOf({each.hours}));
+      std::string expected;
+      bool works = false;
+      for (unsigned met = 0; met < 32 && expected != stuck && !fine; met++)
+        for (int half = 0; half < 336; half++) {
+          if (!open(was, before, mute, half, met)) continue;
+          works = true;
+          if (open(is, after, mute, half, met)) continue;
+          expected = met ? unclear : stuck;
+          break;
+        }
+      if (!works && !fine) expected = unclear;  // it does work, or nobody would be asking
+      std::string got = barred(y, c);
+      if (got.empty()) got = invalid(y, c);
+      seen[expected == stuck ? 2 : expected == unclear ? 1 : 0]++;
+      if (got != expected && odd++ < 3) printf("  round %d, %d %s: got \"%s\", expected \"%s\"\n", round, how, old.id.c_str(), got.c_str(), expected.c_str());
+    }
+    CHECK(!odd && seen[1] > 300 && seen[2] > 400);
+    if (odd || seen[1] <= 300 || seen[2] <= 400) printf("  got: %d odd ones; %d stay, %d can't tell, %d lose it\n", odd, seen[0], seen[1], seen[2]);
+  }
+
+  // ---- the list on the page can be some minutes old. What counts is the one the console has right before a change
+  {
+    const std::string stuck = "This PC could no longer reach the console, and the change couldn't be undone from here.";
+    CHECK(b.run(editing(fresh("In", "zone-1", "zone-5"))).phase == Changing::Done && b.run(editing(fresh("Out", "zone-1", "zone-5", "BLOCK"))).phase == Changing::Done);
+    const Policy in = b.policyNamed("In", "Home"), out = b.policyNamed("Out", "Home");
+    CHECK(b.run({Change::Policy, out.id, 0, false}).phase == Changing::Done);
+    Net old = *live.net();
+    old.here = {macNamed(old, "ATLAS")};
+    Policy less = in;
+    less.protocol = "tcp", less.to.ports = "80";
+    const Change all[] = {{Change::Policy, in.id, 0, false}, removal(in), editing(less, &in), moving(old, in, out.id)};
+    for (const Change& c : all) CHECK(barred(old, c).empty() && invalid(old, c).empty());
+    CHECK(b.run({Change::Policy, out.id, 0, true}).phase == Changing::Done);
+    for (const Change& c : all) {
+      const Outcome fate = b.direct(old, c);
+      if (fate.text != stuck + none) printf("  got: %s\n", fate.text.c_str());
+      CHECK(fate.how == Outcome::Failed && fate.text == stuck + none && b.sent().empty());
+    }
+    CHECK(b.run(removal(out)).phase == Changing::Done && b.run({Change::Policy, in.id, 0, false}).phase == Changing::Done);
+    const Outcome fate = b.direct(old, editing(fresh("Later", "zone-1", "zone-5", "BLOCK")));  // `in` came first, and is disabled now
+    CHECK(fate.how == Outcome::Failed && fate.text == stuck + none && b.sent().empty());
+    CHECK(b.run(removal(in)).phase == Changing::Done);
+  }
+
+  // ---- what the question says about it
+  auto says = [&](const std::function<void(Policy&)>& how, const char* from, const char* there, const char* action = "BLOCK") {
+    Policy x = fresh("X", from, there, action);
+    how(x);
+    return b.tells(editing(x));
+  };
+  auto as = [](Policy&) {};
+  CHECK(has(says(as, "zone-1", "zone-5"), "Clients on Home can't use the DHCP and DNS servers of the gateway. They get no addresses, and can't open websites.") && !has(says(as, "zone-2", "zone-5"), "Clients on "));
+  CHECK(has(says([](Policy& x) { x.protocol = "udp", x.to.ports = "67"; }, "zone-1", "zone-5"), "Clients on Home get no addresses from the gateway's DHCP server."));
+  CHECK(has(says([](Policy& x) { x.hours = {127, 0, 60}; }, "zone-1", "zone-5"), "During these times, clients on Home can't use the DHCP and DNS servers of the gateway."));
+  CHECK(has(says(as, "zone-1", "zone-5"), "The console loses its connection to Core, ") && has(says(as, "zone-1", "zone-5"), ", and can't manage them any more."));
+  CHECK(has(says([](Policy& x) { x.protocol = "tcp", x.to.ports = "443"; }, "zone-1", "zone-0"), "Clients on Home have no internet access."));
+  CHECK(!has(says([&](Policy& x) { x.from.what = Match::Macs, x.from.values = {pad}; }, "zone-1", "zone-0"), "no internet access"));
+  CHECK(has(says(as, "zone-0", "zone-5", "ALLOW"), "Anyone on the internet can reach the gateway itself, its login page included.") && has(says([](Policy& x) { x.protocol = "udp", x.to.ports = "51820"; }, "zone-0", "zone-5", "ALLOW"), "Anyone on the internet can reach the gateway itself."));
+  CHECK(has(says([](Policy& x) { x.protocol = "tcp", x.to.ports = "80", x.to.portsNot = true; }, "zone-0", "zone-5", "ALLOW"), "its login page included") && !has(says([](Policy& x) { x.protocol = "tcp", x.to.ports = "443", x.to.portsNot = true; }, "zone-0", "zone-5", "ALLOW"), "its login page included"));
+  CHECK(has(says(as, "zone-0", "zone-1", "ALLOW"), "Anyone on the internet can reach every client in Home, as far as IPv6 or a port forward leads there.") && has(says([](Policy& x) { x.protocol = "tcp", x.to.ports = "22"; }, "zone-0", "zone-1", "ALLOW"), "Anyone on the internet can use this. Only allow it if it is meant for everybody."));
+  CHECK(has(says([](Policy& x) { x.from.what = Match::Ips, x.from.values = {"203.0.113.9"}; }, "zone-0", "zone-1", "ALLOW"), "This opens your network to an address on the internet. Only allow it if you know who uses it.") && has(says([](Policy& x) { x.from.what = Match::Ips, x.from.not_ = true, x.from.values = {"203.0.113.9"}; }, "zone-0", "zone-1", "ALLOW"), "Anyone on the internet"));
+  CHECK(has(says([&](Policy& x) { x.from.what = Match::Macs, x.from.values = {pad}; }, "zone-2", "zone-0"), "Ava's iPad isn't in the zone Things at the moment. The policy only applies there. At least one of these clients uses a private MAC address."));
+  CHECK(has(says(as, "zone-3", "zone-4"), "It is your only policy for Cameras to Guests, and comes before the built-in ones.") && !has(says(as, "zone-3", "zone-4"), "This PC"));
+  // Replies, which also belong to connections of the other side.
+  const std::string mute = "It also stops the replies to connections opened in the other direction. To let them through, set Connection State to New and Invalid.";
+  auto opened = [](Policy& x) { x.states = kOpening; };
+  CHECK(has(says(as, "zone-2", "zone-1"), mute.c_str()) && !has(says(opened, "zone-2", "zone-1"), "replies") && !has(says(as, "zone-3", "zone-4"), "replies") && !has(says(as, "zone-2", "zone-1", "ALLOW"), "replies"));
+  CHECK(has(says(as, "zone-0", "zone-1"), "Clients on Home have no internet access.") && has(says(as, "zone-0", "zone-1"), mute.c_str()) && !has(says(opened, "zone-0", "zone-1"), "no internet access"));
+  CHECK(has(says(as, "zone-1", "zone-0"), mute.c_str()) && !has(says([](Policy& x) { x.protocol = "tcp", x.to.ports = "443"; }, "zone-1", "zone-0"), "replies") && !has(says([](Policy& x) { x.to.what = Match::Domains, x.to.values = {"example.com"}; }, "zone-1", "zone-0"), "replies"));
+  CHECK(!has(says([&](Policy& x) { x.from.what = Match::Macs, x.from.values = {pad}; }, "zone-1", "zone-0"), "replies") && has(says([](Policy& x) { x.from.what = Match::Ips, x.from.values = {"192.168.1.0/24"}; }, "zone-1", "zone-0"), mute.c_str()));
+  CHECK(has(says([](Policy& x) { x.protocol = "tcp", x.from.ports = "8000-9000"; }, "zone-1", "zone-0"), mute.c_str()) && !has(says([](Policy& x) { x.protocol = "tcp", x.from.ports = "22"; }, "zone-1", "zone-0"), "replies"));
+  {
+    Policy dns = b.policyNamed("DNS and time only", "Cameras"), less = dns;
+    less.hours = {127, 360, 1380};
+    CHECK(has(b.tells(editing(less, &dns)), "Outside these times, clients on Cameras can't use the gateway's DNS server"));
+    Net y = *live.net();
+    Policy a = fresh("Web", "zone-1", "zone-0"), z = fresh("Night", "zone-1", "zone-0", "BLOCK");
+    a.id = "web", z.id = "night", z.schedule = "Every day, 21:00\xE2\x80\x93" "07:00", z.hours = {127, 1260, 420};
+    y.policies.insert(y.policies.begin(), z), y.policies.insert(y.policies.begin(), a), y.index();
+    CHECK(has(fc::join(effects(y, removal(a)), " "), "At the times of another policy, clients on Home have no internet access.") && !has(fc::join(effects(y, removal(z)), " "), "no internet access"));
+    CHECK(has(fc::join(effects(y, moving(y, z, "")), " "), "During these times, clients on Home have no internet access.") && has(fc::join(effects(y, moving(y, a, "night")), " "), "At the times of another policy, clients on Home have no internet access."));
+  }
+  auto open = [&](const std::function<void(Policy&)>& how, const char* from = "zone-0", const char* action = "ALLOW") { Policy x = fresh("X", from, "zone-1", action); how(x); return opensUp(*live.net(), x); };
+  CHECK(open(as) && open([](Policy& x) { x.protocol = "tcp", x.to.ports = "443"; }) && open([](Policy& x) { x.from.what = Match::Ips, x.from.not_ = true, x.from.values = {"203.0.113.9"}; }));
+  CHECK(!open(as, "zone-2") && !open(as, "zone-0", "BLOCK") && !open([](Policy& x) { x.on = false; }) && !open([](Policy& x) { x.from.what = Match::Regions, x.from.values = {"SE"}; }) && !open([](Policy& x) { x.states = "ESTABLISHED,RELATED"; }));
+}
+
+/** The settings that can cut a connection: those of ports, radios and Wi-Fi networks, and the firmware of devices. */
+static void aboutSetups() {
+  printf("ports, radios, Wi-Fi networks and firmware\n");
+  Bench b;
+  Script& s = b.s;
+  Live& live = b.live;
+  Live::settling = 5;
+  live.want("allowed", 900), live.want("tuning", 900);
+  CHECK(waitFor([&] { const auto n = live.net(); return n->told("allowed") && n->told("tuning"); }));
+  const std::string gate = "02:00:5e:10:00:01", core = "02:00:5e:10:00:02", rack = "02:00:5e:10:00:03", shop = "02:00:5e:10:00:04", hall = "02:00:5e:10:00:05", loft = "02:00:5e:10:00:06", kitchen = "02:00:5e:10:00:07";
+  const std::string A = "/proxy/network/api/s/default/", none = " Nothing was changed.", wait = " and is being updated. Wait until it is done.";
+  auto dev = [&](const std::string& mac) { return *live.net()->device(mac); };
+  auto in = [](const std::string& s, const std::string& what) { return s.find(what) != std::string::npos; };
+  // What somebody changes about a port, a radio or a Wi-Fi network, as they see it in `n`.
+  using Ports = std::function<void(PortSetup&)>;
+  using Radios = std::function<void(RadioSetup&)>;
+  using Wifis = std::function<void(WifiSetup&)>;
+  auto portIn = [](const Net& n, const std::string& mac, int idx, const Ports& how) {
+    const Device& d = *n.device(mac);
+    Change c = setting(n, d, *d.port(idx));
+    PortSetup x = std::get<PortSetup>(*c.setup);
+    how(x), c.setup = std::make_shared<const Setup>(std::move(x));
+    return c;
+  };
+  auto radioIn = [](const Net& n, const std::string& mac, Band band, const Radios& how) {
+    const Device& d = *n.device(mac);
+    Change c = setting(d, *radioOf(d, band));
+    RadioSetup x = std::get<RadioSetup>(*c.setup);
+    how(x), c.setup = std::make_shared<const Setup>(std::move(x));
+    return c;
+  };
+  auto wifiIn = [](const Net& n, const char* id, const Wifis& how) {
+    Change c = setting(*n.wlan(id));
+    WifiSetup x = std::get<WifiSetup>(*c.setup);
+    how(x), c.setup = std::make_shared<const Setup>(std::move(x));
+    return c;
+  };
+  auto port = [&](const std::string& mac, int idx, const Ports& how) { return portIn(*live.net(), mac, idx, how); };
+  auto radio = [&](const std::string& mac, Band band, const Radios& how) { return radioIn(*live.net(), mac, band, how); };
+  auto wifi = [&](const char* id, const Wifis& how) { return wifiIn(*live.net(), id, how); };
+  auto logged = [&](const std::string& what, int weight) {
+    const auto log = live.log();
+    return std::any_of(log->begin(), log->end(), [&](const Happening& h) { return h.text == what && h.weight == weight; });
+  };
+  auto answer = [&](const std::string& path, const std::string& was, const std::string& is, bool after = false) {
+    b.twist([&s, path, was, is, after](const std::string& at, fc::HttpReply& x) {
+      if (at.find(path) != std::string::npos && (!after || !s.sent.empty())) x.body = replaced(x.body, was, is);
+      return true;
+    });
+  };
+  auto replies = [&](int status, const char* body) { b.meddle([status, body](const std::string&, fc::HttpReply& x) { return x.sent = true, x.status = status, x.body = body, true; }); };
+  auto fails = [&](const Net& n, const Change& c, const std::string& why) {
+    const Outcome o = b.direct(n, c);
+    const bool ok = o.how == Outcome::Failed && o.text == why + none && b.sent().empty();
+    if (!ok) printf("  got: %d %s\n", o.how, o.text.c_str());
+    return ok;
+  };
+  auto works = [&](const Net& n, const Change& c, const std::string& text) {
+    const Outcome o = b.direct(n, c);
+    const bool ok = o.how == Outcome::Done && o.text == text && b.sent().size() == 1;
+    if (!ok) printf("  got: %d %s\n", o.how, o.text.c_str());
+    return ok;
+  };
+  auto same = [](auto&) {};
+
+  // ---- firmware takes its time, so one device starts with it while the rest of this goes on
+  const Net first = *live.net();
+  const Change update = installing(dev(kitchen));
+  CHECK(update.text == "8.0.41.18120" && b.can(update).empty() && b.wrong(update).empty() && question(*live.net(), update) == "Update Kitchen to 8.0.41?" && verb(*live.net(), update) == "Update" && cutsOff(*live.net(), update, macNamed(*live.net(), "Robot vacuum")) == (live.net()->client(macNamed(*live.net(), "Robot vacuum"))->at == kitchen));
+  CHECK(fc::startsWith(b.tells(update), "Installs the new firmware and restarts. This usually takes 3 minutes. ") && b.tells(update).ends_with(" until it is back online. The version it has now is 8.0.33. Don't disconnect it from power until it is back online."));
+  CHECK(b.can(installing(dev(loft))) == "The console has no update for this device." && b.can(installing(dev(shop), true)) == "The console doesn't have the previous firmware of this device." && b.can(installing(dev(gate), true)) == "The console runs on this device. Update it in UniFi OS.");
+  Change c = update;
+  c.text = "8.0.99.1";
+  CHECK(b.can(c) == "The console offers another version now. Check it and try again.");
+  CHECK(b.done(update, "POST " + A + R"(cmd/devmgr {"cmd":"upgrade","mac":"02:00:5e:10:00:07"})", "Kitchen: update to 8.0.41 started") && dev(kitchen).state == 4);
+  // Nothing may cut it off now: not a restart of its own, nor one of anything between it and the console.
+  const std::string busy = "This device is being updated. Wait until it is done.", behind = "Kitchen is connected through this device" + wait, there = "Kitchen is connected through this port" + wait;
+  const Ports title = [](PortSetup& x) { x.name = "X"; };
+  CHECK(b.can(update) == "This device is already being updated." && b.can({Change::Restart, kitchen}) == busy && b.can(scan(*live.net(), kitchen, Band::G5)) == busy && b.can(radio(kitchen, Band::G2, same)) == busy && fails(*live.net(), update, "This device is already being updated."));
+  CHECK(b.can({Change::Restart, shop}) == behind && b.can({Change::Restart, core}) == behind && b.can({Change::Restart, gate}) == behind && b.can({Change::Restart, rack}).empty() && b.can({Change::Restart, loft}).empty());
+  CHECK(b.can(port(shop, 2, title)) == there && b.can({Change::PowerCycle, shop, 2}) == there && b.can(port(core, 28, title)) == there && b.can(port(shop, 3, title)).empty() && b.can(port(core, 2, title)).empty());
+  CHECK(b.can(installing(dev(core), true)) == "Kitchen is being updated, and is connected through this device. Wait until it is done." && b.can(installing(dev(rack), true)).empty());
+  // While it restarts for that it is offline, and still at it. After a long time without a word it isn't.
+  answer("stat/device", "\"state\":4", "\"state\":0");
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return !dev(kitchen).online(); }) && dev(kitchen).updating() && b.can({Change::Restart, shop}) == behind && b.can({Change::Restart, kitchen}) == busy);
+  CHECK(logged("Kitchen is restarting for its firmware update", 0) && !logged("Kitchen went offline", 2));
+  Live::installing = 0;
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return !dev(kitchen).updating(); }) && logged("Kitchen hasn't come back online since its firmware update", 2) && b.can({Change::Restart, shop}).empty() && b.can({Change::Restart, kitchen}) == "The device is offline.");
+  Live::installing = 900;
+  b.twist(nullptr);
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(kitchen).updating(); }));
+
+  // ---- radios. An access point takes them as one list, and the other one stays as it was.
+  const std::string rest2 = R"("antenna_gain":4,"antenna_id":-1,"vwire_enabled":true,"hard_noise_floor_enabled":false,"sens_level_enabled":false)", rest5 = replaced(rest2, "\"antenna_gain\":4", "\"antenna_gain\":5"), R = "PUT " + A + "rest/device/";
+  auto air2 = [&](const std::string& x) { return R"({"radio_table":[{"name":"wifi0","radio":"ng",)" + x + "},"; };
+  auto air5 = [&](const std::string& x) { return R"({"name":"wifi1","radio":"na",)" + x + "}]}"; };
+  const std::string as2 = R"("ht":"20","tx_power_mode":"auto","min_rssi_enabled":false,)" + rest2, as5 = R"("ht":"80","tx_power_mode":"auto","min_rssi_enabled":false,)" + rest5;
+  c = radio(loft, Band::G5, [](RadioSetup& x) { x.power = "custom", x.dbm = 17, x.floor = -75; });
+  CHECK(untouched(radio(loft, Band::G5, same)) && !untouched(c) && question(*live.net(), c) == "Settings of Loft, 5 GHz" && verb(*live.net(), c) == "Apply" && b.can(c).empty() && b.wrong(c).empty());
+  CHECK(in(b.tells(c), "The radio restarts. ") && in(b.tells(c), "Clients with a signal weaker than \xE2\x88\x92" "75\xC2\xA0" "dBm are disconnected, so that they look for a closer access point. Right now that is ") && !in(b.tells(c), "Channel AI"));
+  CHECK(b.done(c, R + "dev-5 " + air2("\"channel\":11," + as2) + air5(R"("channel":"auto","ht":"80",)" + rest5 + R"(,"tx_power_mode":"custom","tx_power":17,"min_rssi_enabled":true,"min_rssi":-75)"), "Loft, 5 GHz: transmit power and minimum RSSI changed"));
+  const auto tuned = std::chrono::steady_clock::now();
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(loft).state == 5; }));
+  CHECK(b.can(radio(loft, Band::G2, same)) == "This device is applying other settings right now. Try again in a minute." && b.can(installing(dev(loft), true)) == "This device is applying other settings right now. Try again in a minute.");
+  c = radio(hall, Band::G5, [](RadioSetup& x) { x.channel = 100, x.width = 160; });
+  CHECK(in(b.tells(c), "Radar has priority on this channel. The radio listens for up to ten minutes before it starts, and leaves the channel if it detects radar.") && in(b.tells(c), "Channel AI is on for this radio and can change the channel again. To keep it, exclude the access point from Channel AI in UniFi."));
+  CHECK(b.done(c, R + "dev-4 " + air2("\"channel\":1," + as2) + air5(R"("tx_power_mode":"auto","min_rssi_enabled":false,)" + rest5 + R"(,"channel":100,"ht":"160")"), "Hallway, 5 GHz: channel and channel width changed"));
+
+  // ---- ports. The console takes those of a device as one list too, and what is left out of it goes back to its default.
+  /** What is set for the ports of a device, one text each. */
+  auto entries = [&](const std::string& mac) {
+    const std::string body = s.house->get(A + "stat/device/" + mac, 0).body, key = "\"port_overrides\":[";
+    std::vector<std::string> v;
+    for (size_t at = body.find(key) + key.size(); body[at] == '{';) {
+      const size_t end = body.find('}', at) + 1;
+      v.push_back(body.substr(at, end - at)), at = end + (body[end] == ',');
+    }
+    return v;
+  };
+  auto listed = [](const std::vector<std::string>& v) { return "{\"port_overrides\":[" + fc::join(v, ",") + "]}"; };
+  auto place = [](std::vector<std::string>& v, int idx) { return std::find_if(v.begin(), v.end(), [&](const std::string& x) { return fc::startsWith(x, "{\"port_idx\":" + std::to_string(idx) + ","); }); };
+  /** Whether a change works, and sends this about its port and all the others word for word as they were. */
+  auto sets = [&](const Change& c, const std::string& entry, const std::string& note) {
+    auto v = entries(c.id);
+    const std::string mine = "{\"port_idx\":" + std::to_string(c.port) + "," + entry + "}";
+    if (const auto at = place(v, c.port); at == v.end()) v.push_back(mine);
+    else *at = mine;
+    return b.done(c, R + dev(c.id).id + " " + listed(v), note);
+  };
+  const std::string quiet = " This PC isn't among the clients of the console. Linkglass can't tell whether it is connected through this port.", tv = "Living room TV is connected to this port. ";
+  c = port(rack, 3, [](PortSetup& x) { x.name = "TV"; });
+  CHECK(untouched(port(rack, 3, same)) && !untouched(c) && question(*live.net(), c) == "Settings of Study rack, port 3" && verb(*live.net(), c) == "Apply" && b.tells(c) == "The name is stored on the console, so it changes in UniFi too.");
+  CHECK(sets(c, R"("setting_preference":"auto","forward":"native","native_networkconf_id":"net-things","tagged_vlan_mgmt":"block_all","voice_networkconf_id":"","name":"TV")", "Study rack, port 3: renamed to \xE2\x80\x9CTV\xE2\x80\x9D") && dev(rack).port(3)->name == "TV" && entries(rack).size() == 14);
+  c = port(rack, 3, [](PortSetup& x) { x.on = false; });
+  CHECK(b.tells(c) == tv + "Living room TV loses its connection until the port is enabled again. The console doesn't keep the networks of a disabled port. They have to be selected again when it is enabled." + quiet && cutsOff(*live.net(), c, macNamed(*live.net(), "Living room TV")) && !cutsOff(*live.net(), c, macNamed(*live.net(), "VAULT")));
+  CHECK(sets(c, R"("setting_preference":"auto","voice_networkconf_id":"","name":"TV","forward":"disabled","native_networkconf_id":"","tagged_vlan_mgmt":"block_all","port_security_enabled":true,"port_security_mac_address":[])", "Study rack, port 3: disabled") && !dev(rack).port(3)->on);
+  CHECK(b.wrong(port(rack, 3, [](PortSetup& x) { x.on = true; })) == "Select at least one network, or disable the port." && b.wrong(port(rack, 3, [](PortSetup& x) { x.name = "Off"; })).empty());
+  c = port(rack, 3, [](PortSetup& x) { x.on = true, x.networkId = "net-home"; });
+  CHECK(in(b.tells(c), "The port works again, with the network Home.") && in(b.tells(port(rack, 3, [](PortSetup& x) { x.on = true, x.tagged = Port::All; })), "The port works again, for tagged traffic only."));
+  CHECK(sets(c, R"("setting_preference":"auto","voice_networkconf_id":"","name":"TV","forward":"native","native_networkconf_id":"net-home","tagged_vlan_mgmt":"block_all","port_security_enabled":false,"port_security_mac_address":[])", "Study rack, port 3: enabled") && dev(rack).port(3)->on);
+  const std::string open = R"("setting_preference":"auto","voice_networkconf_id":"","name":"TV","port_security_enabled":false,"port_security_mac_address":[],)";
+  c = port(rack, 3, [](PortSetup& x) { x.networkId = "net-things", x.tagged = Port::Some, x.excluded = {"net-cams"}; });
+  CHECK(waitFor([&] { return in(b.tells(c), tv); }) && b.tells(c) == tv + "Living room TV moves from Home to Things and needs a new IP address there. Many clients only ask for one after they reconnect. Things and Guests pass through this port as well." + quiet);
+  CHECK(sets(c, open + R"("forward":"customize","native_networkconf_id":"net-things","tagged_vlan_mgmt":"custom","excluded_networkconf_ids":["net-cams"])", "Study rack, port 3: network set to Things"));
+  CHECK(sets(port(rack, 3, [](PortSetup& x) { x.tagged = Port::All, x.excluded.clear(); }), open + R"("forward":"customize","native_networkconf_id":"net-things","tagged_vlan_mgmt":"auto","excluded_networkconf_ids":[])", "Study rack, port 3: tagged networks changed"));
+  CHECK(sets(port(rack, 3, [](PortSetup& x) { x.networkId = "net-home"; }), open + R"("forward":"all","native_networkconf_id":"net-home","tagged_vlan_mgmt":"auto")", "Study rack, port 3: network set to Home"));
+  c = port(rack, 3, [](PortSetup& x) { x.networkId.clear(), x.tagged = Port::Some, x.excluded = {"net-guests", "net-home"}; });
+  CHECK(waitFor([&] { return in(b.tells(c), tv); }) && b.tells(c) == tv + "Untagged traffic is dropped from now on. Living room TV loses its connection unless it tags its traffic. Home and Guests no longer pass through this port." + quiet);
+  CHECK(sets(c, open + R"("forward":"customize","native_networkconf_id":"","tagged_vlan_mgmt":"custom","excluded_networkconf_ids":["net-guests","net-home"])", "Study rack, port 3: network set to no network"));
+  CHECK(sets(port(rack, 3, [](PortSetup& x) { x.networkId = "net-things", x.tagged = Port::NoneOf, x.excluded.clear(), x.speed = 100; }), replaced(open, R"("setting_preference":"auto",)", "") + R"("forward":"native","native_networkconf_id":"net-things","tagged_vlan_mgmt":"block_all","excluded_networkconf_ids":[],"autoneg":false,"speed":100,"full_duplex":true,"setting_preference":"manual")", "Study rack, port 3: network and speed changed"));
+  c = port(rack, 3, [](PortSetup& x) { x.name.clear(), x.speed = 0, x.poe = "off"; });
+  CHECK(waitFor([&] { return in(b.tells(c), tv); }) && b.tells(c) == tv + "The port no longer supplies power. The link is interrupted for a few seconds while both ends agree on a speed." + quiet && in(b.tells(port(rack, 3, [](PortSetup& x) { x.speed = 1000; })), "The link is interrupted for a few seconds. A device that can't run at 1 Gbps gets no connection at all."));
+  CHECK(sets(c, R"("voice_networkconf_id":"","port_security_enabled":false,"port_security_mac_address":[],"forward":"native","native_networkconf_id":"net-things","tagged_vlan_mgmt":"block_all","poe_mode":"off","autoneg":true,"setting_preference":"manual")", "Study rack, port 3: name, PoE and speed changed"));
+  c = port(rack, 11, [](PortSetup& x) { x.poe = "off"; });
+  CHECK(fc::startsWith(b.tells(c), "Porch camera is connected to this port. The port stops supplying power (") && in(b.tells(c), " W right now). Porch camera switches off unless it has another power supply." + quiet));
+  CHECK(sets(c, R"("forward":"native","native_networkconf_id":"net-cams","tagged_vlan_mgmt":"block_all","voice_networkconf_id":"","isolation":true,"poe_mode":"off","setting_preference":"manual")", "Study rack, port 11: PoE turned off"));
+  c = port(rack, 11, [](PortSetup& x) { x.poe = "auto"; });
+  CHECK(in(b.tells(c), "The port supplies power to a device that asks for it.") && sets(c, R"("forward":"native","native_networkconf_id":"net-cams","tagged_vlan_mgmt":"block_all","voice_networkconf_id":"","isolation":true,"poe_mode":"auto","setting_preference":"manual")", "Study rack, port 11: PoE turned on"));
+  // One that nothing has been set for yet, and one that leads to the gateway: that only gets a name.
+  c = port(core, 9, [](PortSetup& x) { x.networkId = "net-things", x.tagged = Port::NoneOf; });
+  CHECK(!in(b.tells(port(core, 9, [](PortSetup& x) { x.on = false; })), "doesn't keep the networks"));
+  CHECK(live.net()->network(*dev(core).port(9))->id == "net-home" && b.tells(c) == "Nothing is connected to this port right now. Home, Cameras and Guests no longer pass through this port." + quiet);
+  answer("stat/device/", "\"port_overrides\":[]", "\"other\":[]"), replies(200, "{}");  // without a list, there is nothing that could get lost
+  CHECK(b.direct(*live.net(), c).how == Outcome::Done && b.only(R + "dev-1 " + R"({"port_overrides":[{"port_idx":9,"forward":"native","native_networkconf_id":"net-things","tagged_vlan_mgmt":"block_all"}]})"));
+  b.twist([](const std::string& at, fc::HttpReply& x) { if (has(at, "stat/device/")) x.body = replaced(replaced(x.body, "\"port_overrides\":[]", "\"other\":[]"), "\"isolation\":false", "\"isolation\":true"); return true; });
+  CHECK(fails(*live.net(), c, "The console doesn't say what is set for the other ports, and they could lose it. Change this port in UniFi."));
+  b.twist(nullptr), b.meddle(nullptr);
+  CHECK(entries(core).empty() && sets(c, R"("forward":"native","native_networkconf_id":"net-things","tagged_vlan_mgmt":"block_all")", "Core, port 9: network set to Things") && entries(core).size() == 1);
+  CHECK(sets(port(core, 1, [](PortSetup& x) { x.name = "To the gateway"; }), R"("name":"To the gateway")", "Core, port 1: renamed to \xE2\x80\x9CTo the gateway\xE2\x80\x9D") && entries(core).size() == 2);
+  CHECK(dev(rack).port(10)->speeds == std::vector<int>({10, 100, 1000}));  // and all of these can be picked
+  for (const int mbps : {10, 100, 1000, 0}) CHECK(b.run(port(rack, 10, [mbps](PortSetup& x) { x.speed = mbps; })).phase == Changing::Done && dev(rack).port(10)->held == mbps);
+  c = port(rack, 2, [](PortSetup& x) { x.networkId = "net-things", x.tagged = Port::NoneOf; });
+  CHECK(in(b.tells(c), "Hallway is connected to this port, with ") && in(b.tells(c), " behind it. Hallway moves from Home to Things. If the console can't be reached from there, it goes offline until this is undone. Home, Cameras and Guests no longer pass through this port. Clients on them behind Hallway lose their connection."));
+
+  // Somebody else is at it too. What they do to another port stays, and what they do to this one has to be looked at first.
+  auto theirs = [&](int idx, const std::string& was, const std::string& is) {
+    auto v = entries(rack);
+    if (const auto at = place(v, idx); at != v.end()) *at = replaced(*at, was, is);
+    return s.house->send(fc::HttpsWriter::Put, A + "rest/device/dev-2", listed(v)).done();
+  };
+  const Net n = *live.net();
+  const Change games = portIn(n, rack, 4, [](PortSetup& x) { x.name = "Games"; });
+  CHECK(theirs(5, "\"forward\"", "\"name\":\"Media\",\"forward\"") && works(n, games, "") && in(b.sent()[0], "\"name\":\"Media\"") && in(b.sent()[0], "\"name\":\"Games\""));
+  CHECK(b.direct(n, games).how == Outcome::Already && b.sent().empty());
+  CHECK(theirs(4, "\"name\":\"Games\"", "\"name\":\"Console\"") && fails(n, games, "The port has been changed on the console in the meantime. Check it and try again."));
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(rack).port(4)->name == "Console"; }) && b.can(games) == "The port has been changed on the console in the meantime. Check it and try again.");
+  answer("stat/device/", "\"port_overrides\"", "\"overrides\"");
+  CHECK(fails(n, portIn(n, rack, 9, title), "The console doesn't say what is set for the other ports, and they could lose it. Change this port in UniFi."));
+  for (const char* body : {"", "[]", "{\"data\":[]}", "<html>"}) {
+    b.twist([body](const std::string& at, fc::HttpReply& x) { if (has(at, "stat/device/")) x.body = body; return true; });
+    CHECK(b.direct(n, portIn(n, rack, 9, title)).how == Outcome::Failed && b.sent().empty() && b.direct(n, radioIn(n, loft, Band::G2, [](RadioSetup& x) { x.channel = 6; })).how == Outcome::Failed && b.sent().empty() && b.direct(n, update).how == Outcome::Failed && b.sent().empty());
+  }
+  // It is changed, and something else with it. Or that can't be seen.
+  auto named = [&](const char* name) { return port(rack, 9, [name](PortSetup& x) { x.name = name; }); };
+  auto seen = [&](const char* name) { return waitFor([&] { live.refresh(); Sleep(200); return dev(rack).port(9)->name == name; }); };
+  answer("stat/device/", "\"name\":\"Media\"", "\"name\":\"TV\"", true);
+  CHECK(works(*live.net(), named("One"), "The settings of other ports changed too: 5. Check them in UniFi."));
+  b.twist(nullptr), CHECK(seen("One"));
+  answer("stat/device/", "\"name\":\"One\"", "\"name\":\"Else\"", true);
+  CHECK(works(*live.net(), port(rack, 9, [](PortSetup& x) { x.poe = "off"; }), "Other settings of this port changed too: name."));
+  b.twist(nullptr), CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(rack).port(9)->poeMode == "off"; }));
+  answer("stat/device/", "\"name\":\"Study rack\"", "\"name\":\"Rack\"", true);
+  CHECK(works(*live.net(), named("Two"), "Other settings of this device changed too: name."));
+  b.twist(nullptr), CHECK(seen("Two"));
+  b.twist([&s](const std::string& at, fc::HttpReply& x) { if (!s.sent.empty() && has(at, "stat/device/")) x.status = 500, x.body.clear(); return true; });
+  CHECK(works(*live.net(), named("Three"), "The change was accepted, but the settings of the other ports couldn't be compared."));
+  b.twist(nullptr), CHECK(seen("Three"));
+  // The console says no, says yes and does nothing, or doesn't say anything.
+  Live::settling = 1;
+  replies(400, R"({"meta":{"rc":"error","msg":"api.err.InvalidPortOverride"},"data":[]})");
+  Changing r = b.run(named("Four"));
+  CHECK(r.phase == Changing::Failed && r.text == "The console rejected the change (error 400): api.err.InvalidPortOverride.");
+  const std::pair<Change, const char*> tries[] = {{named("Four"), "Study rack, port 9: renamed to \xE2\x80\x9C" "Four\xE2\x80\x9D"}, {radio(loft, Band::G2, [](RadioSetup& x) { x.channel = 6; }), "Loft, 2.4 GHz: channel set to 6"}, {wifi("wlan-0", [](WifiSetup& x) { x.lock = Wlan::Wpa3; }), "Wi-Fi network Rivera: security set to WPA3"}};
+  const std::tuple<int, const char*, const char*> says[] = {{200, "{}", "The console accepted the change but"}, {0, "", "The console didn't confirm the change and"}, {502, "", "The console returned error 502 and"}};
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(loft).state == 1; }, 20));
+  for (const auto& [status, body, how] : says) {
+    replies(status, body);
+    for (const auto& [change, note] : tries) {
+      r = b.run(change);
+      CHECK(r.phase == Changing::Unsure && r.text == std::string(how) + " still reports the previous setting." && b.sent().size() == 1 && b.lastNote().first == std::string(note) + " via Linkglass (not confirmed by the console)");
+    }
+  }
+  b.meddle(nullptr), Live::settling = 5;
+  b.lose(true);  // it did what it was told, and only the answer is missing
+  r = b.run(named("Four"));
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && b.said("Study rack, port 9: renamed to \xE2\x80\x9C" "Four\xE2\x80\x9D"));
+  answer("stat/device", "\"name\":\"Media\"", "\"name\":\"TV\"", true);  // and here more than that is different afterwards
+  r = b.run(named("Five"));
+  CHECK(r.phase == Changing::Done && r.text == "The settings of other ports changed too: 5. Check them in UniFi." && b.sent().size() == 1);
+  b.twist(nullptr), b.lose(false), Live::settling = 1;
+  answer("stat/device", "\"name\":\"Five\"", "\"name\":\"Fife\"", true), replies(200, "{}");
+  r = b.run(named("Six"));
+  CHECK(r.phase == Changing::Unsure && r.text == "The console accepted the change, but reports other values than these. Check it.");
+  b.twist(nullptr), b.meddle(nullptr), Live::settling = 5;
+
+  // Which ports are left alone, and what can't be set.
+  auto wrong = [&](const Net& n, const std::string& mac, int idx, const Ports& how) { return invalid(n, portIn(n, mac, idx, how)); };
+  const Ports off = [](PortSetup& x) { x.on = false; };
+  const std::string rest = " Its other settings can be changed in UniFi.";
+  CHECK(wrong(n, core, 1, off) == "Core is connected to the network through this port." + rest && wrong(n, rack, 25, off) == "Study rack is connected to the network through this port." + rest && wrong(n, gate, 10, off) == "This port is an internet connection." + rest && wrong(n, gate, 10, title).empty() && wrong(n, gate, 11, off).empty());
+  CHECK(wrong(n, rack, 9, [](PortSetup& x) { x.name = std::string(129, 'x'); }) == "A name can have up to 128 characters." && wrong(n, rack, 9, [](PortSetup& x) { x.name.clear(); for (int i = 0; i < 128; i++) x.name += "\xC3\xBC"; }).empty());
+  CHECK(wrong(n, core, 9, [](PortSetup& x) { x.poe = "off"; }) == "Select whether the port supplies power." && wrong(n, rack, 9, [](PortSetup& x) { x.poe = "pasv24"; }) == "Select whether the port supplies power." && wrong(n, rack, 9, [](PortSetup& x) { x.speed = 2500; }) == "Select a speed the port can run at.");
+  CHECK(wrong(n, rack, 9, [](PortSetup& x) { x.networkId = "gone"; }) == "Select a network." && wrong(n, rack, 9, [](PortSetup& x) { x.networkId.clear(); }) == "Select at least one network, or disable the port." && wrong(n, rack, 9, [](PortSetup& x) { x.networkId.clear(), x.tagged = Port::Some, x.excluded = {"net-cams", "net-guests", "net-home", "net-things"}; }) == "Select at least one network, or disable the port.");
+  auto edited = [&](const std::string& mac, int idx, const std::function<void(Port&, Device&)>& how) {
+    Net x = n;
+    for (Device& d : x.devices)
+      for (Port& p : d.ports)
+        if (d.mac == mac && p.idx == idx) how(p, d);
+    return x;
+  };
+  Net x = edited(rack, 9, [](Port& p, Device&) { p.profile = "profile"; });
+  const std::string profile = "This port has a port profile, which decides about its networks and speed.";
+  CHECK(wrong(x, rack, 9, off) == profile && wrong(x, rack, 9, [](PortSetup& y) { y.speed = 100; }) == profile && wrong(x, rack, 9, [](PortSetup& y) { y.poe = "off", y.name = "X"; }).empty() && profiled(*x.device(rack)->port(9)) == profile && profiled(*n.device(rack)->port(9)).empty());
+  x = edited(rack, 9, [](Port& p, Device&) { p.reserved = true; });
+  CHECK(wrong(x, rack, 9, off) == "Only certain devices can use this port, and disabling it would delete their list. Do this in UniFi." && wrong(x, rack, 9, [](PortSetup& y) { y.networkId = "net-things"; }).empty());
+  x = edited(rack, 9, [](Port& p, Device&) { p.reserved = true, p.on = false; });
+  CHECK(wrong(x, rack, 9, [](PortSetup& y) { y.on = true, y.networkId = "net-home"; }) == "Only certain devices can use this port, and enabling it would delete their list. Do this in UniFi.");
+  CHECK(wrong(edited(rack, 9, [](Port& p, Device&) { p.job = "mirror"; }), rack, 9, off) == "This port mirrors another one." + rest && wrong(edited(rack, 9, [](Port& p, Device&) { p.job = "aggregate"; }), rack, 9, off) == "This port is part of a link aggregation group." + rest && wrong(edited(rack, 10, [](Port& p, Device&) { p.bundle = 9; }), rack, 10, off) == "This port is part of a link aggregation group." + rest);
+  CHECK(barred(n, {Change::SetPort, rack, 99}) == "The port is no longer listed." && barred(n, {Change::SetPort, "gone", 1}) == "The device is no longer listed." && barred(edited(rack, 9, [](Port&, Device& d) { d.state = 0; }), portIn(n, rack, 9, title)) == "The device is offline." && invalid(n, {Change::SetPort, rack, 9}) == "Unknown change.");
+  // The ports that this PC and the console are connected through: with the console on the gateway, and with it on a computer behind the same switch.
+  auto notes = [&](const Net& x) { return fc::join(effects(x, portIn(x, rack, 10, off)), " "); };
+  x = n, x.here = {macNamed(x, "ATLAS")};
+  const std::string mine = "This PC reaches the console through this port, and could lose it." + rest, its = "The console is connected through this port." + rest, unsure = " Linkglass can't tell whether it is connected through this port.";
+  CHECK(wrong(x, core, 7, off) == mine && wrong(x, core, 7, [](PortSetup& y) { y.speed = 1000; }) == mine && wrong(x, core, 7, title).empty() && wrong(x, core, 5, off).empty() && wrong(x, gate, 11, off) == mine && notes(x) == "Nothing is connected to this port right now.");
+  // Neither needs what is further up, but the gateway does: it could never be told to switch that port on again.
+  x.consoleAt = {"192.168.1.10"};
+  CHECK(wrong(x, core, 7, off) == mine && wrong(x, core, 5, off) == its && wrong(x, gate, 11, off) == its && wrong(x, core, 6, off).empty() && notes(x) == "Nothing is connected to this port right now.");
+  for (Client& q : x.clients) if (q.mac == x.here[0]) q.networkId = "net-things";
+  CHECK(wrong(x, core, 7, off) == mine && wrong(x, core, 5, off) == its && wrong(x, gate, 11, off) == its && wrong(x, core, 6, off).empty());
+  // The console is protected without a known PC too, and where it runs on this one.
+  x.here.clear();
+  CHECK(wrong(x, core, 7, off).empty() && wrong(x, core, 5, off) == its && wrong(x, gate, 11, off) == its && notes(x).ends_with(" This PC isn't among the clients of the console." + unsure));
+  x = n, x.here = {macNamed(x, "ATLAS")}, x.way = {"127.0.0.1", "127.0.0.1", ""}, x.consoleAt = {"127.0.0.1"}, x.consoleCode = "";
+  CHECK(wrong(x, core, 7, off) == its && wrong(x, gate, 11, off) == its && wrong(x, core, 5, off).empty() && fc::join(effects(x, {Change::Restart, core}), " ").ends_with(" The console runs on this PC, so it loses its connection to the other devices too."));
+  // With two adapters connected, only one of them is on the way. Which one is known as soon as the console has answered.
+  x = n, x.here = {macNamed(x, "ATLAS"), macNamed(x, "STUDIO")};
+  CHECK(wrong(x, core, 7, off) == mine && wrong(x, rack, 7, off) == mine && wrong(x, core, 2, off) == mine);
+  x.way = {"192.168.1.12", "192.168.1.1", macNamed(x, "STUDIO")};
+  CHECK(wrong(x, core, 7, off).empty() && wrong(x, rack, 7, off) == mine && wrong(x, core, 2, off) == mine && wrong(x, rack, 2, off).empty());
+  // UniFi's own devices aren't among the clients. A console that is one is among the devices, or seen at a port, and otherwise it could be anywhere.
+  x = n, x.here = {macNamed(x, "ATLAS")}, x.consoleAt = {"console.example", "192.168.1.250"}, x.consoleCode = "UCKP";
+  CHECK(wrong(x, rack, 18, off).empty() && notes(x).ends_with(" The console isn't among the clients." + unsure) && !in(fc::join(effects(x, {Change::Restart, rack}), " "), "console"));
+  Net y2 = x;
+  y2.here.clear();
+  CHECK(notes(y2).ends_with(" Neither this PC nor the console is among the clients. Linkglass can't tell whether they are connected through this port."));
+  y2 = x;
+  for (Device& d : y2.devices)
+    for (Port& p : d.ports)
+      if ((d.mac == rack && p.idx == 18) || (d.mac == shop && p.idx == 9)) p.up = p.seenNow = true, p.seenIp = "192.168.1.250";  // the other switch sees it behind its uplink
+  CHECK(wrong(y2, rack, 18, off) == its && wrong(y2, core, 2, off) == its && wrong(y2, gate, 11, off) == its && wrong(y2, core, 28, off).empty() && wrong(y2, rack, 17, off).empty() && notes(y2) == "Nothing is connected to this port right now.");
+  const std::string too_ = " The console is connected through it, so Linkglass can lose its connection too.";
+  auto also = [&](const Net& n, const Change& c) { return fc::join(effects(n, c), " ").ends_with(too_); };
+  CHECK(also(y2, {Change::Restart, rack}) && also(y2, {Change::Restart, core}) && !also(y2, {Change::Restart, shop}) && also(y2, {Change::PowerCycle, rack, 18}) && !also(y2, {Change::PowerCycle, rack, 17}) && also(y2, installing(*y2.device(core), true)));
+  y2 = x;
+  y2.devices.push_back(*x.device(kitchen));
+  y2.devices.back().mac = "02:00:5e:10:00:77", y2.devices.back().ip = "192.168.1.250", y2.devices.back().upMac = core, y2.devices.back().upPort = 9;
+  y2.index();
+  CHECK(wrong(y2, core, 9, off) == its && wrong(y2, gate, 11, off) == its && wrong(y2, core, 6, off).empty() && !in(notes(y2), "tell whether"));
+  y2 = x, y2.way = {"192.168.1.11", "198.51.100.7", ""};  // it is out on the internet
+  CHECK(!in(notes(y2), "tell whether") && wrong(y2, core, 7, off) == mine && wrong(y2, gate, 11, off) == mine);
+  // A port without a name is called "Port 7". Sent as a name, it would look as if nothing had come of it.
+  CHECK(portName("Port 7", "").empty() && portName(" sfp+ 2 ", "NAS").empty() && portName("  NAS ", "NAS ") == "NAS " && portName(" Attic ", "NAS") == "Attic" && portName("Port of call", "") == "Port of call" && portName("", "NAS").empty() && read::givenName("NAS") && !read::givenName(""));
+
+  // ---- radios again: what they can't do, and what the question says
+  auto bad = [&](const Net& n, const std::string& mac, Band band, const Radios& how) { return invalid(n, radioIn(n, mac, band, how)); };
+  CHECK(channelsIn(Band::G5, 40, 80) == std::vector<int>({36, 40, 44, 48}) && channelsIn(Band::G5, 157, 40) == std::vector<int>({157, 161}) && channelsIn(Band::G5, 116, 160) == std::vector<int>({100, 104, 108, 112, 116, 120, 124, 128}) && channelsIn(Band::G6, 21, 80) == std::vector<int>({17, 21, 25, 29}) && channelsIn(Band::G2, 6, 40) == std::vector<int>{6});
+  CHECK(radarWait(52, 80) == std::string("a minute") && radarWait(108, 40) == std::string("a minute") && radarWait(116, 40) == std::string("up to ten minutes") && radarWait(124, 20) == std::string("up to ten minutes") && signalText(-75) == "\xE2\x88\x92" "75\xC2\xA0" "dBm" && lockName(Wlan::Wpa23) == std::string("WPA2/WPA3"));
+  const Radio five = *radioOf(*n.device(loft), Band::G5), two = *radioOf(*n.device(loft), Band::G2);
+  CHECK(channelsFor(n, five, 160) == std::vector<int>({36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128}) && channelsFor(n, two, 20).size() == 11 && channelsFor(n, two, 80).empty());
+  {
+    Radio plain = five;  // one that can't listen for radar
+    plain.radar = false;
+    CHECK(channelsFor(n, plain, 80) == std::vector<int>({36, 40, 44, 48, 149, 153, 157, 161}) && channelsFor(n, plain, 160).empty());
+    Net y = n;  // how much a wide channel is in use is what its busiest part is
+    y.scans = {{loft, Band::G5, 1, {}}};
+    y.scans[0].channels = {{36, 20, 10}, {40, 20, 35}, {36, 80, 90}, {44, 20, 5}};
+    CHECK(usedAt(y, loft, Band::G5, 36, 40) == 35 && usedAt(y, loft, Band::G5, 44, 20) == 5 && usedAt(y, loft, Band::G5, 48, 20) == 90 && usedAt(y, loft, Band::G5, 149, 20) == -1 && usedAt(y, hall, Band::G5, 36, 20) == -1);
+  }
+  const Radios widest = [](RadioSetup& y) { y.width = 160, y.channel = 0; };
+  CHECK(bad(n, loft, Band::G5, widest).empty() && bad(n, kitchen, Band::G5, widest) == "Select a channel width." && bad(n, loft, Band::G2, widest) == "Select a channel width." && bad(n, loft, Band::G5, [](RadioSetup& y) { y.width = 30; }) == "Select a channel width.");
+  CHECK(bad(n, loft, Band::G5, [](RadioSetup& y) { y.width = 160, y.channel = 149; }) == "Channel 149 can't be used with 160 MHz." && bad(n, loft, Band::G2, [](RadioSetup& y) { y.channel = 13; }) == "Channel 13 can't be used with 20 MHz." && bad(n, loft, Band::G2, [](RadioSetup& y) { y.channel = 3, y.width = 40; }).empty());
+  CHECK(bad(n, loft, Band::G5, [](RadioSetup& y) { y.power = "huge"; }) == "Select the transmit power." && bad(n, loft, Band::G5, [](RadioSetup& y) { y.dbm = 5; }) == "Enter a power from 6 to 26 dBm." && bad(n, loft, Band::G5, [](RadioSetup& y) { y.dbm = 27; }) == "Enter a power from 6 to 26 dBm." && bad(n, loft, Band::G5, [](RadioSetup& y) { y.power = "low", y.dbm = 0; }).empty());
+  for (const int floor : {-66, -91, 75}) CHECK(bad(n, loft, Band::G2, [&](RadioSetup& y) { y.floor = floor; }) == "Enter a signal from \xE2\x88\x92" "90 to \xE2\x88\x92" "67\xC2\xA0" "dBm.");
+  auto atRadio = [&](const std::function<void(Radio&, Device&, Net&)>& how) {
+    Net y = n;
+    for (Device& d : y.devices)
+      for (Radio& q : d.radios)
+        if (d.mac == loft && q.band == Band::G5) d.state = 1, how(q, d, y);
+    y.index();
+    return y;
+  };
+  auto stays = [&](const std::function<void(Radio&, Device&, Net&)>& how) { const Net y = atRadio(how); return barred(y, radioIn(y, loft, Band::G5, widest)); };
+  CHECK(stays([](Radio&, Device&, Net&) {}).empty() && stays([](Radio& q, Device&, Net&) { q.powerMode = "disabled"; }) == "This radio is switched off. Switch it on in UniFi first." && stays([](Radio&, Device& d, Net&) { d.upWired = false; }) == "This access point has a wireless uplink, which the change would interrupt. Do this in UniFi.");
+  CHECK(stays([&](Radio&, Device&, Net& y) { y.scanning.push_back({loft, true}); }) == "This access point is scanning. Wait until it is done." && stays([](Radio&, Device& d, Net&) { d.state = 5; }) == "This device is applying other settings right now. Try again in a minute." && stays([](Radio&, Device& d, Net&) { d.state = 0; }) == "The device is offline.");
+  CHECK(stays([&](Radio&, Device&, Net& y) { for (Device& d : y.devices) if (d.mac == hall) d.upMac = loft, d.upWired = false, d.state = 4; }) == "Hallway is connected through this access point and is being updated. Wait until it is done.");
+  x = atRadio([](Radio& q, Device&, Net&) { q.least = q.most = 0; });
+  CHECK(bad(x, loft, Band::G5, [](RadioSetup& y) { y.dbm = 20; }) == "This radio doesn't say which power it can use.");
+  x = n, x.allowed.channels.erase({Band::G5, 160});
+  CHECK(bad(x, loft, Band::G5, widest) == "This width isn't allowed on this band.");
+  x.fetched.erase("allowed");
+  CHECK(bad(x, loft, Band::G5, widest) == "Loading the allowed channels." && bad(x, loft, Band::G5, [](RadioSetup& y) { y.floor = -80; }).empty());
+  x.missing["allowed"] = "404";
+  CHECK(bad(x, loft, Band::G5, widest) == "This console doesn't say which channels are allowed.");
+  auto tells = [&](const Net& n, const std::string& mac, Band band, const Radios& how) { return fc::join(effects(n, radioIn(n, mac, band, how)), " "); };
+  x = atRadio([&](Radio& q, Device&, Net& y) {
+    q.setChannel = 36, q.setWidth = 80, y.tuning.on = false;
+    int on = 0;
+    for (Client& k : y.clients)
+      if (k.online && !k.wired) k.at = on < 5 ? loft : hall, k.band = Band::G5, k.signal = -60 - 5 * on, on++;
+  });
+  CHECK(tells(x, loft, Band::G5, [](RadioSetup& y) { y.channel = 40; }) == "The radio restarts. 5 clients are disconnected for up to a minute, or move to another access point or band." && tells(x, loft, Band::G2, [](RadioSetup& y) { y.width = 40; }) == "The radio restarts. No clients are connected to it. At 40 MHz, a 2.4 GHz network takes up most of the band and gets in the way of others nearby.");
+  const std::string weak = tells(x, loft, Band::G5, [](RadioSetup& y) { y.floor = -67; });
+  CHECK(in(weak, "Right now that is ") && weak.ends_with(" more.") == false && tells(x, loft, Band::G5, [](RadioSetup& y) { y.floor = -81; }).ends_with("Right now that is nobody."));
+  const std::string listens = " Radar has priority on this channel. The radio listens for a minute before it starts, and leaves the channel if it detects radar.";
+  CHECK(tells(x, loft, Band::G5, [](RadioSetup& y) { y.channel = 52; }) == "The radio restarts. 5 clients are disconnected for up to two minutes, or move to another access point or band." + listens && tells(x, loft, Band::G5, same).empty());
+  CHECK(in(tells(x, loft, Band::G5, [](RadioSetup& y) { y.channel = 116; }), "disconnected for up to ten minutes, or move") && radioOff(x, radioIn(x, loft, Band::G5, [](RadioSetup& y) { y.channel = 40; })) == std::string("up to a minute") && radioOff(x, radioIn(x, loft, Band::G2, [](RadioSetup& y) { y.channel = 6; })) == std::string("up to a minute"));
+  // It listens again after any other change too, on a channel that it has chosen itself as well.
+  const Radios quieter = [](RadioSetup& y) { y.power = "low"; };
+  for (Device& d : x.devices)
+    for (Radio& q : d.radios)
+      if (d.mac == loft && q.band == Band::G5) q.setChannel = 0, q.channel = 60;
+  CHECK(tells(x, loft, Band::G5, quieter).ends_with(listens) && !in(tells(x, loft, Band::G5, [](RadioSetup& y) { y.width = 40; }), "Radar"));
+  for (Device& d : x.devices)
+    for (Radio& q : d.radios)
+      if (d.mac == loft && q.band == Band::G5) q.setChannel = q.channel = 52;
+  CHECK(tells(x, loft, Band::G5, quieter).ends_with(listens) && !in(tells(x, loft, Band::G5, [](RadioSetup& y) { y.channel = 36; }), "Radar"));
+  // A width that the console lists no channels for, because it is new to one of the two. It can stay, and the access point can choose.
+  x = atRadio([](Radio& q, Device&, Net&) { q.setWidth = q.widest = 240, q.setChannel = 100; });
+  const Radios next = [](RadioSetup& y) { y.channel = 104; };
+  CHECK(bad(x, loft, Band::G5, next) == "The console doesn't list the channels for 240 MHz. Set the channel in UniFi." && bad(x, loft, Band::G5, [](RadioSetup& y) { y.channel = 0; }).empty() && bad(x, loft, Band::G5, quieter).empty());
+  const fc::JsonDoc more(R"([{"channels_na":[36,100],"channels_na_240":[100,104]}])");
+  read::allowed(more.root(), x);
+  CHECK(bad(x, loft, Band::G5, next).empty() && bad(x, loft, Band::G5, [](RadioSetup& y) { y.channel = 36; }) == "Channel 36 can't be used with 240 MHz.");
+  // Back to how it was, with a console that writes its numbers as texts. And something else becomes different with it.
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(loft).state == 1 && std::chrono::steady_clock::now() > tuned + std::chrono::seconds(12); }, 30));
+  answer("stat/device/", "\"channel\":11", "\"channel\":\"11\""), replies(200, "{}");
+  CHECK(b.direct(*live.net(), radio(loft, Band::G2, [](RadioSetup& y) { y.channel = 6; })).how == Outcome::Done && in(b.sent()[0], "\"channel\":\"6\"") && in(b.sent()[0], "\"channel\":\"auto\""));
+  b.twist(nullptr), b.meddle(nullptr);
+  answer("stat/device/", "\"antenna_gain\":4", "\"antenna_gain\":3", true);
+  const Change back5 = radio(loft, Band::G5, [](RadioSetup& y) { y = {44, 80, "auto", 0, 0}; });
+  r = b.run(back5);
+  CHECK(r.phase == Changing::Done && r.text == "The settings of other radios changed too: 2.4 GHz. Check them in UniFi." && b.only(R + "dev-5 " + air2("\"channel\":11," + as2) + air5(R"("ht":"80",)" + rest5 + R"(,"channel":44,"tx_power_mode":"auto","min_rssi_enabled":false)")) && b.said("Loft, 5 GHz: channel, transmit power and minimum RSSI changed"));
+  b.twist(nullptr);
+  x = atRadio([](Radio&, Device&, Net&) {});
+  CHECK(b.direct(x, radioIn(x, loft, Band::G5, [](RadioSetup& y) { y = {44, 80, "auto", 0, 0}; })).how == Outcome::Already && b.sent().empty());
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(loft).state == 5; }) && fails(n, radioIn(n, loft, Band::G5, widest), "This device is applying other settings right now. Try again in a minute."));
+
+  // ---- Wi-Fi networks. A password goes out once, and is nowhere to be found afterwards.
+  auto typed = [](std::string x) { return std::make_shared<Secret>(x); };
+  const std::string W = "PUT " + A + "rest/wlanconf/", too = " Applying this can interrupt the other Wi-Fi networks for a few seconds too.";
+  auto key = typed("a brand new one");
+  auto change = [&](const char* id) { return wifi(id, [&](WifiSetup& y) { y.password = key; }); };
+  c = change("wlan-1");
+  CHECK(!untouched(c) && untouched(wifi("wlan-1", same)) && question(*live.net(), c) == "Settings of Rivera Things" && verb(*live.net(), c) == "Apply" && b.can(c).empty() && b.wrong(c).empty());
+  CHECK(fc::startsWith(b.tells(c), "Every client is disconnected until it is given the new password, also those that can only be reached over this network. ") && b.tells(c).ends_with(" connected now." + too) && cutsOff(*live.net(), c, macNamed(*live.net(), "Robot vacuum")) && !cutsOff(*live.net(), c, macNamed(*live.net(), "Ava's iPad")));
+  CHECK(b.done(c, W + R"(wlan-1 {"x_passphrase":"a brand new one"})", "Wi-Fi network Rivera Things: password changed") && key->text().empty() && in(s.house->get(A + "rest/wlanconf", 0).body, "\"x_passphrase\":\"a brand new one\""));
+  key = typed("a brand new one");  // that is what it has now
+  r = b.run(change("wlan-1"));
+  CHECK(r.phase == Changing::Done && b.sent().empty() && key->text().empty());
+  // Only the console knows whether a password is the new one, also when its answer got lost.
+  b.lose(true), key = typed("another new one");
+  r = b.run(change("wlan-1"));
+  CHECK(r.phase == Changing::Done && r.text.empty() && b.sent().size() == 1 && key->text().empty());
+  b.lose(false);
+  for (const auto& [status, body, how] : says) {
+    replies(status, body), key = typed("never arrives");
+    r = b.run(change("wlan-1"));
+    CHECK(r.phase == Changing::Unsure && r.text == std::string(how) + " still has the previous password." && b.sent().size() == 1 && key->text().empty() && b.lastNote().first == "Wi-Fi network Rivera Things: password changed via Linkglass (not confirmed by the console)");
+  }
+  b.twist([&s](const std::string& at, fc::HttpReply& y) { if (!s.sent.empty() && has(at, "rest/wlanconf")) y.status = 500, y.body.clear(); return true; });
+  replies(0, ""), key = typed("nobody knows");
+  Outcome o = b.direct(*live.net(), change("wlan-1"));
+  CHECK(o.how == Outcome::Unsure && o.looked && o.text == "The console didn't confirm the change. Check whether it was applied before trying again." && key->text().empty());
+  b.meddle(nullptr), key = typed("nobody knows");
+  CHECK(works(*live.net(), change("wlan-1"), "The change was accepted, but the other settings of this network couldn't be compared.") && key->text().empty());
+  // A console that keeps the password to itself. Then there is no telling, and it isn't the previous one either.
+  b.twist([&s](const std::string& at, fc::HttpReply& y) { if (!s.sent.empty() && has(at, "rest/wlanconf")) y.body = replaced(y.body, "\"x_passphrase\"", "\"x_hidden\""); return true; });
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return true; }));
+  key = typed("nobody can see");
+  o = b.direct(*live.net(), change("wlan-1"));
+  CHECK(o.how == Outcome::Unsure && o.looked && o.text == "The console accepted the change, but Linkglass couldn't check the new password. Look it up in UniFi." && key->text().empty());
+  b.lose(true), key = typed("nobody can see it");
+  o = b.direct(*live.net(), change("wlan-1"));
+  CHECK(o.how == Outcome::Unsure && o.looked && o.text == "The console didn't confirm the change, and Linkglass couldn't check the new password. Look it up in UniFi." && key->text().empty());
+  b.lose(false), b.twist(nullptr);
+  replies(400, R"({"meta":{"rc":"error","msg":"api.err.InvalidPassphrase"},"data":[]})"), key = typed("not good enough");
+  r = b.run(change("wlan-1"));
+  CHECK(r.phase == Changing::Failed && r.text == "The console rejected the change (error 400): api.err.InvalidPassphrase." && key->text().empty());
+  b.meddle(nullptr);
+  {
+    const auto log = live.log();
+    for (const char* word : {"brand new", "another new", "never arrives", "nobody knows", "nobody can", "good enough"}) CHECK(std::none_of(log->begin(), log->end(), [&](const Happening& h) { return has(h.text, word); }));
+  }
+  // The kinds of protection. The console reads the four settings about WPA3 together.
+  auto locked = [&](const char* id, Wlan::Lock lock) { return wifi(id, [&](WifiSetup& y) { y.lock = lock; }); };
+  const std::string moment = "All clients are disconnected for a moment. Some may ask for the password again. ";
+  CHECK(in(b.tells(locked("wlan-0", Wlan::Wpa3)), "Only clients with WPA3 can connect. Older devices, and many smart home devices and printers, can't. " + moment) && in(b.tells(locked("wlan-1", Wlan::Wpa23)), "Clients with WPA3 use it, all others WPA2. A few older devices can't connect to a network that offers both. " + moment) && in(b.tells(locked("wlan-0", Wlan::Wpa2)), "Clients use WPA2, also those that could do WPA3. " + moment));
+  CHECK(b.done(locked("wlan-0", Wlan::Wpa3), W + R"(wlan-0 {"security":"wpapsk","wpa_mode":"wpa2","wpa_enc":"ccmp","wpa3_support":true,"wpa3_transition":false,"wpa3_fast_roaming":false,"wpa3_enhanced_192":false,"pmf_mode":"required"})", "Wi-Fi network Rivera: security set to WPA3") && live.net()->wlan("wlan-0")->lock == Wlan::Wpa3);
+  CHECK(b.done(locked("wlan-0", Wlan::Wpa2), W + R"(wlan-0 {"security":"wpapsk","wpa_mode":"wpa2","wpa_enc":"ccmp","wpa3_support":false,"wpa3_transition":false,"wpa3_fast_roaming":false,"wpa3_enhanced_192":false,"pmf_mode":"optional"})", "Wi-Fi network Rivera: security set to WPA2") && live.net()->wlan("wlan-0")->lock == Wlan::Wpa2);
+  CHECK(b.done(locked("wlan-0", Wlan::Wpa23), W + R"(wlan-0 {"security":"wpapsk","wpa_mode":"wpa2","wpa_enc":"ccmp","wpa3_support":true,"wpa3_transition":true,"wpa3_fast_roaming":false,"wpa3_enhanced_192":false,"pmf_mode":"optional"})", "Wi-Fi network Rivera: security set to WPA2/WPA3") && live.net()->wlan("wlan-0")->lock == Wlan::Wpa23);
+  // An open one gets a password, and its schedule goes. One that goes past midnight is two for the console.
+  key = typed("welcome, guests");
+  c = wifi("wlan-2", [&](WifiSetup& y) { y.lock = Wlan::Wpa2, y.password = key, y.off.clear(); });
+  CHECK(b.wrong(locked("wlan-2", Wlan::Wpa2)) == "Enter a password." && b.tells(c) == "Clients need the password from now on. No clients are connected now. The access points broadcast the network at all times." + too);
+  CHECK(b.done(c, W + R"(wlan-2 {"security":"wpapsk","wpa_mode":"wpa2","wpa_enc":"ccmp","wpa3_support":false,"wpa3_transition":false,"wpa3_fast_roaming":false,"wpa3_enhanced_192":false,"x_passphrase":"welcome, guests","schedule_enabled":false,"schedule_with_duration":[]})", "Wi-Fi network Rivera Guest: security, password and schedule changed") && live.net()->wlan("wlan-2")->off.empty() && !live.net()->wlan("wlan-2")->open);
+  const std::vector<Hours> nights = {{31, 1320, 360}, {96, 0, 0}};
+  c = wifi("wlan-2", [&](WifiSetup& y) { y.off = nights; });
+  CHECK(b.tells(c) == "The access points switch the network off at these times: Monday to Friday, 22:00\xE2\x80\x93" "06:00; Saturday and Sunday. Its clients are disconnected then." + too);
+  CHECK(b.done(c, W + R"(wlan-2 {"schedule_enabled":true,"schedule_with_duration":[{"start_days_of_week":["tue","wed","thu","fri"],"start_hour":0,"start_minute":0,"duration_minutes":360},{"start_days_of_week":["sat","sun"],"start_hour":0,"start_minute":0,"duration_minutes":1440},{"start_days_of_week":["mon","tue","wed","thu","fri"],"start_hour":22,"start_minute":0,"duration_minutes":120}]})", "Wi-Fi network Rivera Guest: schedule changed") && sameTimes(live.net()->wlan("wlan-2")->off, nights) && !live.net()->wlan("wlan-2")->oddTimes);
+  CHECK(b.done(wifi("wlan-2", [](WifiSetup& y) { y.off = {{127, 60, 360}}; }), W + R"(wlan-2 {"schedule_enabled":true,"schedule_with_duration":[{"start_days_of_week":["mon","tue","wed","thu","fri","sat","sun"],"start_hour":1,"start_minute":0,"duration_minutes":300}]})", "Wi-Fi network Rivera Guest: schedule changed"));
+  // Somebody else was quicker, or something else changes with it.
+  const Net w = *live.net();
+  const Change nightly = wifiIn(w, "wlan-1", [](WifiSetup& y) { y.off = {{127, 0, 300}}; });
+  answer("rest/wlanconf", "\"name\":\"Rivera Things\"", "\"name\":\"Other\"");
+  CHECK(fails(w, nightly, "The Wi-Fi network has been renamed on the console in the meantime. Check it and try again."));
+  answer("rest/wlanconf", "\"_id\":\"wlan-1\"", "\"_id\":\"wlan-9\"");
+  CHECK(fails(w, nightly, "The Wi-Fi network is no longer on the console."));
+  answer("rest/wlanconf", "\"security\":\"wpapsk\"", "\"security\":\"wpaeap\"");
+  CHECK(fails(w, nightly, "The Wi-Fi network has been changed on the console in the meantime. Check it and try again."));
+  answer("rest/wlanconf", "\"fast_roaming_enabled\":false", "\"fast_roaming_enabled\":true", true);
+  CHECK(works(w, nightly, "Other settings of this network changed too: fast_roaming_enabled.") && b.only(W + R"(wlan-1 {"schedule_enabled":true,"schedule_with_duration":[{"start_days_of_week":["mon","tue","wed","thu","fri","sat","sun"],"start_hour":0,"start_minute":0,"duration_minutes":300}]})"));
+  b.twist(nullptr);
+  CHECK(b.direct(w, nightly).how == Outcome::Already && b.sent().empty() && fails(w, wifiIn(w, "wlan-1", [](WifiSetup& y) { y.off = {{127, 60, 300}}; }), "The Wi-Fi network has been changed on the console in the meantime. Check it and try again."));
+  // A schedule that was turned round once and is off now would do the same to a new one.
+  answer("rest/wlanconf", "\"_id\":\"wlan-0\"", "\"schedule_reversed\":true,\"_id\":\"wlan-0\"");
+  const Change early = wifiIn(w, "wlan-0", [](WifiSetup& y) { y.off = {{127, 0, 300}}; });
+  CHECK(works(w, early, "") && b.only(W + R"(wlan-0 {"schedule_enabled":true,"schedule_with_duration":[{"start_days_of_week":["mon","tue","wed","thu","fri","sat","sun"],"start_hour":0,"start_minute":0,"duration_minutes":300}],"schedule_reversed":false})"));
+  b.twist(nullptr);
+  const auto surfer = std::find_if(w.clients.begin(), w.clients.end(), [](const Client& q) { return q.online && !q.wired && q.ssid == "Rivera"; });
+  CHECK(surfer != w.clients.end() && cutsOff(w, early, surfer->mac) && !cutsOff(w, wifiIn(w, "wlan-0", same), surfer->mac) && !cutsOff(w, early, macNamed(w, "Robot vacuum")) && !cutsOff(w, early, macNamed(w, "VAULT")));
+  // What can't be set.
+  auto never = [&](const std::function<void(Wlan&)>& is, const Wifis& how) {
+    Net y = w;
+    for (Wlan& q : y.wlans)
+      if (q.id == "wlan-0") is(q);
+    return invalid(y, wifiIn(y, "wlan-0", how));
+  };
+  auto as = [](Wlan&) {};
+  const Wifis three = [](WifiSetup& y) { y.lock = Wlan::Wpa3; }, twoOnly = [](WifiSetup& y) { y.lock = Wlan::Wpa2; }, fresh = [&](WifiSetup& y) { y.password = typed("12345678"); };
+  CHECK(never(as, three).empty() && never(as, fresh).empty() && never([](Wlan& q) { q.lock = Wlan::Enterprise; }, fresh) == "Clients of this network sign in at a RADIUS server. Change its security in UniFi." && never([](Wlan& q) { q.keys = true; }, three) == "This network has several passwords. Change them in UniFi." && never([](Wlan& q) { q.lock = Wlan::Other; }, three) == "Linkglass doesn't know the security of this network. Change it in UniFi.");
+  CHECK(never([](Wlan& q) { q.simple = true; }, three) == "Enhanced IoT connectivity doesn't work with WPA3. Turn it off in UniFi first." && never([](Wlan& q) { q.bands.push_back(Band::G6); }, twoOnly) == "6 GHz needs WPA3." && never([](Wlan& q) { q.mlo = true; }, twoOnly) == "Multi-Link Operation needs WPA3." && never(as, [](WifiSetup& y) { y.lock = Wlan::Open; }) == "Select the security of this network.");
+  auto password = [&](const std::string& p) { return never(as, [&](WifiSetup& y) { y.password = typed(p); }); };
+  CHECK(password("1234567") == "A password has 8 to 63 characters." && password(std::string(64, 'x')) == "A password has 8 to 63 characters." && password(std::string(63, 'x')).empty() && password("p\xC3\xA4sswords") == "A password can have letters without accents, digits, spaces and common symbols." && password("tab\there") == "A password can have letters without accents, digits, spaces and common symbols.");
+  CHECK(never([](Wlan& q) { q.lock = Wlan::Open; }, fresh) == "An open network has no password." && never(as, [](WifiSetup& y) { y.off = {{0, 60, 120}}; }) == "Select at least one day." && never(as, [](WifiSetup& y) { y.off = {Hours{}}; }) == "This would switch the network off for good. Disable it instead." && never(as, [](WifiSetup& y) { y.off = {{31, 0, 0}, {96, 0, 0}}; }) == "This would switch the network off for good. Disable it instead.");
+  CHECK(never([](Wlan& q) { q.oddTimes = true; }, [](WifiSetup& y) { y.off = {{1, 60, 120}}; }) == "This network has a schedule that can only be changed in UniFi." && barred(w, {Change::SetWifi, "gone"}) == "The Wi-Fi network is no longer listed.");
+  x = w;
+  for (Wlan& q : x.wlans) q.oddTimes = q.keys = true;
+  CHECK(barred(x, wifiIn(x, "wlan-0", three)) == "The settings of this network can only be changed in UniFi.");
+  x = w;
+  for (Wlan& q : x.wlans) q.strong3 = q.fast3 = true, q.lock = Wlan::Wpa3;
+  CHECK(in(fc::join(effects(x, wifiIn(x, "wlan-0", twoOnly)), " "), "192-bit encryption needs WPA3 alone and is turned off. Fast roaming with WPA3 is turned off."));
+
+  // ---- back to the firmware
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(kitchen).state == 1 && !dev(kitchen).updating(); }, 60) && dev(kitchen).version == "8.0.41" && dev(kitchen).lastVersion == "8.0.33.17904" && logged("Kitchen was updated to 8.0.41", 0) && !logged("Kitchen: 8.0.41 wasn't installed. It still runs 8.0.33", 1));
+  CHECK(b.can(update) == "The console has no update for this device." && b.direct(first, update).how == Outcome::Already && b.sent().empty() && b.can({Change::Restart, shop}).empty());
+  const Change revert = installing(dev(hall), true);
+  CHECK(revert.text == "8.0.28.17711" && b.can(revert).empty() && question(*live.net(), revert) == "Revert Hallway to 8.0.28?" && verb(*live.net(), revert) == "Revert");
+  CHECK(fc::startsWith(b.tells(revert), "Installs the firmware it had before and restarts. This usually takes 3 minutes. ") && b.tells(revert).ends_with("Settings that the older firmware doesn't know have no effect. The console offers 8.0.33 again afterwards. Don't disconnect it from power until it is back online."));
+  const std::string from = "https://fw-download.ubnt.com/data/example/UALR6v2-8.0.28.17711.bin";
+  for (const char* url : {"http://fw-download.ubnt.com/x.bin", "https://fw-download.ubnt.com.example.net/x.bin", "https://example.net/fw-download.ubnt.com/x.bin", "https://example.net#.ui.com/x.bin", "https://a@fw-download.ubnt.com/x.bin", "https://fw-download.ubnt.com:8443/x.bin", "https://notubnt.com/x.bin", "https://fw-download.ubnt.com", "https://example.net\\\\.ui.com/x", ""}) {
+    answer("fw-revert-options", from, url);
+    CHECK(fails(*live.net(), revert, "The console names an address for this firmware that isn't one of Ubiquiti's."));
+  }
+  answer("fw-revert-options", "8.0.28.17711", "8.0.27.1");
+  CHECK(fails(*live.net(), revert, "The console offers another version now. Check it and try again."));
+  b.twist([](const std::string& at, fc::HttpReply& y) { if (has(at, "fw-revert-options")) y.status = 404; return true; });
+  CHECK(fails(*live.net(), revert, "The console no longer has the previous firmware of this device."));
+  b.twist(nullptr);
+  CHECK(b.done(revert, "POST " + A + R"(cmd/devmgr {"cmd":"upgrade-external","mac":"02:00:5e:10:00:05","url":)" + "\"" + from + "\"}", "Hallway: revert to 8.0.28 started"));
+  // The console says nothing, or yes, and nothing comes of it. It could still begin, so its power stays on for a while. The log says so when it should have been done long ago.
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(loft).state == 1; }, 20));
+  answer("stat/device", "\"upgrade_duration\":180", "\"upgrade_duration\":1"), replies(0, "");
+  Live::settling = 0.2;
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(loft).updateTakes == 1; }));
+  const Change back = installing(dev(loft), true);
+  const std::string soon = "This device is about to be updated. Wait until it is done.";
+  r = b.run(back);
+  CHECK(r.phase == Changing::Unsure && r.text == "The console didn't confirm the change. Check whether it was applied before trying again.");
+  CHECK(waitFor([&] { return dev(loft).awaiting(); }) && stateName(dev(loft)) == "Update Pending" && b.can(back) == soon && b.can({Change::Restart, loft}) == soon && b.can(port(rack, 24, title)) == "Loft is connected through this port and is about to be updated. Wait until it is done.");
+  Net calm = *live.net();
+  for (Device& d : calm.devices)
+    if (d.mac == hall) d.state = 1, d.flashing = 0;  // that one is still at it
+  CHECK(barred(calm, installing(*calm.device(core), true)) == "Loft is about to be updated, and is connected through this device. Wait until it is done.");
+  Live::starting = 0;
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return !dev(loft).updating(); }) && b.can(back).empty());
+  replies(200, "{}"), r = b.run(back);
+  CHECK(r.phase == Changing::Unsure && r.text == "The console accepted the command, but the device hasn't started to update." && b.lastNote().first == "Loft: revert to 8.0.28 started via Linkglass (not confirmed by the console)");
+  Live::installing = 1;
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return logged("Loft: 8.0.28 wasn't installed. It still runs 8.0.33", 1); }, 10));
+  b.twist(nullptr), b.meddle(nullptr), Live::settling = 5, Live::installing = 900, Live::starting = 300;
+  CHECK(waitFor([&] { live.refresh(); Sleep(200); return dev(hall).build == "8.0.28.17711" && dev(hall).state == 1; }, 60) && logged("Hallway was reverted to 8.0.28", 0) && dev(hall).nextVersion == "8.0.33.17904" && radioOf(dev(hall), Band::G5)->setChannel == 100);
+  // A setting that isn't known here goes along with the list, and what the radio is capable of doesn't.
+  answer("stat/device", "\"antenna_id\":-1", R"("antenna_id":-1,"backup_channel":44,"radio_identifiers":[{"device_id":17}],"sens_level":-80,"assisted_roaming_rssi":-70,"has_fccdfs":true,"current_antenna_gain":3,"builtin_ant_gain":4,"radio_caps2":7)");
+  Outcome kept = b.direct(*live.net(), radio(kitchen, Band::G2, [](RadioSetup& x) { x.power = "low"; }));
+  CHECK(kept.how == Outcome::Done && b.sent().size() == 1);
+  for (const auto& [part, times] : {std::pair("\"backup_channel\":44", 2), {"\"radio_identifiers\":[{\"device_id\":17}]", 2}, {"sens_level\"", 0}, {"assisted_roaming_rssi", 0}, {"has_", 0}, {"nss", 0}, {"is_11", 0}, {"_txpower", 0}, {"current_", 0}, {"builtin_", 0}, {"radio_caps", 0}}) {
+    int found = 0;
+    for (size_t at = 0; !b.sent().empty() && (at = b.sent()[0].find(part, at)) != std::string::npos; at++) found++;
+    if (found != times) printf("  got: %s %d times\n", part, found);
+    CHECK(found == times);
+  }
+  b.twist(nullptr);
+}
+
+/** What is set for ports, radios and Wi-Fi networks, and for which hours a policy applies, in all the ways a console says it. */
+static void readingSettings() {
+  printf("reading what is set\n");
+  auto take = [](const std::string& json, void (*read)(fc::Json, Net&), Net& n) { const fc::JsonDoc d(json); read(d.root(), n), n.index(); };
+  Net n;
+  take(R"([{"_id":"net-a","name":"Home","vlan_enabled":false},{"_id":"net-b","name":"Things","vlan_enabled":true,"vlan":20}])", read::networks, n);
+  // Ports: what somebody has set counts, and only without that what the table of the ports says.
+  take(R"([{"_id":"dev","mac":"02:00:5E:10:00:03","type":"usw","state":1,"name":"Switch","version":"7.3.112.16104","displayable_version":"7.3.112","upgradable":true,"upgrade_to_firmware":"7.4.1.16850","previous_firmware_version":"7.2.120.15980","previous_firmware_url":"https://example.com/x.bin","upgrade_duration":240,
+    "port_overrides":[{"port_idx":1,"name":"One","forward":"native","native_networkconf_id":"net-b","tagged_vlan_mgmt":"block_all","poe_mode":"off","autoneg":false,"speed":100},
+      {"port_idx":2,"name":"Two","portconf_id":"profile","forward":"all","native_networkconf_id":"net-a","poe_mode":"auto"},
+      {"port_idx":3,"forward":"customize","native_networkconf_id":"net-a","tagged_vlan_mgmt":"custom","excluded_networkconf_ids":["net-b"],"port_security_enabled":true,"port_security_mac_address":["02:00:5e:20:00:01"]},
+      {"port_idx":4,"op_mode":"mirror","forward":"customize","native_networkconf_id":"","tagged_vlan_mgmt":"custom","excluded_networkconf_ids":[]},{"port_idx":5,"forward":"disabled","native_networkconf_id":"","tagged_vlan_mgmt":"block_all","port_security_enabled":true,"port_security_mac_address":[]}],
+    "port_table":[{"port_idx":1,"name":"Port 1","port_poe":true,"poe_mode":"auto","forward":"all","speed_caps":1048618,"enable":true},{"port_idx":2,"name":"Port 2","port_poe":true,"forward":"native","native_networkconf_id":"net-b","tagged_vlan_mgmt":"block_all"},
+      {"port_idx":3,"name":"Old name","forward":"all","speed_caps":1056896},{"port_idx":4,"name":"SFP+ 1"},{"port_idx":5,"name":"Port 5","enable":true,"up":true,"speed":1000},{"port_idx":6,"name":"Printer","enable":true,"port_poe":true},{"port_idx":7,"name":"Port 7","enable":false},{"port_idx":8,"network_name":"wan"},{"name":"No number"}]}])", read::devices, n);
+  const Device d = *n.device("02:00:5e:10:00:03");
+  auto port = [&](int i) { return *d.port(i); };
+  CHECK(d.ports.size() == 8 && port(1).name == "One" && port(1).networkId == "net-b" && port(1).tagged == Port::NoneOf && port(1).poeMode == "off" && port(1).held == 100 && port(1).speeds == std::vector<int>({10, 100, 1000}) && !port(1).untold && port(1).on);
+  CHECK(port(2).name == "Two" && port(2).profile == "profile" && port(2).networkId == "net-b" && port(2).tagged == Port::NoneOf && port(2).poeMode == "auto" && port(2).held == 0 && port(2).speeds.empty());  // a profile has the last word
+  CHECK(port(3).name.empty() && port(3).tagged == Port::Some && port(3).excluded == std::vector<std::string>{"net-b"} && port(3).reserved && port(3).poeMode.empty() && port(3).speeds == std::vector<int>({5000, 25000}));
+  CHECK(port(4).job == "mirror" && !port(4).untold && port(4).networkId.empty() && setupOf(n, port(4)) == PortSetup{.poe = "", .tagged = Port::All} && !port(5).on && !port(5).reserved && setupOf(n, port(5)).networkId.empty());
+  CHECK(port(6).name == "Printer" && port(6).untold && n.network(port(6))->id == "net-a" && port(6).poeMode == "auto" && setupOf(n, port(6)) == PortSetup{.name = "Printer", .poe = "auto", .networkId = "net-a"} && !port(7).on && !n.network(port(7)) && !n.network(port(8)) && !n.network(port(4)));
+  CHECK(d.build == "7.3.112.16104" && d.version == "7.3.112" && d.nextVersion == "7.4.1.16850" && d.lastVersion == "7.2.120.15980" && d.updateTakes == 240 && d.upgradable && !d.updating());
+  CHECK(versionText("8.0.41.18120") == "8.0.41" && versionText("8.0.41") == "8.0.41" && versionText("8.1.0-rc.2") == "8.1.0-rc.2" && versionText("1.2.3.x") == "1.2.3.x" && versionText("").empty());
+  // Radios: numbers can be texts, and a setting that is off has no value.
+  take(R"([{"_id":"ap","mac":"02:00:5e:10:00:05","type":"uap","state":4,"version":"8.0.33.17904","previous_firmware_version":"8.0.28","previous_firmware_url":"https://example.com/x.bin","firmware_revert":{"started":1},"radio_table":[
+      {"name":"wifi0","radio":"ng","channel":"6","ht":"20","tx_power_mode":"custom","tx_power":"14","min_rssi_enabled":true,"min_rssi":"-75","min_txpower":6,"max_txpower":23,"is_11ax":true},
+      {"name":"wifi1","radio":"na","channel":"auto","ht":80,"tx_power_mode":"auto","tx_power":20,"min_rssi_enabled":false,"min_rssi":-80,"max_txpower":26,"has_ht160":true,"has_fccdfs":true,"is_11ac":true},
+      {"name":"wifi2","radio":"6e","channel":37,"ht":"160","has_eht320":true,"is_11be":true},{"name":"wifi3","radio":"??","channel":1}],"radio_table_stats":[{"name":"wifi1","radio":"na","channel":52,"bw":40}]},
+    {"_id":"old","mac":"02:00:5e:10:00:06","type":"uap","state":1,"previous_firmware_version":"1","radio_table":[{"name":"wifi1","radio":"na","channel":36,"ht":"40"},{"name":"wifi2","radio":"6e","ht":"20"},{"name":"wifi0","radio":"ng","ht":"40"}]}])", read::devices, n);
+  const Device ap = *n.device("02:00:5e:10:00:05"), old = *n.device("02:00:5e:10:00:06");
+  const Radio two = *radioOf(ap, Band::G2), five = *radioOf(ap, Band::G5), six = *radioOf(ap, Band::G6);
+  CHECK(ap.radios.size() == 3 && setupOf(two) == RadioSetup{6, 20, "custom", 14, -75} && two.least == 6 && two.most == 23 && two.widest == 40 && !two.radar && setupOf(five) == RadioSetup{0, 80, "auto", 0, 0} && five.channel == 52 && five.width == 40 && five.widest == 160 && five.radar);
+  CHECK(setupOf(six) == RadioSetup{37, 160, "auto", 0, 0} && six.widest == 320 && radioOf(old, Band::G5)->widest == 40 && radioOf(old, Band::G6)->widest == 80 && radioOf(old, Band::G2)->widest == 40 && ap.updating() && ap.lastVersion.empty() && old.lastVersion.empty());
+  // Wi-Fi networks: who gets in, and when they are off.
+  auto wlan = [&](const std::string& fields) { Net x; take("[{\"_id\":\"w\",\"name\":\"W\"," + fields + "}]", read::wlans, x); return x.wlans.at(0); };
+  auto lock = [&](const std::string& fields, Wlan::Lock is, const char* says) { const Wlan w = wlan(fields); return w.lock == is && w.security == says && w.open == (is == Wlan::Open); };
+  CHECK(lock(R"("security":"open")", Wlan::Open, "Open") && lock(R"("security":"wpapsk","wpa_mode":"wpa2")", Wlan::Wpa2, "WPA2") && lock(R"("security":"wpapsk","wpa3_support":true,"wpa3_transition":true)", Wlan::Wpa23, "WPA2/WPA3") && lock(R"("security":"wpapsk","wpa3_support":true,"wpa3_transition":false)", Wlan::Wpa3, "WPA3"));
+  CHECK(lock(R"("security":"wpaeap")", Wlan::Enterprise, "WPA2 Enterprise") && lock(R"("security":"wpaeap","wpa3_support":true)", Wlan::Enterprise, "WPA3 Enterprise") && lock(R"("security":"osen")", Wlan::Other, "Other"));
+  Wlan w = wlan(R"("security":"wpapsk","private_preshared_keys_enabled":true,"enhanced_iot":true,"mlo_enabled":true,"wpa3_fast_roaming":true,"wpa3_enhanced_192":true)");
+  CHECK(w.keys && w.simple && w.mlo && w.fast3 && w.strong3 && w.off.empty() && !w.oddTimes && fixedLock(w) == "This network has several passwords. Change them in UniFi." && fixedLock(wlan(R"("security":"wpapsk")")).empty());
+  auto part = [](const char* days, int hour, int minute, int lasts) { return fc::fmt(R"({"start_days_of_week":[%s],"start_hour":%d,"start_minute":%d,"duration_minutes":%d})", days, hour, minute, lasts); };
+  auto times = [&](const std::string& parts, const char* more = "") { return wlan("\"schedule_enabled\":true,\"schedule_with_duration\":[" + parts + "]" + more); };
+  const char *const week = R"("mon","tue","wed","thu","fri","sat","sun")", *const work = R"("mon","tue","wed","thu","fri")", *const after = R"("tue","wed","thu","fri","sat")";
+  w = times(part(week, 23, 30, 30) + "," + part(week, 0, 0, 390));  // the two halves of one night
+  CHECK(w.off == std::vector<Hours>{{127, 1410, 390}} && !w.oddTimes);
+  w = times(part(after, 0, 0, 360) + "," + part(work, 22, 0, 120) + "," + part("\"sat\"", 0, 0, 1440));
+  CHECK(w.off == std::vector<Hours>({{32, 0, 0}, {31, 1320, 360}}) && !w.oddTimes);
+  w = times(part(work, 22, 0, 120) + "," + part(work, 0, 0, 360));  // Friday's end is missing, and Monday has one
+  CHECK(w.off == std::vector<Hours>({{31, 0, 360}, {31, 1320, 0}}) && !w.oddTimes);
+  CHECK(times(part(work, 22, 0, 480)).off == std::vector<Hours>{{31, 1320, 360}} && wlan("\"schedule_enabled\":false,\"schedule_with_duration\":[" + part(week, 1, 0, 60) + "]").off.empty() && wlan("\"schedule_with_duration\":[" + part(week, 1, 0, 60) + "]").off.size() == 1);
+  for (const std::string& odd : {part("", 1, 0, 60), part(week, 24, 0, 60), part(week, 1, 0, 0), part(week, 1, 0, 1441), part(week, 1, 0, 1440), part("\"day\"", 1, 0, 60)}) CHECK(times(odd).oddTimes && times(odd).off.empty() && times(odd + "," + part(week, 1, 0, 60)).off.size() == 1);
+  CHECK(times(part(week, 1, 0, 60), ",\"schedule_reversed\":true").oddTimes && times("", ",\"schedule\":[\"mon|0800-1700\"]").oddTimes && !times("").oddTimes);
+  CHECK(sameTimes({{31, 1320, 360}, {96, 0, 0}}, {{96, 0, 0}, {30, 0, 360}, {32, 0, 360}, {31, 1320, 0}}) && !sameTimes({{127, 0, 60}}, {{127, 0, 61}}) && sameTimes({}, {}) && !sameTimes({}, {Hours{}}));
+  // Which channels are allowed, and what Channel AI may change.
+  take(R"([{"key":"US","channels_ng":[11,1,6,6,0,"x"],"channels_ng_40":[],"channels_na":[36,52],"channels_na_160":[36],"channels_6e_320":[1,65],"channels_na_dfs":[52]},{"channels_ng":[13]}])", read::allowed, n);
+  CHECK(n.allowed.channels.size() == 4 && n.allowed.channels[{Band::G2, 20}] == std::vector<int>({1, 6, 11}) && n.allowed.channels[{Band::G6, 320}] == std::vector<int>({1, 65}) && n.allowed.radar == std::vector<int>{52} && channelsFor(n, five, 20) == std::vector<int>({36, 52}) && channelsFor(n, *radioOf(old, Band::G5), 20) == std::vector<int>{36});
+  take("[]", read::allowed, n);
+  CHECK(n.allowed.channels.empty() && n.allowed.radar.empty());
+  take(R"([{"enabled":true,"optimize":["channel","power"],"radios":["na","6e"],"exclude_devices":["02:00:5E:10:00:06"]}])", read::tuning, n);
+  CHECK(n.tuning.moves("02:00:5e:10:00:05", Band::G5) && !n.tuning.moves("02:00:5e:10:00:05", Band::G2) && !n.tuning.moves("02:00:5e:10:00:06", Band::G5));
+  take(R"([{"enabled":true,"optimize":["power"],"radios":["na"]}])", read::tuning, n);
+  CHECK(!n.tuning.on);
+  // Policies: hours that are the same every week can be edited, all others are only shown.
+  auto rule = [&](const std::string& fields) { Net x; take("[{\"_id\":\"p\",\"name\":\"P\"," + fields + "}]", read::policies, x); return x.policies.at(0); };
+  Policy p = rule(R"("schedule":{"mode":"EVERY_WEEK","repeat_on_days":["sat","sun"],"time_all_day":true})");
+  CHECK(p.hours == Hours{96, 0, 0} && !p.dated && p.schedule == "Saturday and Sunday" && rule(R"("schedule":{"mode":"ALWAYS"})").hours.always() && !rule(R"("schedule":{"mode":"ALWAYS"})").dated);
+  p = rule(R"("schedule":{"mode":"EVERY_DAY","time_range_start":"21:00","time_range_end":"06:00"})");
+  CHECK(p.hours == Hours{127, 1260, 360} && !p.dated);
+  p = rule(R"("schedule":{"mode":"EVERY_DAY","time_range_start":"21:00","time_range_end":"21:00"})");  // the whole day, or none of it
+  CHECK(p.dated && p.hours.always() && p.schedule == "Every day, 21:00\xE2\x80\x93" "21:00" && rule(R"("schedule":{"mode":"EVERY_WEEK","repeat_on_days":["sat"],"time_range_start":"09:00","time_range_end":"09:00"})").schedule == "Saturday, 09:00\xE2\x80\x93" "09:00");
+  auto about = [&](const std::string& list) { return rule("\"connection_state_type\":\"CUSTOM\",\"connection_states\":[" + list + "]").states; };
+  CHECK(about(R"("INVALID","NEW")") == kOpening && about(R"("RELATED","INVALID","ESTABLISHED","NEW")").empty() && about(R"("OTHER","NEW")") == "NEW,OTHER" && rule(R"("connection_state_type":"RESPOND_ONLY")").states == "ESTABLISHED,RELATED" && rule(R"("connection_state_type":"ALL")").states.empty());
+  for (const char* s : {R"({"mode":"ONE_TIME_ONLY","date":"2026-12-24","time_range_start":"09:00","time_range_end":"10:00"})", R"({"mode":"CUSTOM","date_start":"2026-12-24","date_end":"2026-12-31","time_all_day":true})", R"({"mode":"NEW"})", R"({"mode":"EVERY_WEEK","time_all_day":true})"}) CHECK(rule("\"schedule\":" + std::string(s)).dated);
+  auto says = [&](const std::string& to) { return describe(n, rule("\"action\":\"BLOCK\",\"destination\":" + to)); };
+  CHECK(says(R"({"matching_target":"APP","app_ids":[1,2]})") == "Any traffic to 2 apps" && says(R"({"matching_target":"APP_CATEGORY","app_category_ids":[4]})") == "Any traffic to 1 app category" && says(R"({"matching_target":"REGION","regions":["DE"],"match_opposite_ips":true})") == "Any traffic to all except Germany" && says(R"({"matching_target":"REGION","regions":["DE","FR","SE"]})") == "Any traffic to 3 countries");
+  auto kind = [&](const std::string& fields) { return describe(n, rule(fields)); };
+  CHECK(kind(R"("protocol":"esp")") == "ESP" && kind(R"("protocol":"47")") == "Protocol 47" && kind(R"("protocol":"icmpv6","ip_version":"IPV6")") == "Ping (IPv6)" && kind(R"("protocol":"tcp","ip_version":"IPV6")") == "TCP (IPv6)" && kind(R"("protocol":"all")") == "Any traffic" && kind(R"("protocol":"tcp","match_opposite_protocol":true)") == "All except TCP" && kind(R"("ip_version":"IPV4")") == "Any IPv4 traffic");
+  CHECK(kind(R"("protocol":"udp","source":{"port_matching_type":"SPECIFIC","port":"5353"})") == "UDP, source port 5353" && kind(R"("protocol":"udp","source":{"port_matching_type":"SPECIFIC","port":"53,123","match_opposite_ports":true})") == "UDP, all source ports except 53 and 123");
+  CHECK(rule(R"("protocol":"icmp","icmp_typename":"ECHO_REQUEST","icmp_v6_typename":"ANY")").icmp == "ECHO_REQUEST" && rule(R"("protocol":"icmpv6","icmp_typename":"ANY","icmp_v6_typename":"ECHO_REPLY")").icmp == "ECHO_REPLY" && rule(R"("protocol":"icmpv6","icmp_typename":"ECHO_REPLY")").icmp.empty() && rule(R"("protocol":"tcp","icmp_typename":"ECHO_REPLY")").icmp.empty());
+  CHECK(rule(R"("match_ip_sec":true,"match_ip_sec_type":"MATCH_IP_SEC")").ipsec == Policy::Inside && rule(R"("match_ip_sec":true)").ipsec == Policy::Inside && rule(R"("match_ip_sec":true,"match_ip_sec_type":"MATCH_NON_IP_SEC")").ipsec == Policy::Outside && rule(R"("match_ip_sec":false,"match_ip_sec_type":"MATCH_IP_SEC")").ipsec == Policy::Either);
+  CHECK(kind(R"("match_ip_sec":true)") == "Any IPsec traffic" && kind(R"("protocol":"tcp","match_ip_sec":true,"match_ip_sec_type":"MATCH_NON_IP_SEC")") == "TCP (non-IPsec)");
+  // For one with return traffic the console lists another one, and tells in one way or another whose it is. That it stops everything can't be true of one that others follow.
+  Net made;
+  const char *const there = R"("source":{"zone_id":"a"},"destination":{"zone_id":"b"})", *const back = R"("source":{"zone_id":"b"},"destination":{"zone_id":"a"})";
+  auto row = [](const char* id, const char* name, int index, const std::string& more) { return fc::fmt(R"({"_id":"%s","name":"%s","index":%d,)", id, name, index) + more + "}"; };
+  auto listed = [&](const std::string& ret, const char* name = "Web (Return)") {
+    take("[" + row("w", "Web", 10000, std::string(R"("action":"ALLOW","create_allow_respond":true,"origin_id":"x",)") + there) + "," + row("r", name, 30000, R"("action":"ALLOW","predefined":true,"connection_state_type":"RESPOND_ONLY",)" + ret + back) + "," +
+         row("g", "Guests", 30001, std::string(R"("action":"BLOCK","predefined":true,"origin_id":"y",)") + there) + "," + row("s", "Some", 30002, std::string(R"("action":"BLOCK","predefined":true,"protocol":"tcp",)") + there) + "," +
+         row("i", "Isolated", 30003, R"("action":"BLOCK","predefined":true,"source":{"zone_id":"a","matching_target":"IP","ips":["192.0.2.0/24"]},"destination":{"zone_id":"b"})") + "," + row("z", "Block All", 2147483647, std::string(R"("action":"BLOCK","predefined":true,)") + there) + "," + row("y", "Off", 2147483647, std::string(R"("action":"ALLOW","predefined":true,"enabled":false,)") + there) + "]", read::policies, made);
+    made.index();
+    return made.policy("r")->parent;
+  };
+  CHECK(listed(R"("origin_type":"custom_firewall_rule","origin_id":"w",)") == "w" && made.policy("r")->origin.empty() && made.policy("w")->parent.empty() && made.policy("w")->origin == "x" && made.policy("x") == made.policy("w"));
+  CHECK(made.policy("g")->vague && made.policy("s")->vague && !made.policy("i")->vague && !made.policy("z")->vague && !made.policy("w")->vague && !made.policy("r")->vague && made.policy("g")->parent.empty() && made.policy("y")->id == "y");
+  CHECK(listed("") == "w" && listed(R"("origin_id":"elsewhere",)") == "w" && listed("", "Mail (Return)").empty() && listed("", "Allow Return Traffic").empty() && made.policy("r")->origin.empty());
+  CHECK(fc::lengthOf("") == 0 && fc::lengthOf("caf\xC3\xA9") == 4 && fc::lengthOf("\xE2\x80\x9Cx\xE2\x80\x9D") == 3);
 }
 
 /** A console without the official API has no DNS records to show, and says so instead of loading them forever. */
@@ -2004,12 +3477,12 @@ static void forms() {
   CHECK(blockedIn("Block internet: Dana (02:00:5E:20:00:09) (" + big + ")") == tv && blockedIn("Block internet: Dana (" + tv + ") for now") == tv && blockedIn("Block internet: Dana").empty() && blockedIn("Dana (" + tv + ")").empty() && blockedIn("Block internet: (02:00:5e:20:00:0g)").empty());
 
   // The console's own word on the order counts for more than what its other list looks like.
-  b.twist([&](const std::string&, fc::HttpReply& a) { a.body = replaced(a.body, "\"index\":9001", "\"index\":29000"); return true; });
+  b.twist([&](const std::string&, fc::HttpReply& a) { a.body = replaced(a.body, "\"index\":10000,", "\"index\":29000,"); return true; });
   Changing r = b.run(block);
   CHECK(r.phase == Changing::Done && r.text.empty() && r.works && blockOf(*b.live.net(), tv)->index == 29000 && b.lastNote().first == "Living room TV: internet access blocked via Linkglass");
 }
 
-static const Policy& policyOf(const Change& c) { return c.rule->policy; }
+static const Policy& policyOf(const Change& c) { return *c.rule; }
 static std::string shortName(const Change& c) { return policyOf(c).name.substr(0, policyOf(c).name.rfind(" (Linkglass)")); }
 
 /** What was blocked and why, what blocks, and the policies that are made out of a flow. */
@@ -2182,6 +3655,12 @@ static void blockedTraffic() {
   CHECK((whats(*x) == std::vector<Blocking::What>{Blocking::Address, Blocking::Country}) && shortName(blocking(n, *x, {})) == "Block 203.0.113.9 to VAULT" && policyOf(blocking(n, *x, {})).from.what == Match::Ips && policyOf(blocking(n, *x, {})).to.what == Match::Ips && shortName(blocking(n, *x, {Blocking::Country, Blocking::Zone}, "Netherlands")) == "Block Netherlands to Home");
   x->to.mac = "02:00:5e:10:00:01", x->to.ip = "192.0.2.61";
   CHECK(whos(n, *x) == std::vector<Blocking::Who>{Blocking::Zone} && barred(n, blocking(n, *x, {Blocking::Address, Blocking::Zone})).empty());
+  // A whole country that isn't to get in still gets to answer, and so does another network. An address on the internet is cut off for good.
+  x->to.mac = vault, x->to.ip = "192.168.1.10";
+  CHECK(policyOf(blocking(n, *x, {Blocking::Country, Blocking::Zone})).states == kOpening && policyOf(blocking(n, *x, {Blocking::Address, Blocking::Zone})).states.empty() && policyOf(blocking(n, m, {Blocking::Country, Blocking::Zone})).states.empty());
+  CHECK(has(fc::join(effects(n, blocking(n, *x, {Blocking::Address, Blocking::Zone})), " "), "It also stops the replies to connections opened in the other direction.") && !has(fc::join(effects(n, blocking(n, *x, {Blocking::Country, Blocking::Zone})), " "), "replies"));
+  x = make(1, Flow::Local, atlas.c_str(), n.client(macNamed(n, "Fridge"))->ip.c_str(), 80, "FIREWALL", "FIREWALL_POLICY");
+  CHECK(policyOf(blocking(n, *x, {})).states == kOpening && !has(fc::join(effects(n, blocking(n, *x, {})), " "), "replies"));
   x = make(1, Flow::Local, atlas.c_str(), "192.168.1.1", 443, "FIREWALL", "FIREWALL_POLICY");
   CHECK(whats(*x) == std::vector<Blocking::What>{Blocking::Address} && has(barred(n, blocking(n, *x, {})), "could cut off the console"));
   {
@@ -2293,13 +3772,13 @@ static void creating() {
   }
   CHECK(!twinOf(*net(), *blocking(*net(), m, {}).rule));  // the one for Sundays is another
 
-  // What Linkglass made, it can delete. Nothing else.
+  // What Linkglass made can go again, and so can every other custom policy. Those of the gateway stay.
   std::vector<Change> made;
   for (const Policy& q : net()->policies)
     if (ours(q)) made.push_back(removal(q));
   CHECK(made.size() == 5);
-  const Change alien = removal(b.policyNamed("Vacuum stays home", "Things"));
-  CHECK(has(barred(*net(), alien), "only deletes policies it created") && b.run(alien).phase == Changing::Failed && b.sent().empty());
+  const Change alien = removal(b.policyNamed("Vacuum stays home", "Things")), builtin = removal(b.policyNamed("Block All Traffic", "Things"));
+  CHECK(barred(*net(), alien).empty() && !builtin.id.empty() && barred(*net(), builtin) == "Built-in policies can't be deleted." && b.run(builtin).phase == Changing::Failed && b.sent().empty());
   for (const Change& c : made) {
     CHECK(has(question(*net(), c), "Delete policy \xE2\x80\x9C") && !has(question(*net(), c), "(Linkglass)") && effects(*net(), c).size() == 2 && verb(*net(), c) == "Delete");
     r = b.run(c), out = b.sent();
@@ -3693,33 +5172,17 @@ int main(int argc, char** argv) {
   const std::wstring dir = std::wstring(tmp) + L"linkglass-tests-" + std::to_wstring(GetCurrentProcessId());
   CreateDirectoryW(dir.c_str(), nullptr);
   fc::setAppDir(dir);
-  text();
-  oddities();
-  reading();
-  firewall();
-  hiding();
-  changing();
-  theAir();
-  scanning();
-  disturbed();
-  aboutClients();
-  everyday();
-  aboutDevices();
-  clientSettings();
-  aboutItems();
-  withoutSites();
-  reaching();
-  workedOut();
-  forms();
-  blockedTraffic();
-  creating();
-  exclusions();
-  history();
-  records();
-  ways();
-  histories();
-  hidingThePast();
-  keepingUp();
+  static const std::pair<const char*, void (*)()> all[] = {
+      {"text", text}, {"oddities", oddities}, {"reading", reading}, {"firewall", firewall}, {"hiding", hiding}, {"changing", changing}, {"theAir", theAir}, {"scanning", scanning}, {"disturbed", disturbed},
+      {"aboutClients", aboutClients}, {"everyday", everyday}, {"aboutDevices", aboutDevices}, {"clientSettings", clientSettings}, {"aboutItems", aboutItems}, {"readingSettings", readingSettings}, {"editingPolicies", editingPolicies}, {"aboutSetups", aboutSetups}, {"withoutSites", withoutSites}, {"reaching", reaching},
+      {"workedOut", workedOut}, {"forms", forms}, {"blockedTraffic", blockedTraffic}, {"creating", creating}, {"exclusions", exclusions}, {"history", history}, {"records", records}, {"ways", ways},
+      {"histories", histories}, {"hidingThePast", hidingThePast}, {"keepingUp", keepingUp}};
+  for (const auto& [name, run] : all) {  // "--only creating" leaves out the others
+    bool wanted = true;
+    for (int i = 1; i + 1 < argc; i++)
+      if (!strcmp(argv[i], "--only")) wanted = !strcmp(argv[i + 1], name);
+    if (wanted) run();
+  }
   DeleteFileW((dir + L"\\log.txt").c_str()), RemoveDirectoryW(dir.c_str());
   printf("%d checks passed, %d failed\n", g_passed, g_failed);
   for (int i = 1; i + 1 < argc; i++)

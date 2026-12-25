@@ -20,6 +20,7 @@ struct HttpReply {
   bool wrongCert = false;  // not the pinned certificate: nothing was sent
   bool sent = false;       // the request went out, whatever came of it
   std::string cert;        // SHA-256 of the certificate the server showed
+  std::string from, to;    // the addresses at both ends of the connection: this PC's, and the server's
   double ms = 0;
   bool ok() const { return status == 200; }
   bool done() const { return status >= 200 && status < 300; }  // what a change is answered with

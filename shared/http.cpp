@@ -144,6 +144,30 @@ void HttpsWriter::cancel() {
   if (open_) open_->cancel();
 }
 
+/** Adds to an answer. It can hold a password, so where it moves to a bigger place, the old one is overwritten. */
+static void add(std::string& s, const char* more, size_t n) {
+  if (s.size() + n > s.capacity()) {
+    std::string bigger;
+    bigger.reserve(std::max(s.capacity() * 2, s.size() + n));
+    bigger.append(s);
+    s.swap(bigger);
+    wipe(bigger);
+  }
+  s.append(more, n);
+}
+/** The addresses at both ends of the connection that a request has gone over. */
+static void ends(HINTERNET request, HttpReply& r) {
+  WINHTTP_CONNECTION_INFO info{sizeof info};
+  DWORD n = sizeof info;
+  if (!WinHttpQueryOption(request, WINHTTP_OPTION_CONNECTION_INFO, &info, &n)) return;
+  auto text = [](const SOCKADDR_STORAGE& a) {
+    const void* at = a.ss_family == AF_INET ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in&>(a).sin_addr) : a.ss_family == AF_INET6 ? &reinterpret_cast<const sockaddr_in6&>(a).sin6_addr : nullptr;
+    char s[INET6_ADDRSTRLEN] = {};
+    const std::string ip = at && inet_ntop(a.ss_family, at, s, sizeof s) ? s : "";
+    return startsWith(ip, "::ffff:") && ip.find('.') != std::string::npos ? ip.substr(7) : ip;  // IPv4 all the same
+  };
+  r.from = text(info.LocalAddress), r.to = text(info.RemoteAddress);
+}
 HttpReply HttpsReader::send(const wchar_t* method, const std::string& path, std::string_view body, int timeoutMs, Mode mode, bool once) {
   HttpReply out;
   const double t0 = nowSec();
@@ -159,7 +183,7 @@ HttpReply HttpsReader::send(const wchar_t* method, const std::string& path, std:
   }
   auto fail = [&](DWORD e) {
     out.status = 0;
-    out.body.clear();
+    wipe(out.body);
     out.code = e;
     out.wrongCert = call.wrong;
     out.sent = call.through;
@@ -201,6 +225,7 @@ HttpReply HttpsReader::send(const wchar_t* method, const std::string& path, std:
     close(r);
     return fail(e);
   }
+  ends(r, out);
   DWORD status = 0, n = sizeof status;
   WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &n, WINHTTP_NO_HEADER_INDEX);
   DWORD length = 0;
@@ -208,6 +233,7 @@ HttpReply HttpsReader::send(const wchar_t* method, const std::string& path, std:
   if (WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &length, &n, WINHTTP_NO_HEADER_INDEX))
     out.body.reserve(std::min<DWORD>(length, 32u << 20));
   char buf[32768];
+  const std::unique_ptr<char, void (*)(char*)> after(buf, [](char* p) { SecureZeroMemory(p, sizeof buf); });
   for (;;) {
     DWORD got = 0;
     if (!WinHttpReadData(r, buf, sizeof buf, &got)) {
@@ -216,7 +242,7 @@ HttpReply HttpsReader::send(const wchar_t* method, const std::string& path, std:
       return fail(e);
     }
     if (!got) break;
-    out.body.append(buf, got);
+    add(out.body, buf, got);
     if (out.body.size() > (64u << 20)) {  // nothing we ask for is anywhere near this
       close(r);
       return fail(ERROR_WINHTTP_INVALID_SERVER_RESPONSE);

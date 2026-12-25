@@ -14,7 +14,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows11&logoColor=white" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/C%2B%2B20-Win32%20%2B%20Direct2D-00599C?logo=cplusplus&logoColor=white" alt="C++20, Win32 and Direct2D">
-  <img src="https://img.shields.io/badge/single%20exe-under%205%20MB-00D5FF" alt="Single exe under 5 MB">
+  <img src="https://img.shields.io/badge/single%20exe-under%206%20MB-00D5FF" alt="Single exe under 6 MB">
   <img src="https://img.shields.io/badge/licence-MIT-6DFF45" alt="MIT licence">
 </p>
 
@@ -58,11 +58,11 @@ open next to your work all day.
 - **It shows what was blocked and why.** Every attempt in that log is listed with the
   policy, filter or signature that stopped it. If it was something you need, you can
   allow it from the same page.
-- **It can change things when you want it to.** Restart a device, power-cycle a
-  port, run a speed test, turn off a Wi-Fi network, block a client or limit its speed,
-  allow or block traffic, and edit port forwards, DNS records, content filters and
-  region blocking. This is off until you allow it, and you confirm every change. See
-  [How it talks to your console](#how-it-talks-to-your-console).
+- **It can change things when you want it to.** Block a client or limit its speed, edit
+  firewall policies, port forwards, DNS records and content filters, change the settings
+  of a port, an access point or a Wi-Fi network, restart a device, install its new
+  firmware, and run a speed test. This is off until you allow it, and you confirm every
+  change. See [How it talks to your console](#how-it-talks-to-your-console).
 
 ## See it in ten seconds
 
@@ -114,6 +114,14 @@ the way it was.
   <tr>
     <td align="center"><sub>Zone matrix, policies and connection test</sub></td>
     <td align="center"><sub>Networks and their IP addresses</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshot-policy.png" alt="Editing a firewall policy: its name, action and protocol, source and destination, connection state and schedule, and below them what it does in one sentence"></td>
+    <td width="50%"><img src="docs/screenshot-port.png" alt="The settings of a switch port: name, status, native network, tagged VLANs, PoE and link speed, and below them what the change means for the TV on that port"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Editing a firewall policy</sub></td>
+    <td align="center"><sub>Settings of a port</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshot-ports.png" alt="The Ports page: a table of the active ports of the gateway and all switches with the connected device, network, link speed, PoE power, traffic and errors"></td>
@@ -178,7 +186,11 @@ panels left empty.
   optical ones, transmit and receive power, temperature, bias current and voltage. An
   access point shows its radios, their channel utilisation and its clients. You can
   restart or rename the device, let its LED flash to find it, turn off the LED of an
-  access point, power-cycle a PoE port and run a speed test from here.
+  access point, power-cycle a PoE port and run a speed test from here. For each port you
+  can edit the name, native network, tagged VLANs, PoE and link speed or turn it off, and
+  for each radio the channel, width, transmit power and minimum RSSI. If the console has
+  new firmware for the device you can install it, and go back to the previous version as
+  long as the console keeps that.
 - **Clients**: everything that is connected, what left in the last day, what is
   blocked, and older ones that only the console still knows. Filter by any part of a
   name, address, manufacturer or location. Each client has its traffic, live or for up
@@ -191,15 +203,15 @@ panels left empty.
   forgets an old one if you remove it here.
 - **Wi-Fi**: your channels and the neighbouring ones in one picture, with advice on
   where there is more room; channel utilisation for every radio; the weakest
-  signals; failed connection attempts; and a switch for each Wi-Fi network. A second
-  tab lists every network your access points have heard in the last 30 days, with its
-  channel, manufacturer, security and signal. Mark the ones you know, and new ones
-  stand out. The third tab has the utilisation and interference measured on every
-  channel, and starts a new scan: a quick one of one band, or a full one, which
-  disconnects the access point's clients for 5 to 10 minutes. The History tab shows
-  utilisation, retries, signal and traffic of every radio for up to 60 days together
-  with the channels it was on, how well the access points hear each other, and every
-  channel change.
+  signals; failed connection attempts; and your Wi-Fi networks, which you can turn on
+  and off and give a new password, other security or a schedule. A second tab lists
+  every network your access points have heard in the last 30 days, with its channel,
+  manufacturer, security and signal. Mark the ones you know, and new ones stand out. The
+  third tab has the utilisation and interference measured on every channel, and starts a
+  new scan: a quick one of one band, or a full one, which disconnects the access point's
+  clients for 5 to 10 minutes. The History tab shows utilisation, retries, signal and
+  traffic of every radio for up to 60 days together with the channels it was on, how well
+  the access points hear each other, and every channel change.
 - **Ports**: the ports of all switches in one table, the spanning tree with its root
   bridge and a warning when every switch has the same priority, and a list of what was
   plugged in and unplugged.
@@ -209,10 +221,12 @@ panels left empty.
   gateway's routing table with the policy-based routes and a switch for each.
 - **Firewall**: which zone can reach which, every policy in the order it is
   evaluated, policies that can never match, and a connection test that says which
-  policy would decide. No traffic is sent for that; it goes by the policies. Custom
-  policies can be enabled and disabled here, and syslog and flow logging switched for
-  any policy. Port forwards are listed with the data they received, and you can add,
-  edit, disable and delete them.
+  policy would decide, and whether one stops the replies. No traffic is sent for that; it
+  goes by the policies. You can add policies of your own, edit, move, disable and delete
+  them, and switch syslog and flow logging for any policy. The question before a change
+  names the networks that would lose their addresses, DNS or internet access, and warns
+  you if something becomes reachable from the internet. Port forwards are listed with the
+  data they received, and you can add, edit, disable and delete them.
 - **Blocked**: the traffic that was stopped, by reason, client and policy, with
   attempts on a forwarded port marked. From there you can allow what a policy blocked,
   exclude an address from intrusion prevention or suppress a signature. Policies that
@@ -247,8 +261,9 @@ the pages, and **Esc** goes back.
   `HttpsReader` in [`shared/http.cpp`](shared/http.cpp). It sends `GET`, and a `POST`
   to four addresses that only look something up but want the filter in the body: the
   log of flows, the system log, its totals, and the MAC addresses behind a port.
-  Changes go through `HttpsWriter`, and only [`src/change.cpp`](src/change.cpp) and
-  [`src/items.cpp`](src/items.cpp) send any.
+  Changes go through `HttpsWriter`, and only four files send any:
+  [`src/change.cpp`](src/change.cpp), [`src/items.cpp`](src/items.cpp),
+  [`src/policies.cpp`](src/policies.cpp) and [`src/settings.cpp`](src/settings.cpp).
 - **You confirm every change.** The app is read-only until you allow changes, which
   you can do in Settings or when you make the first one. Another console starts out
   read-only again. Before a change is sent you see what it does, such as how many
@@ -258,23 +273,31 @@ the pages, and **Esc** goes back.
   cycle or a reconnect doesn't show there, so for those it only says that the console
   accepted the request.
 - **Some changes go through UniFi's published API.** That covers restarting a device,
-  power-cycling a PoE port, enabling and disabling custom firewall policies, switching
-  syslog and flow logging for any policy, and editing DNS records. Blocking a client from
-  the internet creates a policy named after it, for the firewall zone the client is in,
-  and allowing it again deletes that policy. If you have edited the policy in UniFi, the
-  app leaves it alone.
+  power-cycling a PoE port, adding, editing, moving, disabling and deleting firewall
+  policies, switching syslog and flow logging for any policy, and editing DNS records.
+  Blocking a client from the internet creates a policy named after it, for the firewall
+  zone the client is in, and allowing it again deletes that policy. If you have edited the
+  policy, the app leaves it alone.
 - **Allowing and blocking traffic creates policies you can see.** Each one has
   "(Linkglass)" at the end of its name and goes to the top of the custom policies for
-  its two zones, so that it is evaluated before the others. You can delete it on the
-  Blocked or the Firewall page. Policies you made yourself can be disabled from here,
-  but not deleted or edited.
+  its two zones, so that it is evaluated before the others. You can edit or delete it
+  like any other custom policy, on the Firewall page or in the Rules tab of the Blocked
+  page.
+- **Settings are changed one at a time, and the rest is compared.** UniFi stores the
+  settings of all ports of a switch as one list, and those of the radios of an access
+  point as another. The app fetches the list right before the change, replaces only what
+  you edited, and compares the list again afterwards. If anything else is different then,
+  it says what.
 - **It won't cut itself off.** Linkglass refuses to block the PC it runs on, or the
-  client the console runs on if that isn't the gateway.
+  client the console runs on if that isn't the gateway. It also refuses a firewall change
+  after which this PC couldn't reach the console, even if that is only at some hours of the
+  week, and one where it can't be sure because a policy depends on something it can't check.
+  The ports that connect this PC and the console to the network can only be renamed.
 - **The others go through the API behind UniFi's own web interface.** The published one
-  has nothing for the settings of a client, the name and LED of a device, scans, speed
-  tests, port forwards, policy-based routes, content filters, region blocking or the
-  exclusions of intrusion prevention, and turning a Wi-Fi network on or off through it
-  can reset some of the network's advanced settings. The other API is undocumented, so a
+  has nothing for the settings of a client, port or radio, the name and LED of a device,
+  firmware, scans, speed tests, port forwards, policy-based routes, content filters, region
+  blocking or the exclusions of intrusion prevention, and changing a Wi-Fi network through
+  it can reset some of the network's advanced settings. The other API is undocumented, so a
   UniFi update can break these changes. If the console refuses one, you see its error.
 - **Straight to the console, on your own network.** No cloud, no account, no usage
   statistics, no update check. The app connects to nothing else. Only a ping or a
@@ -289,8 +312,10 @@ the pages, and **Esc** goes back.
   only sent to the console with the remembered certificate.
 - **Secrets are left alone.** Some of the console's answers have Wi-Fi passwords and
   device keys in them. The app skips those fields and never stores an answer, so it
-  can't show, keep or log them. When a password was changed, the audit says so and
-  leaves out both values.
+  can't show, keep or log them. The exception is a Wi-Fi password you change here: the
+  new one is sent once, compared with the one the console has afterwards, and then
+  overwritten in the app's memory. The old one is never shown. When a password was
+  changed, the audit says so and leaves out both values.
 - **What it reads is the same data the web interface uses**, which goes further than
   UniFi's published API. That part is undocumented and can change with a UniFi
   update. If something is missing after one, the panel concerned says so and the
@@ -324,9 +349,9 @@ in this mode.
 
 ## What it doesn't do yet
 
-- Change everything the web interface can. There is nothing yet for turning a port off
-  or moving it to another VLAN, for writing firewall policies of your own, for the
-  channels and passwords of the Wi-Fi, or for firmware updates.
+- Change everything the web interface can. New networks and Wi-Fi networks, internet
+  connections, VPNs, port profiles, link aggregation, and updates for several devices at
+  once or at night are still set up there.
 - More than one site on a console, or more than one console at a time.
 - Work away from home without a VPN to it.
 - Protect, Talk, Access and the other UniFi applications.
@@ -349,15 +374,15 @@ No third-party code: only what comes with Windows and its SDK.
 | `src/live.*` | Asks the console, each part as often as it changes; keeps the last hours; notices what happened |
 | `src/past.*` | Usage by client and app, and the log of flows, fetched as far back as a page needs them |
 | `src/record.*` | The other histories the console keeps: Wi-Fi, connections, ports, data usage, its log and the audit |
-| `src/change.*`, `src/items.cpp` | Everything that changes something: what it is called, what it affects, what is sent, and whether it worked. `items` has port forwards, DNS records, policy-based routes, content filters and region blocking; `send.h` is what the two share |
+| `src/change.*`, `src/items.cpp`, `src/policies.cpp`, `src/settings.cpp` | Everything that changes something: what it is called, what it affects, what is sent, and whether it worked. `items` has port forwards, DNS records, policy-based routes, content filters and region blocking, `policies` the firewall, and `settings` ports, radios, Wi-Fi networks and firmware; `send.h` is what they share |
 | `src/reach.*` | Ping and Wake-on-LAN, which this PC does without the console |
 | `src/rules.*` | Reads the firewall the way the gateway does, for the connection test |
 | `src/blocks.*` | What was blocked and by what, and the policy or exclusion that would change that |
 | `src/air.*` | The neighbouring Wi-Fi networks: since when they are there, and which channels they share with yours |
 | `src/health.*` | What is worth a look |
 | `src/mask.cpp` | The stand-ins behind `--mask` |
-| `src/demo.cpp`, `src/demo_items.*` | The invented house behind `--demo`: it answers like a console, so all the rest runs as usual |
-| `src/pages/` | One file for each page or tab, plus the frame around them (`chrome`), the first connection (`connect`), the boxes for editing something (`forms`), shared pieces (`parts`, `trends`), notifications (`notify`) and CSV files (`export`) |
+| `src/demo*` | The invented house behind `--demo`: it answers like a console, so all the rest runs as usual |
+| `src/pages/` | One file for each page or tab, plus the frame around them (`chrome`), the first connection (`connect`), the boxes for editing something (`forms`, `policy`, `setups`), shared pieces (`parts`, `trends`), notifications (`notify`) and CSV files (`export`) |
 | `src/main.cpp` | The window, the drawing thread and the settings |
 | `src/version.h` | The app's name and version |
 | `tests/tests.cpp` | Everything that works without a window |

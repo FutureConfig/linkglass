@@ -78,7 +78,7 @@ uint32_t airColor(const std::string& mac) {
   return pal::soft;
 }
 uint32_t signalColor(int v) { return v <= -80 ? pal::warn : pal::cyan; }
-std::string dbm(int v) { return v < 0 ? "\xE2\x88\x92" + std::to_string(-v) + "\xC2\xA0""dBm" : "Unknown"; }
+std::string dbm(int v) { return v < 0 ? net::signalText(v) : "Unknown"; }
 float signalPart(int v) { return v < 0 ? (v + 95) / 45.f : 0; }
 std::string portName(const net::Device& d, int idx) {
   const net::Port* p = d.port(idx);

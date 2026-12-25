@@ -1,11 +1,13 @@
 #include "live.h"
 
+#include "reach.h"
+
 namespace net {
 
 namespace {
 class Console : public Source {
  public:
-  Console(const std::string& host, int port, const std::string& cert, const std::string& key) : host_(host), reader_(host, port), writer_(host, port) {
+  Console(const std::string& host, int port, const std::string& cert, const std::string& key) : host_(host), port_(port), reader_(host, port), writer_(host, port) {
     reader_.pin(cert), writer_.pin(cert);
     reader_.secret("X-API-KEY", key), writer_.secret("X-API-KEY", key);
     const std::string site = "/proxy/network/v2/api/site/default/";
@@ -21,6 +23,9 @@ class Console : public Source {
     return twice([&] { return writer_.send(m, path, body); });
   }
   std::string address() const override { return host_; }
+  int port() const override { return port_; }
+  std::vector<std::string> here() const override { return ownMacs(); }
+  std::string adapter(const std::string& ip) const override { return ownMac(ip); }
   void cancel() override { reader_.cancel(), writer_.cancel(); }
 
  private:
@@ -36,6 +41,7 @@ class Console : public Source {
     return f();
   }
   const std::string host_;
+  const int port_;
   fc::HttpsReader reader_;
   fc::HttpsWriter writer_;
 };
@@ -99,6 +105,7 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
     : source_(std::move(source)), logFile_(log), hoodFile_(hood), changed_(std::move(changed)) {
   auto first = std::make_shared<Net>();
   first->demo = source_->demo();
+  first->consolePort = source_->port();
   if (std::string at = source_->address(); !at.empty()) first->consoleAt.push_back(std::move(at));
   net_ = first;
   link_.since = fc::unixNow();
@@ -146,6 +153,8 @@ Live::Live(std::unique_ptr<Source> source, const std::wstring& log, std::functio
       {"guard", fixed(A + "get/setting/ips"), 60, 60, read::guard, false, true},
       {"exclusions", fixed(A + "get/setting/ips_suppression"), 60, 60, read::exclusions, false, true},
       {"regions", fixed(A + "get/setting/usg_geo"), 60, 60, read::regions, false, true},
+      {"allowed", fixed(A + "stat/current-channel"), 600, 600, read::allowed, false, true},
+      {"tuning", fixed(A + "get/setting/radio_ai"), 60, 60, read::tuning, false, true},
       {"filters", fixed(V + "content-filtering"), 60, 60, read::filters, false, true},
       {"topics", fixed(V + "content-filtering/categories"), 3600, 3600, read::topics, false, true},
       {"leases", fixed(V + "active-leases"), 30, 30, read::leases, false, true},
@@ -319,6 +328,9 @@ void Live::hand() {
       if (done || unsure) note(Happening::Changed, confirmed && works ? 0 : 1, n->device(c.id) || n->client(c.id) ? c.id : "", noted(*n, c, works) + " via Linkglass" + (!confirmed ? " (not confirmed by the console)" : works ? "" : c.on ? " (another policy still blocks it)" : " (not in effect)"));
     };
     const std::vector<std::string> parts = net::parts(c);
+    const bool firmware = c.kind == Change::Update || c.kind == Change::Revert, reports = c.kind == Change::SetPort || c.kind == Change::SetRadio;
+    const double most = settling * (firmware ? 6 : reports ? 3 : 1);  // the device itself has to report before some things look any different
+    if (const Device* d = firmware && (done || unsure) ? n->device(c.id) : nullptr) installs_[c.id] = {d->build, c.text, fc::unixNow(), d->updateTakes};
     auto look = [&] {
       for (Job& j : jobs_)
         if (std::find(parts.begin(), parts.end(), j.name) != parts.end()) {
@@ -327,7 +339,7 @@ void Live::hand() {
         }
       wake_.notify_all();
     };
-    if (stop_ || !visible || o.how == Outcome::Failed) {
+    if (stop_ || !visible || o.looked || o.how == Outcome::Failed) {
       noting(done);
       if (stop_) break;
       look();
@@ -344,10 +356,10 @@ void Live::hand() {
         look();
         wake_.wait_for(lk, std::chrono::milliseconds(700));
         looked = tells.asked >= since, seen = looked && shows(*net_, c);
-      } while (!stop_ && !seen && fc::nowSec() < since + settling);
+      } while (!stop_ && !seen && fc::nowSec() < since + most);
     };
     wait();
-    if (seen && unsure) o.text.clear();  // it was applied after all
+    if (seen && unsure) o.text = beside(*n, *net_, c);  // it was applied after all
     if (!stop_ && seen && unsure && block) {  // the second one is still to come
       const std::shared_ptr<const Net> after = net_;
       lk.unlock();
@@ -362,7 +374,7 @@ void Live::hand() {
     if (stop_) break;
     if (!but.empty()) turn(Changing::Done, but, false);
     else if (seen || o.how == Outcome::Already) turn(Changing::Done, o.text);
-    else if (looked) turn(Changing::Unsure, done ? unseen(*net_, c) : scans(c) || c.kind == Change::SpeedTest ? o.text : o.text.substr(0, o.text.find(". ")) + " and still reports the previous setting.");
+    else if (looked) turn(Changing::Unsure, done ? unseen(*net_, c) : scans(c) || firmware || c.kind == Change::SpeedTest ? o.text : o.text.substr(0, o.text.find(". ")) + " and " + asBefore(c) + ".");
     else turn(Changing::Unsure, done ? "The console accepted the change, but its settings couldn't be read again to check it." : o.text);
   }
 }
@@ -457,17 +469,28 @@ void Live::took(Job& j, const fc::HttpReply& r, const fc::JsonDoc& doc, double a
   fc::Json root = doc.root(), data = root["data"].isArr() ? root["data"] : root;
   auto next = std::make_shared<Net>(*net_);
   j.read(data, *next);
+  // A laptop goes from the cable to Wi-Fi and back.
+  const bool look = j.name == "clients" && asked - hereAt_ > 15;
+  if (look) hereAt_ = asked, next->here = source_->here();
+  if (look || r.from != next->way.from || r.to != next->way.to) next->way = {r.from, r.to, r.from.empty() ? "" : source_->adapter(r.from)};
   next->at = t;
   next->fetched[j.name] = t;
   next->missing.erase(j.name);
   next->version++;
   if (j.name == "devices" || j.name == "gateway")
-    for (Device& d : next->devices)
+    for (Device& d : next->devices) {
+      const Device* o = net_->device(d.mac);
+      const double since = o ? o->flashing : 0;
+      const auto told = installs_.find(d.mac);
+      if (told != installs_.end() && (d.state == 4 || !d.online())) told->second.begun = true;
+      const bool soon = told != installs_.end() && !told->second.begun && d.build == told->second.from && t - told->second.since < starting;
+      d.flashing = d.state == 4 ? since ? since : t : since && !d.online() && t - since < installing ? since : soon ? told->second.since : 0;
       for (Port& p : d.ports) {  // errors count from when the device started; what matters is whether they are still coming
         auto [it, fresh] = errorsAt_.try_emplace({d.mac, p.idx}, t, p.errors);
         if (p.errors < it->second.second || t - it->second.first > 3600) it->second = {t, p.errors};
         p.risen = p.errors - it->second.second;
       }
+    }
   next->index();
   if (j.name == "neighbours" || j.name == "around") {
     const bool whole = j.name == "around";
@@ -647,10 +670,17 @@ void Live::watch(const Net& n, const Device& d, Port& p, double t) {
   if (t - c.since > 14 * 86400) c = {c.who, p.speed, t};  // that is how it is, then
   else p.was = c.speed, p.wasAt = c.since;
 }
+/** Whether one version comes before another, as 8.0.28 does before 8.0.33. */
+static bool earlier(const std::string& a, const std::string& b) {
+  const auto x = fc::split(a, '.'), y = fc::split(b, '.');
+  for (size_t i = 0; i < std::min(x.size(), y.size()); i++)
+    if (const int apart = atoi(x[i].c_str()) - atoi(y[i].c_str())) return apart < 0;
+  return false;
+}
 void Live::newVersion(const std::string& mac, const std::string& name, const std::string& version) {
   if (version.empty()) return;
   std::string& known = past_.versions[mac.empty() ? "network" : mac];
-  if (!known.empty() && known != version) note(Happening::Software, 0, mac, name + " was updated to " + version);
+  if (!known.empty() && known != version) note(Happening::Software, 0, mac, name + (earlier(version, known) ? " was reverted to " : " was updated to ") + version);
   known = version;
 }
 /** What the devices are like now, for the next time the app opens. */
@@ -705,6 +735,12 @@ void Live::compare(const Net& was, const Net& is, const std::string& part, doubl
   }
   for (const Device& d : is.devices) {
     if (d.online()) newVersion(d.mac, d.name, d.version);
+    if (const auto it = installs_.find(d.mac); it != installs_.end()) {
+      const Install i = it->second;
+      const bool failed = d.build == i.from && d.state == 1 && t - i.since > std::max(installing, 3 * i.takes);
+      if (failed) note(Happening::Software, 1, d.mac, d.name + ": " + versionText(i.to) + " wasn't installed. It still runs " + versionText(d.build));
+      if (failed || (d.online() && d.build != i.from)) installs_.erase(it);
+    }
     const Device* o = was.device(d.mac);
     if (!o) {
       if (!was.devices.empty()) note(Happening::Gear, 0, d.mac, d.name + " was added");
@@ -712,7 +748,10 @@ void Live::compare(const Net& was, const Net& is, const std::string& part, doubl
     }
     if (o->online() && !d.online()) {
       gone_[d.mac] = t;
-      note(Happening::Gear, 2, d.mac, d.name + (d.state == 6 ? " stopped responding" : " went offline"));
+      if (d.flashing) note(Happening::Gear, 0, d.mac, d.name + " is restarting for its firmware update");
+      else note(Happening::Gear, 2, d.mac, d.name + (d.state == 6 ? " stopped responding" : " went offline"));
+    } else if (o->flashing && !d.flashing && !d.online()) {
+      note(Happening::Gear, 2, d.mac, d.name + " hasn't come back online since its firmware update");
     } else if (!o->online() && d.online()) {
       auto it = gone_.find(d.mac);
       note(Happening::Gear, 3, d.mac, d.name + " is back online" + (it == gone_.end() ? "" : " after " + fc::spanOf(t - it->second)));

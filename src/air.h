@@ -44,6 +44,8 @@ bool namesake(const Net& n, const Neighbour& o);
 const Scanning* scanningOf(const Net& n, const std::string& ap);
 /** What it found when it last scanned a band, or null. */
 const Scan* scanOf(const Net& n, const std::string& ap, Band b);
+/** How much of the time a channel of this width was in use when it last scanned, by its busiest part, in percent. -1: not known. */
+int usedAt(const Net& n, const std::string& ap, Band b, int channel, int width);
 /** What drops off the network while an access point's Wi-Fi is off: the devices connected to it wirelessly, and what hangs off those. */
 std::vector<const Device*> meshedTo(const Net& n, const std::string& ap);
 

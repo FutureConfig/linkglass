@@ -123,6 +123,35 @@ std::string wakePacket(const std::string& mac) {
   for (int i = 0; i < 16; i++) s += own;
   return s;
 }
+/** Calls `f` with the hardware address of each adapter that is connected, and the adapter itself. */
+template <typename F>
+static void adapters(const F& f) {
+  ULONG n = 64 * 1024;
+  std::vector<uint8_t> buf(n);
+  if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &n) != ERROR_SUCCESS) return;
+  for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a; a = a->Next)
+    if (a->PhysicalAddressLength == 6 && a->OperStatus == IfOperStatusUp) {
+      const BYTE* m = a->PhysicalAddress;
+      f(fc::fmt("%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]), *a);
+    }
+}
+std::vector<std::string> ownMacs() {
+  std::vector<std::string> v;
+  adapters([&](std::string mac, const IP_ADAPTER_ADDRESSES&) { v.push_back(std::move(mac)); });
+  return v;
+}
+std::string ownMac(const std::string& ip) {
+  std::string found;
+  adapters([&](const std::string& mac, const IP_ADAPTER_ADDRESSES& a) {
+    for (auto* u = a.FirstUnicastAddress; u; u = u->Next) {
+      const sockaddr* s = u->Address.lpSockaddr;
+      const void* at = s->sa_family == AF_INET ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in*>(s)->sin_addr) : s->sa_family == AF_INET6 ? &reinterpret_cast<const sockaddr_in6*>(s)->sin6_addr : nullptr;
+      char text[INET6_ADDRSTRLEN] = {};
+      if (at && inet_ntop(s->sa_family, at, text, sizeof text) && ip == text) found = mac;
+    }
+  });
+  return found;
+}
 std::string wake(const std::string& mac) {
   const std::string packet = wakePacket(mac);
   if (packet.empty()) return "This client has no valid MAC address.";

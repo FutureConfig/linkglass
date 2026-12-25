@@ -161,7 +161,13 @@ void empty(const R& r, std::string_view title, std::string_view text);
     It rewrites the change to fit what is picked, and says in `wrong` what isn't right yet. */
 using Form = std::function<float(const R& r, net::Change& c, std::string& wrong, bool draw)>;
 /** Opens a box that says what a change will do, and sends it once that is confirmed. With `enter` the Enter key does that too, for a form to type into. */
-void ask(const net::Change& c, Form form = {}, bool enter = false);
+void ask(const net::Change& c, Form form = {}, bool enter = false, float w = 460);
+/** The field of a form that has the focus, for the box around it to keep it in sight. */
+struct InFocus {
+  const TextField* field = nullptr;
+  R at;
+};
+extern InFocus inFocus;
 /** The lines of a form, under each other: a name, and beside it something to type into, to open or to pick from. */
 struct Lines {
   R r;
@@ -173,6 +179,8 @@ struct Lines {
   void name(const char* s) const;
   /** Something that can't be changed here. */
   void says(const char* label, const std::string& value, std::string_view sub = {});
+  /** A sentence about the line above it. */
+  void note(std::string_view text);
   /** One of several that are all in sight. Returns the one that was clicked, or -1. `value` says under them what it is here. */
   int pick(const char* label, const std::vector<std::string>& items, int cur, std::string_view value = {});
   /** A field to type into, `w` wide or as wide as there is room, with a unit behind it. With `list` there is a button at its end that opens one. True when the text has changed. */
@@ -195,6 +203,17 @@ void editForward(const net::Forward* f);
 void editRecord(const net::DnsRecord* d);
 void editRegions();
 void editFilter(const net::ContentFilter* f);
+/** A new one begins with these two zones. */
+void editPolicy(const net::Policy* p, const std::string& from = {}, const std::string& to = {});
+void movePolicy(const net::Policy& p);
+/** The settings of a port, of a radio by its name, and of a Wi-Fi network. With `channel`, that one is picked already. */
+void editPort(const std::string& mac, int idx);
+void editRadio(const std::string& mac, const std::string& name, int channel = 0);
+void editWifi(const std::string& id);
+/** What can be done with a custom policy, for the panel about it. */
+std::vector<Tool> policyTools(const net::Policy& p);
+/** The id of the policy that was added or edited just now, once. */
+std::string policyMade();
 /** A button that opens it. Dimmed when it can't be done, with the reason in a hint. */
 void changeButton(const R& r, const net::Change& c, std::string_view label, int style = B_PLAIN);
 /** Says so in place of a list the console hasn't given, `what` being "policies" or the like. False if it has. */

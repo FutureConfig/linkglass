@@ -71,10 +71,7 @@ void socket(const net::Device& d, const net::Port& p, const R& r) {
       if (lit) c = speedColor(p.speed), a = 0.24f + 0.32f * heat(load), s = p.speed >= 1000 ? fc::fmt(p.speed % 1000 ? "%.1f G" : "%.0f G", p.speed / 1000.0) : std::to_string(p.speed) + " M";
       break;
     case 1:
-      if (lit || !p.networkId.empty()) {
-        const net::Network* w = N->network(p.networkId);
-        if (w) c = hueOf(w), s = w->name, a = lit ? 0.34f : 0.10f;
-      }
+      if (const net::Network* w = N->network(p)) c = hueOf(w), s = w->name, a = lit ? 0.34f : 0.10f;
       break;
     case 2:
       if (p.feeding && lit) c = pal::up, s = fc::fmt("%.1f W", p.watts), a = 0.10f + static_cast<float>(std::min(p.watts, 30.0)) / 45;
@@ -311,7 +308,7 @@ void portList(const R& r, const net::Device& d) {
       case 0: k = a->idx - b->idx; break;
       case 1: k = compareText(plugged(d, a->idx).name, plugged(d, b->idx).name); break;
       case 2: {
-        const net::Network *x = N->network(a->networkId), *y = N->network(b->networkId);
+        const net::Network *x = N->network(*a), *y = N->network(*b);
         k = compareText(x ? x->name : "", y ? y->name : "");
         break;
       }
@@ -341,7 +338,7 @@ void portList(const R& r, const net::Device& d) {
     const Color ink = on ? acc(pal::cyan) : col(lit ? pal::text : pal::dim);
     t.put(w, 0, std::to_string(p.idx), ink);
     t.put(w, 1, !p.on ? "Disabled" : lit ? what.name : p.name, what.quiet && !on ? col(pal::dim) : ink);
-    const net::Network* net = what.wan ? nullptr : N->network(p.networkId);
+    const net::Network* net = what.wan ? nullptr : N->network(p);
     const R nc = t.cell(w, 2);
     if (what.gear && !what.wan && p.tagged != net::Port::NoneOf) textC(nc.x + 8, nc.cy(), F_BODY, col(pal::text3), "All networks");
     else if (net) networkTag(nc.x + 8, nc.cy(), net, nc.w - 12);
@@ -401,14 +398,17 @@ std::vector<Fact> portFacts(const net::Device& d) {
     }
   }
   if (p->top > 0 && (!lit || p->top != p->speed)) f.push_back({"Max Speed", net::speedName(p->top)});
-  const net::Network* net = N->network(p->networkId);
+  const net::Network* net = N->network(*p);
   f.push_back({"Native Network", net ? net->name : "None", net ? pal::text : pal::dim, std::nullopt, false, -1, net});
-  if (p->tagged == net::Port::All) f.push_back({"Tagged VLANs", "All"});
-  else if (p->tagged == net::Port::Some) f.push_back({"Tagged VLANs", fc::plural(static_cast<long long>(N->networks.size()) - 1 - static_cast<long long>(p->excluded.size()), "network", "networks")});
-  else f.push_back({"Tagged VLANs", "None"});
+  std::vector<std::string> tagged;
+  for (const net::Network& x : N->networks)
+    if (&x != net && std::find(p->excluded.begin(), p->excluded.end(), x.id) == p->excluded.end()) tagged.push_back(x.name);
+  const bool some = p->tagged == net::Port::Some && !tagged.empty();
+  f.push_back({"Tagged VLANs", some ? fc::listOf(tagged) : p->tagged == net::Port::All ? "All" : "None"});
   if (p->isolated) f.push_back({"Port Isolation", "On"});
+  if (p->held) f.push_back({"Speed Setting", "Fixed, " + net::speedName(p->held)});
   if (p->poe) {
-    f.push_back({"PoE", p->feeding ? fc::fmt("%.1f W", p->watts) + (p->poeClass.empty() ? "" : ", " + p->poeClass) : "Not in use", p->feeding ? pal::text : pal::dim});
+    f.push_back({"PoE", p->feeding ? fc::fmt("%.1f W", p->watts) + (p->poeClass.empty() ? "" : ", " + p->poeClass) : p->poeMode == "off" ? "Off" : "Not in use", p->feeding ? pal::text : pal::dim});
     if (p->feeding) f.back().change = net::Change{net::Change::PowerCycle, d.mac, p->idx}, f.back().act = "Power Cycle";
   }
   if (p->bundle) f.push_back({"Link Aggregation", p->bundle == p->idx ? "Primary port" : "With port " + std::to_string(p->bundle)});
@@ -439,7 +439,8 @@ std::vector<Fact> portFacts(const net::Device& d) {
 std::vector<Fact> deviceFacts(const net::Device& d) {
   std::vector<Fact> f;
   f.push_back({"Model", d.model.empty() ? d.code : d.model});
-  if (!d.online()) f.push_back({"Status", net::stateName(d) + (d.seen > 0 ? ", last seen " + fc::agoOf(d.seen) : ""), pal::badText});
+  if (!d.online()) f.push_back({"Status", net::stateName(d) + (d.seen > 0 ? ", last seen " + fc::agoOf(d.seen) : ""), d.updating() ? pal::warn : pal::badText});
+  else if (d.state != 1) f.push_back({"Status", net::stateName(d), pal::warn});
   if (const net::Device* up = N->device(d.upMac)) f.push_back({"Uplink", up->name + (d.upWired ? d.upPort ? ", port " + std::to_string(d.upPort) : "" : " (wireless)"), pal::text, View{Page::Device, up->mac}});
   if (d.upSpeed && d.kind != net::Kind::Gateway && d.upWired) f.push_back({"Uplink Speed", net::speedName(d.upSpeed), d.upSpeed < 1000 ? pal::warn : pal::text});
   if (d.cpu >= 0) f.push_back({"CPU", fc::fmt("%.0f%%", d.cpu), pal::text, std::nullopt, false, static_cast<float>(d.cpu / 100)});
@@ -450,7 +451,14 @@ std::vector<Fact> deviceFacts(const net::Device& d) {
   else if (d.temp > -200) f.push_back({"Temperature", fc::fmt("%.0f \xC2\xB0""C", d.temp), d.hot ? pal::badText : pal::text});
   for (const net::Device::Disk& k : d.disks)
     if (k.size > 0) f.push_back({k.name, amount(k.used) + " of " + amount(k.size), pal::text, std::nullopt, false, static_cast<float>(k.used / k.size)});
-  if (!d.version.empty()) f.push_back({"Firmware", d.version + (d.upgradable ? d.nextVersion.empty() ? " (update available)" : " (" + d.nextVersion + " available)" : "")});
+  if (!d.version.empty()) {
+    f.push_back({"Firmware", d.version + (!d.upgradable ? "" : d.nextVersion.empty() ? " (update available)" : " (" + net::versionText(d.nextVersion) + " available)")});
+    if (d.upgradable && !d.nextVersion.empty()) f.back().change = net::installing(d, false), f.back().act = "Update";
+  }
+  if (!d.lastVersion.empty()) {
+    f.push_back({"Previous Version", net::versionText(d.lastVersion)});
+    f.back().change = net::installing(d, true), f.back().act = "Revert";
+  }
   if (d.kind != net::Kind::Gateway && !d.ip.empty()) f.push_back({"IP Address", d.ip, pal::text, std::nullopt, true});
   f.push_back({"MAC Address", d.mac, pal::text, std::nullopt, true});
   if (d.uptime > 0 && d.online()) f.push_back({"Uptime", fc::spanOf(d.uptime)});
@@ -468,6 +476,20 @@ std::vector<Fact> deviceSettings(const net::Device& d) {
   }
   f.push_back({"Locate", d.locating ? "LED flashing" : "Off", d.locating ? pal::text : pal::dim});
   f.back().change = C{C::Locate, d.mac, 0, !d.locating};
+  return f;
+}
+/** What is set for its radios. What they do is on their cards, and can be something else. */
+std::vector<Fact> radioFacts(const net::Device& d) {
+  std::vector<Fact> f;
+  for (const net::Radio& r : d.radios) {
+    const bool off = r.powerMode == "disabled";
+    f.push_back({net::bandName(r.band), off ? "Disabled" : "", pal::dim, std::nullopt, false, -1, nullptr, true});
+    f.back().act = "Edit", f.back().no = net::barred(*N, net::setting(d, r)), f.back().run = [mac = d.mac, name = r.name] { editRadio(mac, name); };
+    if (off) continue;
+    f.push_back({"Channel", (r.setChannel ? std::to_string(r.setChannel) : r.channel ? "Auto (" + std::to_string(r.channel) + ")" : "Auto") + (r.setWidth ? ", " + std::to_string(r.setWidth) + " MHz" : "")});
+    f.push_back({"Transmit Power", net::powerName(net::setupOf(r)) + (r.powerMode != "custom" && r.power > 0 ? fc::fmt(" (%.0f dBm)", r.power) : "")});
+    f.push_back({"Minimum RSSI", r.floor ? dbm(r.floor) : "Off", r.floor ? pal::text : pal::dim});
+  }
   return f;
 }
 std::vector<Fact> lineFacts() {
@@ -781,7 +803,9 @@ void side(const R& r, const net::Device& d) {
     const std::vector<Fact> own = deviceFacts(d);
     if (!g_picked.empty()) {
       const std::string title = portsName(g_picked);
-      y = factPanel({r.x, y, r.w, 0}, title, pal::cyan, g_picked.size() == 1 ? plugged(d, *g_picked.begin()).name : "", portFacts(d), draw) + kGap;
+      std::vector<Tool> edit;
+      if (const net::Port* p = d.port(*g_picked.begin()); p && g_picked.size() == 1) edit = {{"Edit", [mac = d.mac, idx = p->idx] { editPort(mac, idx); }, net::barred(*N, net::setting(*N, d, *p))}};
+      y = factPanel({r.x, y, r.w, 0}, title, pal::cyan, g_picked.size() == 1 ? plugged(d, *g_picked.begin()).name : "", portFacts(d), draw, {}, edit) + kGap;
       const std::vector<int> ports(g_picked.begin(), g_picked.end());
       if (d.kind == net::Kind::Switch && d.online()) y = macPanel({r.x, y, r.w, 0}, d, ports, draw) + kGap;
       y = plugPanel({r.x, y, r.w, 0}, d, ports, draw) + kGap;
@@ -789,6 +813,7 @@ void side(const R& r, const net::Device& d) {
     if (gate)
       if (const std::vector<Fact> f = lineFacts(); !f.empty()) y = factPanel({r.x, y, r.w, 0}, "INTERNET", pal::down, "", f, draw) + kGap;
     y = factPanel({r.x, y, r.w, 0}, "SETTINGS", pal::orange, "", deviceSettings(d), draw) + kGap;
+    if (!d.radios.empty()) y = factPanel({r.x, y, r.w, 0}, "RADIOS", pal::up, "", radioFacts(d), draw) + kGap;
     y = factPanel({r.x, y, r.w, 0}, "DETAILS", pal::cyan, "", own, draw) + kGap;
     if (ap) y = wifiNames({r.x, y, r.w, 0}, d, draw) + kGap;
     return y;
@@ -830,6 +855,7 @@ void devicePage(const R& page) {
   } else {
     int used = 0;
     for (const net::Port& p : d->ports) used += p.up;
+    if (d->state != 1) about.push_back(net::stateName(*d));
     if (ap) about.push_back(fc::plural(d->clients ? d->clients : static_cast<int>(N->onDevice.count(d->mac) ? N->onDevice.at(d->mac).size() : 0), "client", "clients"));
     else about.push_back(std::to_string(used) + " of " + std::to_string(d->ports.size()) + " ports in use");
     if (d->poeBudget > 0) about.push_back(fc::fmt("%.0f of %.0f W PoE", d->poeUsed, d->poeBudget));

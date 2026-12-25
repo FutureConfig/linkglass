@@ -1,11 +1,12 @@
 // The boxes in which something is set, added or edited. Each is a form in the box that asks before a change: that says
 // under it what the change will do, and sends it.
-#include "../app.h"
+#include "forms.h"
 
 namespace app {
 
 // ---- the lines of a form -------------------------------------------------------------------------------------------
 static const char* const kDown = "M4.5 6.500l3.500 3.500 3.500-3.500";
+InFocus inFocus;
 
 void Lines::name(const char* s) const {
   if (draw) textC(r.x, y + 13, F_BODY, col(pal::dim), s);
@@ -29,6 +30,10 @@ void Lines::says(const char* label, const std::string& value, std::string_view s
   }
   y += 38;
 }
+void Lines::note(std::string_view text) {
+  constexpr float kLine = 17;
+  y += para({r.x + names + 2, y - 4, r.w - names - 2, 0}, F_SMALL, col(pal::dim), text, kLine, draw) + 8;
+}
 bool Lines::type(const char* label, TextField& f, std::string_view placeholder, float w, std::string_view unit, bool* list) {
   name(label);
   bool changed = false;
@@ -37,6 +42,7 @@ bool Lines::type(const char* label, TextField& f, std::string_view placeholder, 
     const float room = r.w - names - (list ? 34 : 0);
     const R b{r.x + names, y - 2, w > 0 ? std::min(w, room) : room, 30};
     changed = textField(f, b, placeholder);
+    if (f.focused) inFocus = {&f, b};
     textC(b.r() + 10, b.cy(), F_BODY, col(pal::dim), unit);
     if (list) {
       const R k{b.r() + 4, b.y, 30, 30};
@@ -58,7 +64,9 @@ bool Lines::write(const char* label, TextField& f, std::string_view placeholder,
   bool changed = false;
   if (draw) {
     fields.push_back(&f);
-    changed = textArea(f, {r.x + names, y - 2, r.w - names, h}, placeholder, most);
+    const R b{r.x + names, y - 2, r.w - names, h};
+    changed = textArea(f, b, placeholder, most);
+    if (f.focused) inFocus = {&f, b};
     if (changed) dirty(2);
   }
   y += h + 8;
@@ -108,18 +116,14 @@ bool chip(const R& b, std::string_view label, bool on) {
   return clicked(b);
 }
 
-namespace {
-using net::Change;
-
-/** Whether each of the words is somewhere in it. */
+namespace forms {
 bool has(const std::string& s, const std::string& typed) {
   const std::string all = fc::lower(s);
   for (const std::string& w : fc::split(fc::lower(typed), ' '))
     if (!w.empty() && all.find(w) == std::string::npos) return false;
   return true;
 }
-bool in_(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
-/** As many of the names as there is room for: "Ads, Malware and 12 more". */
+bool among(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 std::string shortly(const std::vector<std::string>& v, float room) {
   std::string s = v.empty() ? "" : v[0] + (v.size() > 1 ? fc::fmt(" and %zu more", v.size() - 1) : "");
   std::string names = v.empty() ? "" : v[0];
@@ -131,8 +135,6 @@ std::string shortly(const std::vector<std::string>& v, float room) {
   }
   return s;
 }
-using Make = std::function<std::vector<Choice>(const std::string&)>;
-/** The same list, with a mark at the one that is picked. */
 Make marked(Make make, const std::string& picked) {
   return [make, picked](const std::string& typed) {
     std::vector<Choice> v = make(typed);
@@ -140,35 +142,31 @@ Make marked(Make make, const std::string& picked) {
     return v;
   };
 }
-/** Opens a list to pick several from. Those that are picked when it opens come first. `name` is for one of them that isn't in the list. */
-void several(const R& at, std::string_view hint, std::shared_ptr<std::vector<std::string>> picked, Make all, std::function<std::string(const std::string&)> name) {
+void several(const R& at, std::string_view hint, List picked, Make all, std::function<std::string(const std::string&)> name) {
   choose(at, hint, [picked, all, name, first = *picked](const std::string& typed) {
     std::vector<Choice> v = all(typed);
     for (const std::string& key : first)
       if (std::none_of(v.begin(), v.end(), [&](const Choice& c) { return c.key == key; }) && has(name(key), typed)) v.push_back({key, name(key), ""});
-    for (Choice& c : v) c.on = in_(*picked, c.key);
-    std::stable_partition(v.begin(), v.end(), [&](const Choice& c) { return in_(first, c.key); });
+    for (Choice& c : v) c.on = among(*picked, c.key);
+    std::stable_partition(v.begin(), v.end(), [&](const Choice& c) { return among(first, c.key); });
     return v;
   }, [picked](const std::string& key) {
     if (const auto it = std::find(picked->begin(), picked->end(), key); it != picked->end()) picked->erase(it);
     else picked->push_back(key);
   }, true);
 }
-using List = std::shared_ptr<std::vector<std::string>>;
 List listOf(const std::vector<std::string>& v) { return std::make_shared<std::vector<std::string>>(v); }
 std::vector<std::string> named(const std::vector<std::string>& keys, const std::function<std::string(const std::string&)>& name) {
   std::vector<std::string> v;
   for (const std::string& k : keys) v.push_back(name(k));
   return v;
 }
-/** A whole number, `none` for an empty field, or -1 for anything else. */
 int number(const TextField& f, int none) {
   const std::string s = fc::trim(f.value());
   if (s.empty()) return none;
   return s.size() > 9 || s.find_first_not_of("0123456789") != std::string::npos ? -1 : atoi(s.c_str());
 }
 
-/** A client by its address, or an address that was typed. */
 std::vector<Choice> addressChoices(const std::string& typed) {
   std::vector<Choice> v;
   uint32_t ip;
@@ -180,6 +178,98 @@ std::vector<Choice> addressChoices(const std::string& typed) {
   }
   return v;
 }
+std::vector<Choice> networkChoices(const std::string& typed) {
+  std::vector<Choice> v;
+  for (const net::Network& w : N->networks)
+    if (has(w.name + " " + w.subnet, typed)) v.push_back({w.id, w.name, net::subnetText(w), I_NETWORKS, acc(hueOf(&w))});
+  return v;
+}
+std::string networkName(const std::string& id) { return N->network(id) ? N->network(id)->name : "Unknown"; }
+std::vector<Choice> countryChoices(const std::string& typed) {
+  static const std::vector<std::pair<std::string, std::string>> all = [] {
+    std::vector<std::pair<std::string, std::string>> v;  // by what Windows calls them
+    EnumSystemGeoNames(GEOCLASS_NATION, [](PWSTR geo, LPARAM to) -> BOOL {
+      const std::string code = fc::utf8(geo);
+      if (code.size() == 2 && isupper(static_cast<unsigned char>(code[0])) && isupper(static_cast<unsigned char>(code[1])) && countryName(code) != code) reinterpret_cast<decltype(v)*>(to)->push_back({code, countryName(code)});
+      return TRUE;
+    }, reinterpret_cast<LPARAM>(&v));
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return compareText(a.second, b.second) < 0; });
+    return v;
+  }();
+  std::vector<Choice> v;
+  for (const auto& [code, name] : all)
+    if (has(name + " " + code, typed)) v.push_back({code, name, code});
+  return v;
+}
+void begin(TextField& f) { f.focused = true, f.anchor = 0; }
+/** The parts of a text with commas, spaces or ends of lines between them. */
+static std::vector<std::string> partsOf(std::string s) {
+  std::replace_if(s.begin(), s.end(), [](char c) { return c == '\n' || c == ',' || c == ';' || c == '\t'; }, ' ');
+  return fc::split(s, ' ');
+}
+std::vector<std::string> domainsOf(const TextField& f) {
+  std::vector<std::string> v;
+  for (std::string d : partsOf(fc::lower(f.value()))) {
+    if (const size_t at = d.find("://"); at != std::string::npos) d = d.substr(at + 3);
+    d = d.substr(0, d.find('/'));
+    if (!d.empty() && !among(v, d)) v.push_back(d);
+  }
+  return v;
+}
+std::vector<std::string> addressesOf(const TextField& f) {
+  std::string s = f.value();
+  for (const char* gap : {" -", "- "})  // a range is one, also with spaces in it
+    for (size_t at = s.find(gap); at != std::string::npos; at = s.find(gap)) s.replace(at, 2, "-");
+  std::vector<std::string> v;
+  for (const std::string& a : partsOf(s))
+    if (!a.empty() && !among(v, a)) v.push_back(a);
+  return v;
+}
+
+Times::Times(const net::Hours& h) : days(h.days), whole(h.from == h.until) {
+  auto clock = [](int m) { return fc::fmt("%02d:%02d", m / 60 % 24, m % 60); };
+  from.set(clock(whole ? 21 * 60 : h.from)), until.set(clock(whole ? 7 * 60 : h.until));
+}
+net::Hours Times::hours(std::string& wrong) const {
+  net::Hours h{days};
+  if (whole) return h;
+  h.from = net::minutesOf(from.value()), h.until = net::minutesOf(until.value());
+  if (h.from < 0 || h.until < 0) wrong = "Enter times such as 21:00.", h.from = h.until = 0;
+  else if (h.from == h.until) wrong = "Enter two different times, or select All Day.";
+  return h;
+}
+void Times::lines(Lines& l) {
+  constexpr float kApart = 5;
+  static const char* const names[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+  const float x = l.r.x + l.names, cw = std::min(52.f, (l.r.w - l.names - 6 * kApart) / 7);
+  l.name("Days");
+  for (int i = 0; l.draw && i < 7; i++)
+    if (chip({x + i * (cw + kApart), l.y, cw, 26}, names[i], days >> i & 1)) days ^= 1 << i, dirty(2);
+  l.y += 38;
+  l.name("Time");
+  if (l.draw) {
+    if (checkbox(x + 7 * cw + 6 * kApart - 74, l.y + 4, "All Day", whole)) whole = !whole, dirty(2);
+    if (!whole) {
+      bool typed = false;
+      for (TextField* f : {&from, &until}) {
+        const R b{f == &from ? x : x + 90, l.y - 1, 66, 28};
+        l.fields.push_back(f);
+        typed |= textField(*f, b, f == &from ? "21:00" : "07:00");
+        if (f->focused) inFocus = {f, b};
+      }
+      textC(x + 78, l.y + 13, F_BODY, col(pal::dim), "to", 1);
+      if (typed) dirty(2);
+      std::string wrong;
+      if (const net::Hours h = hours(wrong); wrong.empty() && h.from > h.until) textC(x + 164, l.y + 13, F_SMALL, col(pal::dim), "next day");
+    }
+  }
+  l.y += 42;
+}
+}  // namespace forms
+using namespace forms;
+
+namespace {
+using net::Change;
 
 // ---- a client, and a device ---------------------------------------------------------------------------------------
 /** What is typed in megabits a second, in the console's kilobits. -1 for no limit, 0 for what is no speed. */
@@ -359,22 +449,6 @@ struct RegionForm {
   net::Regions g;
   List codes;
 };
-std::vector<Choice> countryChoices(const std::string& typed) {
-  static const std::vector<std::pair<std::string, std::string>> all = [] {
-    std::vector<std::pair<std::string, std::string>> v;  // by what Windows calls them
-    EnumSystemGeoNames(GEOCLASS_NATION, [](PWSTR geo, LPARAM to) -> BOOL {
-      const std::string code = fc::utf8(geo);
-      if (code.size() == 2 && isupper(static_cast<unsigned char>(code[0])) && isupper(static_cast<unsigned char>(code[1])) && countryName(code) != code) reinterpret_cast<decltype(v)*>(to)->push_back({code, countryName(code)});
-      return TRUE;
-    }, reinterpret_cast<LPARAM>(&v));
-    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return compareText(a.second, b.second) < 0; });
-    return v;
-  }();
-  std::vector<Choice> v;
-  for (const auto& [code, name] : all)
-    if (has(name + " " + code, typed)) v.push_back({code, name, code});
-  return v;
-}
 float regionForm(const std::shared_ptr<RegionForm>& s, const R& r, Change& c, bool draw) {
   Lines l{r, draw};
   net::Regions& g = s->g;
@@ -396,29 +470,11 @@ struct FilterForm {
   List networks, clients, categories;
   TextField name, blocked, allowed;
 };
-std::vector<Choice> networkChoices(const std::string& typed) {
-  std::vector<Choice> v;
-  for (const net::Network& w : N->networks)
-    if (has(w.name + " " + w.subnet, typed)) v.push_back({w.id, w.name, net::subnetText(w), I_NETWORKS, acc(hueOf(&w))});
-  return v;
-}
 std::vector<Choice> topicChoices(const std::string& typed) {
   std::vector<Choice> v;
   for (const std::string& t : N->topics)
     if (has(net::topicName(t), typed)) v.push_back({t, net::topicName(t), ""});
   std::stable_partition(v.begin(), v.end(), [](const Choice& c) { return c.key == "ADVERTISEMENT"; });  // what most people come for
-  return v;
-}
-/** One in each line, or with commas or spaces between them. From an address of a website, its domain is taken. */
-std::vector<std::string> domainsOf(const TextField& f) {
-  std::vector<std::string> v;
-  std::string s = fc::lower(f.value());
-  std::replace_if(s.begin(), s.end(), [](char c) { return c == '\n' || c == ',' || c == ';' || c == '\t'; }, ' ');
-  for (std::string d : fc::split(s, ' ')) {
-    if (const size_t at = d.find("://"); at != std::string::npos) d = d.substr(at + 3);
-    d = d.substr(0, d.find('/'));
-    if (!d.empty() && !in_(v, d)) v.push_back(d);
-  }
   return v;
 }
 float filterForm(const std::shared_ptr<FilterForm>& s, const R& r, Change& c, std::string& wrong, bool draw) {
@@ -427,11 +483,10 @@ float filterForm(const std::shared_ptr<FilterForm>& s, const R& r, Change& c, st
   l.type("Name", s->name, "Ads");
   if (const int hit = l.pick("Applies To", {"Networks", "Clients"}, s->byClient); hit >= 0) s->byClient = hit != 0, dirty(2);
   const float room = r.w - l.names - 46;
-  auto network = [](const std::string& id) { return N->network(id) ? N->network(id)->name : std::string("Unknown"); };
   auto client = [](const std::string& mac) { return nameFor(mac); };
-  if (l.open(s->byClient ? "Clients" : "Networks", s->byClient ? shortly(named(*s->clients, client), room) : shortly(named(*s->networks, network), room), "Select")) {
+  if (l.open(s->byClient ? "Clients" : "Networks", s->byClient ? shortly(named(*s->clients, client), room) : shortly(named(*s->networks, networkName), room), "Select")) {
     if (s->byClient) several(l.at, "Name or IP address", s->clients, clientChoices, client);
-    else several(l.at, "Network", s->networks, networkChoices, network);
+    else several(l.at, "Network", s->networks, networkChoices, networkName);
   }
   if (l.open("Categories", shortly(named(*s->categories, net::topicName), room), "Select")) several(l.at, "Category", s->categories, topicChoices, net::topicName);
   l.write("Blocked Domains", s->blocked, "One in each line", 2, 20000);
@@ -453,8 +508,6 @@ float filterForm(const std::shared_ptr<FilterForm>& s, const R& r, Change& c, st
   c = net::saving(f, s->old ? &*s->old : nullptr);
   return l.end();
 }
-/** Focuses a field, with what is in it selected. */
-void begin(TextField& f) { f.focused = true, f.anchor = 0; }
 }  // namespace
 
 void editLimit(const std::string& mac) {

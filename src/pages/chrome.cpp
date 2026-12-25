@@ -31,8 +31,13 @@ struct {
   TextField field;       // for a name or an address
   Form form;             // what can still be picked
   bool enter = false;    // whether the Enter key confirms it
+  float w = 460;         // how wide the box is
   bool touched = false;  // somebody has begun to fill it in, so that what is missing is worth a warning
   float top = 0, high = 0;  // while there is such a form the box keeps its place, in a window of this height
+  float bottom = 0;         // where the box ends
+  Scroll scroll;            // of the form, in a window that hasn't room for all of it
+  const TextField* seen = nullptr;  // the field it was scrolled to last
+  bool used = false;                // something was typed or clicked in it, which a click beside the box doesn't throw away
 } g_confirm;
 double g_told = 0;  // the change whose result that box has shown
 std::mutex g_newsMu;
@@ -54,7 +59,7 @@ const std::vector<net::Sample>& traceOf(const std::string& mac) {
 }
 
 int levelOf(const net::Device& d) {
-  int l = d.online() ? 0 : 2;
+  int l = d.updating() ? 1 : d.online() ? 0 : 2;
   for (const net::Check& c : checksNow())
     if (c.where == net::Check::OnDevice && c.id == d.mac) l = std::max(l, c.level);
   return l;
@@ -150,12 +155,12 @@ void sidebar(const R& r) {
     const int level = levelOf(d);
     mark(b.x + 20, b.cy(), level);
     // The name first; its traffic takes what is left.
-    const std::string state = d.online() ? "" : net::stateName(d);
+    const std::string state = d.online() && !d.updating() ? "" : net::stateName(d);
     const float whole = b.r() - 10 - (b.x + 38), sw = state.empty() ? 0 : textW(F_SMALL, state) + 10;
     const float left = whole - textC(b.x + 38, b.cy(), F_BODY, col(on || hov ? pal::text : pal::text3), fit(F_BODY, d.name, whole - sw)) - 10;
     const R spark{b.r() - 10 - std::min(62.f, left), b.y + 6, std::min(62.f, left), 18};
     if (!state.empty()) {
-      textC(b.r() - 10, b.cy(), F_SMALL, col(pal::badText), state, 2);
+      textC(b.r() - 10, b.cy(), F_SMALL, col(d.updating() ? pal::warn : pal::badText), state, 2);
     } else if (spark.w >= 30) {
       Dyn moves;
       const auto& s = traceOf(d.mac);
@@ -528,10 +533,63 @@ void keepFresh(const net::Change& c) {
   if (c.kind == C::Type) live->want("types", 86400);
   if (c.kind == C::Host) live->want("site", 3600), live->want("dns", 30);  // no other name should be the same
   if (c.kind == C::Exclude) live->want("exclusions", 5);
+  if (net::aboutSetup(c) || net::aboutPolicy(c)) live->want(net::parts(c)[0].c_str(), 5);
+  if (c.kind == C::SetRadio) live->want("allowed", 600), live->want("tuning", 60), live->want("scans", 120);
   if (!net::aboutItem(c)) return;
   live->want(net::parts(c)[0].c_str(), 5);
   if (std::holds_alternative<net::DnsRecord>(*c.item)) live->want("site", 3600);
   if (std::holds_alternative<net::ContentFilter>(*c.item)) live->want("topics", 3600);
+}
+/** What it does to the connection of the PC this runs on, for one that does something to it. */
+std::string toThisPc(const net::Change& c) {
+  using C = net::Change;
+  switch (c.kind) {
+    case C::Internet: return "This is the PC Linkglass runs on.";
+    case C::Reconnect: return "This is the PC Linkglass runs on, which is offline until then.";
+    case C::Wifi: return "This PC is connected to it. To enable it again you will need another connection to the console.";
+    case C::FullScan: return "This PC is connected through it and can lose its connection.";
+    case C::SetPort: return "This PC is connected through this port. If it loses its connection, the change can't be undone from here.";
+    case C::SetRadio: return std::string("This PC is connected through it and is offline for ") + net::radioOff(*N, c) + ".";
+    case C::SetWifi: {
+      const auto *w = c.setup ? std::get_if<net::WifiSetup>(c.setup.get()) : nullptr, *was = c.shown ? std::get_if<net::WifiSetup>(c.shown.get()) : nullptr;
+      const bool key = w && w->password, off = w && was && !w->off.empty() && !net::sameTimes(w->off, was->off);
+      if (off) return std::string("This PC is connected to it") + (key ? ", and needs the new password to connect again. " : ". ") + "While the network is off, it needs another connection to the console.";
+      return key ? "This PC is connected to it, and needs the new password to connect again." : "This PC is connected to it and is offline for a moment.";
+    }
+    default: return "This PC is connected through it and goes offline as well.";
+  }
+}
+/** Whether the button that sends it is red: something goes off or away by it. */
+bool grave(const net::Change& c) {
+  using C = net::Change;
+  switch (c.kind) {
+    case C::Restart:
+    case C::PowerCycle:
+    case C::Update:
+    case C::Revert:
+    case C::Remove:
+    case C::Delete:
+    case C::Forget: return true;
+    case C::FullScan: return N->device(c.id) && !N->device(c.id)->scanRadio;
+    case C::Exclude: return c.on;
+    case C::Policy:
+      if (const net::Policy* p = c.on ? N->policy(c.id) : nullptr) {
+        net::Policy then = *p;
+        then.on = true;
+        return net::opensUp(*N, then);
+      }
+      return !c.on;
+    case C::Wifi:
+    case C::Internet:
+    case C::Access:
+    case C::Create: return !c.on;
+    default: break;
+  }
+  if (c.rule) return net::opensUp(*N, *c.rule) && !(c.before && net::opensUp(*N, *c.before));
+  if (!c.setup || !c.shown) return false;
+  if (const auto *a = std::get_if<net::PortSetup>(c.shown.get()), *b = std::get_if<net::PortSetup>(c.setup.get()); a && b) return (a->on && !b->on) || (a->poe != b->poe && b->poe == "off");
+  if (const auto *a = std::get_if<net::WifiSetup>(c.shown.get()), *b = std::get_if<net::WifiSetup>(c.setup.get()); a && b) return b->password || a->lock != b->lock;
+  return false;
 }
 void confirmOver() {
   net::Change& c = g_confirm.what;
@@ -541,7 +599,7 @@ void confirmOver() {
   keepFresh(c);
   if (form && active() && (in.pressed || !in.keys.empty() || !in.chars.empty())) g_confirm.touched = true;
   const bool note = c.kind == net::Change::Note;
-  const float w = 460, inner = w - 48;
+  const float w = std::min(allowed && !masked() ? g_confirm.w : 460.f, G.W - 40), inner = w - 48;  // a wide form comes after the question whether changes are allowed
   std::string wrong;
   const float formH = form ? g_confirm.form({0, 0, inner, 0}, c, wrong, false) : 0;
   if (form) g_confirm.title = net::question(*N, c);  // it goes with what is picked
@@ -566,23 +624,43 @@ void confirmOver() {
   } else {
     for (const std::string& s : net::effects(*N, c)) say.push_back({s, col(pal::text2)});
     if (std::any_of(N->clients.begin(), N->clients.end(), [&](const net::Client& k) { return isThisPc(k) && net::cutsOff(*N, c, k.mac); }))
-      say.push_back({c.kind == net::Change::Internet ? "This is the PC Linkglass runs on." : c.kind == net::Change::Reconnect ? "This is the PC Linkglass runs on, which is offline until then." : c.kind == net::Change::Wifi ? "This PC is connected to it. To enable it again you will need another connection to the console." : c.kind == net::Change::FullScan ? "This PC is connected through it and can lose its connection." : "This PC is connected through it and goes offline as well.", col(pal::warn)});
+      say.push_back({toThisPc(c), col(pal::warn)});
   }
 
   const bool asking = !g_confirm.sent && (no.empty() || (g_confirm.form && !masked())), typing = asking && allowed && net::typed(c);
   const float lead = busy || mark_ >= 0 ? 26.f : 0.f, head = 34 + para({0, 0, inner, 0}, F_MED, {}, title, 24, false);
-  float need = typing ? note ? 144.f : 66.f : formH;
+  float need = typing ? note ? 144.f : 66.f : 0.f;
   for (auto& [s, ink] : say) need += para({0, 0, inner - lead, 0}, F_BODY, ink, s, 19, false) + 8;
-  const float high = need + head + 74;
+  // The form moves where there isn't room for all of it. What the change will do stays in sight.
+  const float formShown = std::min(formH, std::max(150.f, G.H - 40 - head - 74 - need));
+  const bool cut = formShown < formH;
+  if (cut) need += 8;
+  const float high = need + formShown + head + 74;
   if (!form || g_confirm.high != G.H) g_confirm.top = std::max(20.f, (G.H - high) / 2 - 20), g_confirm.high = form ? G.H : 0;
   const R box{(G.W - w) / 2, std::clamp(g_confirm.top, 20.f, std::max(20.f, G.H - high - 20)), w, high};
+  g_confirm.bottom = box.b();
+  if (form && active() && (!in.chars.empty() || (in.pressed && box.has(in.downX, in.downY)))) g_confirm.used = true;
   shadow(box, 14, 30, 0.9f);
   card(box, 14, col(pal::panel), col(0x2A3348));
   para({box.x + 24, box.y + 20, inner, 200}, F_MED, col(pal::text), title, 24);
   float y = box.y + head;
   if (busy) moving(), spinner(box.x + 32, y + 9, 7, acc(pal::cyan));
   if (mark_ >= 0) mark(box.x + 31, y + 9, mark_);
-  if (form) y += g_confirm.form({box.x + 24, y, inner, 0}, c, wrong, true);
+  if (form) {
+    const R part{box.x + 1, y - 4, w - 2, formShown + 4};
+    inFocus = {};
+    if (cut) pushClip(part);
+    const float off = cut ? scroll(g_confirm.scroll, part, formH + 4) : 0;
+    g_confirm.form({box.x + 24, y - off, inner, 0}, c, wrong, true);
+    if (cut) {
+      popClip();
+      fill({part.x, part.b(), part.w, 1}, col(pal::border));
+      if (inFocus.field != g_confirm.seen && inFocus.field) scrollTo(g_confirm.scroll, inFocus.at.y + off - part.y - 8, inFocus.at.h + 16, part.h);
+      g_confirm.seen = inFocus.field;
+      y += 8;
+    }
+    y += formShown;
+  }
   if (typing) {
     const float fh = note ? 112.f : 34.f;
     if (note) textArea(g_confirm.field, {box.x + 24, y, inner, fh}, "Note", 2000);
@@ -595,25 +673,23 @@ void confirmOver() {
   for (auto& [s, ink] : say) y += para({box.x + 24 + lead, y, inner - lead, 400}, F_BODY, ink, s, 19) + 8;
 
   const std::string go = allowed ? net::verb(*N, c) : "Allow Changes", other = asking ? "Cancel" : "Close";
-  const net::Device* ap = c.kind == net::Change::FullScan ? N->device(c.id) : nullptr;
-  const bool grave = allowed && (c.kind == net::Change::Restart || c.kind == net::Change::PowerCycle || (ap && !ap->scanRadio) || c.kind == net::Change::Remove || c.kind == net::Change::Delete || c.kind == net::Change::Forget || (c.kind == net::Change::Exclude && c.on) || ((c.kind == net::Change::Wifi || c.kind == net::Change::Policy || c.kind == net::Change::Internet || c.kind == net::Change::Access || c.kind == net::Change::Create) && !c.on));
   float right = box.r() - 24;
   const float by = box.b() - 24 - 34;
   if (asking) {
     const float gw = std::max(96.f, buttonW(go));
     // One change at a time, and none that would leave everything as it is.
-    const bool idle = typing ? c.text == net::present(*N, c) : form && (c.kind == net::Change::Save || c.kind == net::Change::Led || net::aboutRecord(c)) && net::shows(*N, c);
+    const bool idle = typing ? c.text == net::present(*N, c) : form && (net::aboutSetup(c) || net::aboutPolicy(c) ? net::untouched(c) : (c.kind == net::Change::Save || c.kind == net::Change::Led || net::aboutRecord(c)) && net::shows(*N, c));
     const bool can = now() >= g_confirm.ready && !(state && under(*state)) && wrong.empty() && !idle;
-    if (button({right - gw, by, gw, 34}, go, grave ? B_DANGER : B_GO, can) || ((typing || (form && g_confirm.enter)) && can && (key(VK_RETURN) || keyWith(VK_RETURN, true)))) {
+    if (button({right - gw, by, gw, 34}, go, allowed && grave(c) ? B_DANGER : B_GO, can) || ((typing || (form && g_confirm.enter)) && can && (key(VK_RETURN) || keyWith(VK_RETURN, true)))) {
       if (!allowed) cfg.changes = true, saveSettings(), g_confirm.ready = now() + 0.5;
-      else if (live->change(c)) g_confirm.sent = true;
+      else if (live->change(c)) g_confirm.sent = true, g_confirm.form = nullptr;
       dirty(2);
     }
     if (now() < g_confirm.ready) moving();
     right -= gw + 10;
   }
   const float ow = std::max(86.f, buttonW(other));
-  if (button({right - ow, by, ow, 34}, other) || key(VK_ESCAPE) || dismissed(box)) g_over = Over::None, dirty(2);
+  if (button({right - ow, by, ow, 34}, other) || key(VK_ESCAPE) || (!(form && g_confirm.used) && dismissed(box))) g_over = Over::None, dirty(2);
 }
 /** How the last changes went, for a moment each. What a box says about its own change isn't said twice. */
 void notice() {
@@ -642,8 +718,9 @@ void notice() {
     else notes.push_back({last, false, c->phase == net::Changing::Failed ? 2 : clean ? 0 : 1, done && c->works ? c->noted + (clean ? "" : ". " + c->text) : net::named(*N, c->what, c->text), clean ? 5. : 20.});
   }
   std::erase_if(notes, [](const Note& x) { return x.at == g_told || (x.since && now() - x.since > x.stay); });
-  float bottom = G.H - 22;
-  for (size_t i = notes.size(); i-- > 0;) {  // the latest at the bottom, and those from before above it
+  const bool above = g_over == Over::Confirm && g_confirm.bottom > G.H - 70;  // they would hide the buttons of a box that comes down this far
+  float y = above ? 22 : G.H - 22;
+  for (size_t i = notes.size(); i-- > 0;) {  // the latest at the edge, and those from before next to it
     Note& x = notes[i];
     if (x.at == last && g_over == Over::Confirm && g_confirm.sent) continue;
     if (!x.since) x.since = now();
@@ -651,7 +728,7 @@ void notice() {
     const double age = now() - x.since;
     const float a = static_cast<float>(std::clamp(std::min(age / 0.15, (x.stay - age) / 0.4), 0., 1.));
     const float w = std::min({G.W - kSide - 60, 640.f, textW(F_BODY, x.text) + 62}), h = std::max(40.f, para({0, 0, w - 58, 0}, F_BODY, {}, x.text, 19, false) + 21);
-    const R box{kSide + (G.W - kSide - w) / 2, bottom - h, w, h};
+    const R box{kSide + (G.W - kSide - w) / 2, above ? y : y - h, w, h};
     shadow(box, 10, 18, 0.7f * a);
     card(box, 10, col(0x131722, a), col(0x2A3348, a));
     const float cy = box.y + 20;
@@ -659,7 +736,7 @@ void notice() {
     else mark(box.x + 22, cy, x.mark);
     if (h > 41) para({box.x + 40, box.y + 11, w - 58, h}, F_BODY, col(pal::text, a), x.text, 19);
     else textC(box.x + 40, cy, F_BODY, col(pal::text, a), fit(F_BODY, x.text, w - 56));
-    bottom -= h + 8;
+    y += above ? h + 8 : -h - 8;
   }
 }
 
@@ -709,7 +786,7 @@ void settingsOver() {
   if (!N->demo) {
     line("Changes");
     if (checkbox(vx, y + 1, "Allow Changes", cfg.changes)) cfg.changes = !cfg.changes, saveSettings(), dirty(2);
-    y += 39 + para({vx + 25, y + 22, rw - 25, 40}, F_SMALL, col(pal::dim), "Restart, rename and locate devices, scan channels, manage clients, enable or disable Wi-Fi networks, and edit firewall policies, port forwards, DNS records, content filters and region blocking.", 17);
+    y += 39 + para({vx + 25, y + 22, rw - 25, 40}, F_SMALL, col(pal::dim), "Restart, update and set up devices with their ports and radios, manage clients and Wi-Fi networks, and edit firewall policies, port forwards, DNS records, content filters and region blocking.", 17);
   }
   if (!N->demo) {
     line("Notifications");
@@ -764,9 +841,9 @@ void choose(const R& anchor, std::string_view hint, std::function<std::vector<Ch
   g_choose.field.focused = true;
   g_choosing = g_fresh = true, dirty(2);
 }
-void ask(const net::Change& c, Form form, bool enter) {
+void ask(const net::Change& c, Form form, bool enter, float w) {
   if (!painting()) return;
-  g_confirm = {c, false, now() + 0.35, net::question(*N, c), {}, std::move(form), enter};
+  g_confirm = {c, false, now() + 0.35, net::question(*N, c), {}, std::move(form), enter, w};
   open(Over::Confirm);
 }
 void openSettings() { open(Over::Settings); }
@@ -774,6 +851,7 @@ bool overlayOpen() { return overlayLayer() != 0; }
 int overlayLayer() { return g_choosing ? 2 : g_over != Over::None; }
 void overlays() {
   // A tap goes down and up at once, and isn't meant for what it opened as well.
+  if (g_over != Over::Confirm && (g_confirm.form || g_confirm.what.setup)) g_confirm = {};  // what somebody typed isn't kept
   auto fresh = [] {
     if (g_fresh) in.pressed = false, in.clicks.clear();
     g_fresh = false;

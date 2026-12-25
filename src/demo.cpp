@@ -2,6 +2,8 @@
 // without one. Everything goes through the same parser as real answers. Names, addresses and figures are made up;
 // public addresses are from the ranges set aside for documentation.
 #include "demo_items.h"
+#include "demo_policies.h"
+#include "demo_settings.h"
 #include "live.h"
 #include "rules.h"
 #include "send.h"
@@ -47,7 +49,7 @@ const Gear kGear[GEAR] = {
 const int kUp[GEAR][4] = {{-1, 0, 10, 10000}, {GW, 11, 1, 10000}, {CORE, 2, 25, 10000}, {CORE, 28, 9, 10000}, {RACK, 2, 1, 1000}, {RACK, 24, 1, 1000}, {SHOP, 2, 1, 1000}};
 
 enum { HOME, THINGS, CAMS, GUESTS };
-const char* kNet[] = {"net-home", "net-things", "net-cams", "net-guests"};
+const std::vector<std::string>& kNet = kHouseNets;
 const char* kNetName[] = {"Home", "Things", "Cameras", "Guests"};
 const int kVlan[] = {1, 20, 30, 40};
 const char* kSubnet[] = {"192.168.1.1/24", "192.168.20.1/24", "192.168.30.1/24", "192.168.40.1/24"};
@@ -130,7 +132,7 @@ const Past& pastOf(int i) { return i < kAll ? kGone[i - kCount] : kLong[i - kAll
 
 std::string macOf(int i) { return i < kCount ? fc::fmt("02:00:5e:20:00:%02x", i + 1) : i < kAll ? fc::fmt("02:00:5e:20:00:f%d", i - kCount + 1) : fc::fmt("02:00:5e:20:01:%02x", i - kAll + 1); }
 std::string idOf(int i) { return fc::fmt("cl-%d", i); }
-int netOf(int i) { return i < kCount ? kWho[i].net : pastOf(i).net; }
+int netOf(int i);
 bool fixedIp(int i) { return i < 2; }
 
 /** What had been set for some of them before the app came: a note, a speed limit, and the access point they are locked to. */
@@ -192,31 +194,48 @@ Stored asItCame() {
 }
 
 // ---- what was changed from the app -------------------------------------------------------------
+using Rules = std::shared_ptr<const std::vector<HousePolicy>>;
+const Rules& rulesAsTheyCame();
+const char* const kSsid[] = {"Rivera", "Rivera Things", "Rivera Guest"};
+std::string wifiAsItCame(int s);
 /** The house as it was left. Every answer is made from a copy, so that nothing changes halfway through one. */
 struct State {
-  bool wifi[3] = {true, true, true};
-  double wifiAt[3] = {};
+  struct Ssid {
+    std::string text;            // everything that is set for it, as JSON
+    bool on = true, only3 = false;  // only3: clients without WPA3 can't connect
+    std::vector<Hours> off;      // when it isn't there
+    double at = 0, keyAt = 0;    // when it was changed or switched on, and when it got another password
+  };
+  std::array<Ssid, 3> ssids{{{wifiAsItCame(0)}, {wifiAsItCame(1)}, {wifiAsItCame(2), true, false, {{127, 60, 360}}}}};
+  Rules rules = rulesAsTheyCame();              // the firewall policies, in the order in which they are read
+  std::vector<std::pair<double, Rules>> eras;   // the same after each change, and since when
+  int made = 0;                                 // how many were added, for their ids
   struct Marks {
-    int on = -1, log = -1, report = -1;  // -1: as it came
+    int log = -1, report = -1;  // -1: as it came
     double reportAt = 0;
   };
-  std::map<std::string, Marks> policies;  // by id
-  struct Made {  // a policy made from the app
-    struct End {
-      int zone = 0;
-      std::string what = "ANY";  // in the words of the console's own interface: "MAC", "IP", "WEB"
-      std::vector<std::string> values;
-      std::string ports;
-    };
-    std::string id, name, note, action, proto = "all", ip = "BOTH";
-    End from, to;
-    bool answers = false;
-    Hours hours;
-    double since = 0;
+  std::map<std::string, Marks> builtin;         // the switches of policies that belong to the gateway, by id
+  struct Plug {
+    bool on = true, power = true;
+    int native = 0, speed = 0;  // the network of whatever isn't tagged, or -1 for none, and the speed it is held to
+    unsigned carries = 15;      // all the networks that pass, a bit for each
+    double at = 0;              // when the link was last interrupted by a change
+    bool boots = false;         // whoever is there got its power back with that
+    bool same(const Plug& o) const { return on == o.on && power == o.power && native == o.native && speed == o.speed && carries == o.carries; }
   };
-  std::vector<Made> rules;
-  int made = 0;                                 // how many there have been, for their ids
-  std::vector<std::string> first;               // those moved before the others, by id
+  std::map<std::pair<int, int>, Plug> plugs;    // the ports of the devices whose ports were changed
+  std::map<int, std::vector<std::pair<double, std::string>>> ports, radios;  // what was set for them, as JSON, and when
+  struct Tune {
+    int channel, width, dbm, floor;
+    double at = 0;
+  };
+  std::map<std::pair<int, bool>, Tune> tunes;   // the radios that were changed, by their access point, on 5 GHz or not
+  struct Firmware {
+    std::string build, next, last;  // what runs, what the console offers, and what it can go back to
+    std::string was;                // what ran until it was installed
+    double at = 0;                  // when it was told to install it
+  };
+  std::map<int, Firmware> firmware;
   struct Person {
     std::optional<std::string> name, fixed, host, note, limit;  // set from the app, or as they came
     std::optional<int> lock, type;                              // an access point, 0 for none, and a number from the catalogue
@@ -255,9 +274,71 @@ struct State {
   double u = 0;                                 // the moment of the question
 };
 thread_local const State* house = nullptr;
+std::string wifiAsItCame(int s) {
+  static const int nets[] = {HOME, THINGS, GUESTS};
+  JsonOut o;
+  o.obj().s("_id", fc::fmt("wlan-%d", s)).s("name", kSsid[s]).s("x_passphrase", "an invented password").s("networkconf_id", kNet[nets[s]]).b("enabled", true).b("is_guest", s == 2).b("l2_isolation", s == 2);
+  o.s("security", s == 2 ? "open" : "wpapsk").s("wpa_mode", "wpa2").s("wpa_enc", "ccmp").b("wpa3_support", s == 0).b("wpa3_transition", s == 0).b("wpa3_fast_roaming", false).b("wpa3_enhanced_192", false).s("pmf_mode", s ? "disabled" : "optional").b("fast_roaming_enabled", s == 0);
+  o.arr("wlan_bands").s("", "2g");
+  if (s != 1) o.s("", "5g");
+  o.end().arr("schedule_with_duration");
+  if (s == 2) {
+    o.obj().s("name", "Night").arr("start_days_of_week");
+    for (const char* d : {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}) o.s("", d);
+    o.end().n("start_hour", 1).n("start_minute", 0).n("duration_minutes", 300).end();
+  }
+  o.end();
+  if (s == 2) o.b("schedule_enabled", true);
+  return o.end().take();
+}
+/** A port that was changed, or null while it is as it came. */
+const State::Plug* plugAt(int g, int port) {
+  if (!house) return nullptr;
+  const auto it = house->plugs.find({g, port});
+  return it == house->plugs.end() ? nullptr : &it->second;
+}
+/** Whose port is only in one network: those in the study and the workshop that somebody is plugged into. */
+int ownerOf(int g, int port) {
+  for (int i = 0; i < kCount && g != CORE; i++)
+    if (kWho[i].at == g && kWho[i].port == port) return i;
+  return -1;
+}
+/** What a port supplies, in watts. */
+double wattsAt(int g, int port) {
+  static const std::map<std::pair<int, int>, double> all = {{{RACK, 2}, 10.4}, {{RACK, 11}, 6.2}, {{RACK, 12}, 5.8}, {{RACK, 13}, 6.4}, {{RACK, 14}, 5.9}, {{RACK, 16}, 4.2}, {{RACK, 18}, 3.9}, {{RACK, 24}, 9.1}, {{SHOP, 2}, 9.8}};
+  const auto it = all.find({g, port});
+  return it == all.end() ? 0 : it->second;
+}
+int netOf(int i) {
+  if (i >= kCount) return pastOf(i).net;
+  const State::Plug* p = kWho[i].band ? nullptr : plugAt(kWho[i].at, kWho[i].port);
+  return p && p->native >= 0 ? p->native : kWho[i].net;
+}
+/** The network it was in at some time, by the clock of the house. */
+int netThen(int i, double unixTime) {
+  const State::Plug* p = i < kCount && !kWho[i].band ? plugAt(kWho[i].at, kWho[i].port) : nullptr;
+  return p && unixTime < p->at ? kWho[i].net : netOf(i);
+}
+const State::Tune* tuneOf(int g, bool five) {
+  if (!house) return nullptr;
+  const auto it = house->tunes.find({g, five});
+  return it == house->tunes.end() ? nullptr : &it->second;
+}
+int channelNow(int g, bool five) { return tuneOf(g, five) ? tuneOf(g, five)->channel : five ? kAir[g - HALL].ch5 : kAir[g - HALL].ch2; }
+int widthNow(int g, bool five) { return tuneOf(g, five) ? tuneOf(g, five)->width : five ? 80 : 20; }
+int powerNow(int g, bool five) { return tuneOf(g, five) ? tuneOf(g, five)->dbm : five ? 23 : 15; }
+/** The firmware of each device, and what the console has for it besides. */
+State::Firmware firmwareOf(int g) {
+  if (house)
+    if (const auto it = house->firmware.find(g); it != house->firmware.end()) return it->second;
+  if (g == GW) return {"5.1.4.31210"};
+  if (g < HALL) return {"7.3.112.16104", "", g == SHOP ? "" : "7.2.120.15980"};
+  return {"8.0.33.17904", g == KIT ? "8.0.41.18120" : "", g == KIT ? "" : "8.0.28.17711"};
+}
+bool within(const Hours& h, double t);
 /** When the house was opened. What had been going on for some time by then goes on from there. */
 double opened(double unixTime) { return house ? std::min(house->begun, unixTime) : unixTime; }
-constexpr double kRestart = 40, kCycle = 12, kTest = 25;  // how long they take here
+constexpr double kRestart = 40, kCycle = 12, kTest = 25, kInstall = 45, kReplug = 4, kRetune = 12;  // how long they take here
 /** When a device last came back, 0 if it was never away. `off`: whether it is away right now. */
 double backAt(int g, bool& off) {
   double back = 0;
@@ -268,6 +349,12 @@ double backAt(int g, bool& off) {
   for (; house && g >= 0; g = kUp[g][0]) {
     if (auto it = house->restarted.find(g); it != house->restarted.end()) away(it->second, kRestart);
     if (auto it = house->cycled.find({kUp[g][0], kUp[g][1]}); it != house->cycled.end()) away(it->second, kRestart);
+    if (auto it = house->firmware.find(g); it != house->firmware.end()) away(it->second.at + 10, kInstall - 10);
+    if (const State::Plug* p = plugAt(kUp[g][0], kUp[g][1])) {
+      away(p->at, p->boots ? kRestart : kReplug);
+      // It has its address on the first network, and nobody finds it anywhere else.
+      if (!p->on || p->native != HOME || p->speed > kUp[g][3] || (!p->power && wattsAt(kUp[g][0], kUp[g][1]))) off = true;
+    }
   }
   return back;
 }
@@ -297,7 +384,7 @@ std::string called(int i) { return given(i).empty() ? hostOf(i) : given(i); }
 std::string ipOf(int i) {
   if (const State::Person* p = changed(i)) {
     // A new fixed IP comes with the next lease: when it is back, or a little later by itself.
-    if (p->fixed && !p->fixed->empty() && (house->u > p->fixedAt + 45 || (p->back > p->fixedAt && house->u >= p->back))) return *p->fixed;
+    if (p->fixed && !p->fixed->empty() && covers({kSubnet[netOf(i)]}, *p->fixed) && (house->u > p->fixedAt + 45 || (p->back > p->fixedAt && house->u >= p->back))) return *p->fixed;
     if (!p->ip.empty()) return p->ip;
   }
   return fc::fmt("192.168.%d.%d", netOf(i) == HOME ? 1 : kVlan[netOf(i)], fixedIp(i) ? 11 - i : i < kCount ? 100 + i * 37 % 127 : 140 + (i - kCount) * 9);
@@ -361,14 +448,35 @@ bool listening(int g, double& back) {
   return now;
 }
 int ssidOf(int i) { return kWho[i].net == HOME ? 0 : kWho[i].net == GUESTS ? 2 : 1; }
+/** Whether a network gets from a device to the gateway. */
+bool passes(int g, int net) {
+  for (; g != GW; g = kUp[g][0])
+    if (const State::Plug* p = plugAt(kUp[g][0], kUp[g][1]); p && !(p->carries >> net & 1)) return false;
+  return true;
+}
 /** The same for a client. */
 double seenAgain(int i, bool& off) {
   const Who& w = kWho[i];
   const int at = homeAt(i);
   double back = house ? backAt(at, off) : 0;
-  if (house && w.band) off |= !house->wifi[ssidOf(i)] || listening(at, back), back = std::max(back, house->wifiAt[ssidOf(i)]);
-  else if (house)
-    if (auto it = house->cycled.find({w.at, w.port}); it != house->cycled.end()) off |= house->u > it->second + 1 && house->u < it->second + kCycle, back = std::max(back, it->second + kCycle);
+  auto away = [&](double since, double takes) { off |= house->u > since + 1 && house->u < since + takes, back = std::max(back, since + takes); };
+  if (house) off |= !passes(at, netOf(i));
+  if (house && w.band) {
+    const State::Ssid& s = house->ssids[ssidOf(i)];
+    off |= !s.on || (s.only3 && w.band == 2) || listening(at, back) || std::any_of(s.off.begin(), s.off.end(), [](const Hours& h) { return within(h, house->u); });
+    back = std::max(back, s.at);
+    if (s.keyAt) away(s.keyAt, 15 + 150 * hash(i * 1.7));  // somebody goes about and types it in
+    if (const State::Tune* r = tuneOf(at, w.band == 5)) {
+      away(r->at, kRetune);
+      off |= r->floor && w.dbm < r->floor;
+    }
+  } else if (house) {
+    if (auto it = house->cycled.find({w.at, w.port}); it != house->cycled.end()) away(it->second, kCycle);
+    if (const State::Plug* p = plugAt(w.at, w.port)) {
+      away(p->at, p->boots && wattsAt(w.at, w.port) ? kCycle : kReplug);
+      off |= !p->on || p->native < 0 || p->speed > w.mbps || (!p->power && wattsAt(w.at, w.port));
+    }
+  }
   if (const State::Person* p = changed(i)) off |= p->blocked || house->u < p->back, back = std::max(back, p->back);
   return back;
 }
@@ -403,6 +511,7 @@ Flow flowOf(int i, double t) {
       if (it->second.first > 0) f.d = std::min(f.d, it->second.first / 1000.0);
       if (it->second.second > 0) f.u = std::min(f.u, it->second.second / 1000.0);
     }
+  if (const State::Plug* p = w.band ? nullptr : plugAt(w.at, w.port); p && p->speed) f.d = std::min(f.d, p->speed * 0.94), f.u = std::min(f.u, p->speed * 0.94);
   return f;
 }
 /** What goes over a device's uplink. */
@@ -651,6 +760,7 @@ const std::vector<Move>& moves(double begun) {
 }
 int channelAt(int g, bool five, double t, double u) {
   int c = five ? kAir[g - HALL].ch5 : kAir[g - HALL].ch2;
+  if (const State::Tune* r = tuneOf(g, five); r && t >= r->at) return r->channel;
   for (const Move& m : moves(opened(u))) {
     if (m.t < t) break;
     if (m.g == g && m.five == five) c = m.from;
@@ -664,13 +774,13 @@ std::vector<std::pair<std::string, int>> behind(int g, int port, double t) {
   const std::function<void(int, int)> all = [&](int d, int from) {  // everything at a device, except where it was asked from
     v.push_back({kGear[d].mac, kVlan[HOME]});
     for (int i = 0; i < kCount; i++)
-      if (placeOf(i, t) == d && present(i)) v.push_back({macOf(i), kVlan[kWho[i].net]});
+      if (placeOf(i, t) == d && present(i)) v.push_back({macOf(i), kVlan[netOf(i)]});
     for (int k = 0; k < GEAR; k++)
       if (kUp[k][0] == d && k != from && !dark(k)) all(k, d);
     if (kUp[d][0] >= 0 && kUp[d][0] != from) all(kUp[d][0], d);
   };
   for (int i = 0; i < kCount; i++)
-    if (kWho[i].at == g && kWho[i].port == port && present(i)) v.push_back({macOf(i), kVlan[kWho[i].net]});
+    if (kWho[i].at == g && kWho[i].port == port && present(i)) v.push_back({macOf(i), kVlan[netOf(i)]});
   for (int k = 0; k < GEAR; k++)
     if (kUp[k][0] == g && kUp[k][1] == port && !dark(k)) all(k, g);
   if (kUp[g][0] >= 0 && kUp[g][2] == port) all(kUp[g][0], g);
@@ -759,43 +869,88 @@ void module(JsonOut& j, int g, int n, double t) {
     if (g == GW) j.n(name, v);
     else j.s(name, fc::fmt("%.3f", v));
 }
+struct Jack {
+  int first, last;
+  const char* media;
+  bool poe;
+  int64_t caps() const { return 1 << 20 | (media[0] == 'G' ? 0b101010 : media[4] == '2' ? 1 << 13 | 1 << 8 : 1 << 8 | 1 << 5); }  // the last bit: both ends agree on one
+};
+const std::vector<Jack> kJacks[] = {
+    {{1, 8, "GE", false}, {9, 9, "GE", false}, {10, 11, "SFP+", false}},
+    {{1, 28, "SFP+", false}, {29, 32, "SFP28", false}},
+    {{1, 24, "GE", true}, {25, 26, "SFP+", false}},
+    {{1, 8, "GE", true}, {9, 10, "SFP+", false}},
+};
+std::vector<Socket> socketsOf(int g) {
+  std::vector<Socket> v;
+  for (const Jack& k : kJacks[g])
+    for (int n = k.first; n <= k.last; n++) v.push_back({n, k.poe, k.caps()});
+  return v;
+}
+/** What was set for the ports of a device by some time, as JSON. The house came with one network for each socket that somebody is plugged into. */
+std::string portsSet(int g, double by) {
+  if (house)
+    if (const auto it = house->ports.find(g); it != house->ports.end())
+      for (auto k = it->second.rbegin(); k != it->second.rend(); ++k)
+        if (k->first <= by) return k->second;
+  JsonOut j;
+  j.arr();
+  for (const Socket& s : socketsOf(g))
+    if (const int who = ownerOf(g, s.idx); who >= 0) {
+      j.obj().n("port_idx", s.idx).s("setting_preference", "auto").s("forward", "native").s("native_networkconf_id", kNet[kWho[who].net]).s("tagged_vlan_mgmt", "block_all").s("voice_networkconf_id", "");
+      if (kWho[who].net == CAMS) j.b("isolation", true);
+      j.end();
+    }
+  return j.end().take();
+}
+/** What that makes of a port. */
+State::Plug plugIn(fc::Json e) {
+  State::Plug p;
+  const std::string_view lan = e["native_networkconf_id"].view(), tagged = e["tagged_vlan_mgmt"].view(), way = e["forward"].view();
+  auto number = [](std::string_view id) { return static_cast<int>(std::find(kNet.begin(), kNet.end(), id) - kNet.begin()); };
+  p.on = way != "disabled", p.power = e["poe_mode"].view() != "off", p.speed = e["autoneg"] && !e["autoneg"].flag() ? e["speed"].i() : 0;
+  p.native = !e["native_networkconf_id"] ? HOME : lan.empty() ? -1 : number(lan);
+  if (tagged == "block_all" || way == "native") p.carries = 0;
+  if (tagged == "custom")
+    for (fc::Json x : e["excluded_networkconf_ids"]) p.carries &= ~(1u << number(x.view()));
+  if (p.native >= 0) p.carries |= 1u << p.native;
+  return p;
+}
 void ports(JsonOut& j, int g, double t, double unixTime) {
-  struct Kind {
-    int first, last;
-    const char* media;
-    bool poe;
-  };
-  static const std::vector<Kind> kinds[] = {
-      {{1, 8, "GE", false}, {9, 9, "GE", false}, {10, 11, "SFP+", false}},
-      {{1, 28, "SFP+", false}, {29, 32, "SFP28", false}},
-      {{1, 24, "GE", true}, {25, 26, "SFP+", false}},
-      {{1, 8, "GE", true}, {9, 10, "SFP+", false}},
-  };
-  static const std::map<std::pair<int, int>, double> watts = {{{RACK, 2}, 10.4}, {{RACK, 11}, 6.2}, {{RACK, 12}, 5.8}, {{RACK, 13}, 6.4}, {{RACK, 14}, 5.9}, {{RACK, 16}, 4.2}, {{RACK, 18}, 3.9}, {{RACK, 24}, 9.1}, {{SHOP, 2}, 9.8}};
   const double told = toldAt(g, t);
+  j.raw("port_overrides", portsSet(g, unixTime));
+  const fc::JsonDoc known(portsSet(g, unixTime - (t - told)));  // the device itself tells of it when it reports the next time
   j.arr("port_table");
-  for (const Kind& k : kinds[g])
+  for (const Jack& k : kJacks[g])
     for (int n = k.first; n <= k.last; n++) {
       int who = -1, gear = -1, speed = 0;
       for (int i = 0; i < kCount; i++)
         if (kWho[i].at == g && kWho[i].port == n && present(i)) who = i, speed = kWho[i].mbps;
+      fc::Json set;
+      for (fc::Json e : known.root())
+        if (e["port_idx"].i() == n) set = e;
+      const State::Plug* plug = plugAt(g, n);
       for (int i = 0; i < GEAR; i++)
         if (kUp[i][0] == g && kUp[i][1] == n && !dark(i)) gear = i, speed = kUp[i][3];
       const bool uplink = kUp[g][2] == n;
       if (uplink) speed = kUp[g][3];
+      if (plug && plug->speed) speed = std::min(speed, plug->speed);
       Flow f = who >= 0 ? flowOf(who, told) : gear >= 0 || uplink ? gearFlow(uplink ? g : gear, told) : Flow();
       if (g == CORE && uplink) f = {lineDown(told), lineUp(told)};
-      auto w = watts.find({g, n});
-      if (house && house->cycled.count({g, n}) && house->u < house->cycled.at({g, n}) + 6) w = watts.end();
-      const int net = who >= 0 ? kWho[who].net : HOME;
-      const bool access = who >= 0 && g != CORE;
-      j.obj().n("port_idx", n).s("name", fc::fmt("%s %d", k.media[0] == 'S' ? "SFP+" : "Port", n)).s("media", k.media).b("up", speed > 0).b("enable", true).n("speed", speed ? speed : 1000).b("full_duplex", true).b("is_uplink", uplink);
-      j.b("port_poe", k.poe).b("poe_enable", w != watts.end()).s("poe_power", w == watts.end() ? "0.00" : fc::fmt("%.2f", w->second * (0.97 + 0.06 * wave(told / 20, n)))).s("poe_class", w == watts.end() ? "Unknown" : "Class 4");
+      double watts = (plug && !(plug->power && plug->on)) || (house && house->cycled.count({g, n}) && house->u < house->cycled.at({g, n}) + 6) ? 0 : wattsAt(g, n);
+      if (watts) watts *= 0.97 + 0.06 * wave(told / 20, n);
+      j.obj().n("port_idx", n).s("name", set["name"].str(fc::fmt("%s %d", k.media[0] == 'S' ? "SFP+" : "Port", n))).s("media", k.media).b("up", speed > 0).b("enable", !plug || plug->on).n("speed", speed ? speed : 1000).b("full_duplex", true).b("is_uplink", uplink);
+      j.b("port_poe", k.poe).b("poe_enable", watts > 0).s("poe_power", fc::fmt("%.2f", watts)).s("poe_class", watts > 0 ? "Class 4" : "Unknown").n("speed_caps", static_cast<double>(k.caps())).s("op_mode", "switch");
+      // What is set comes back word for word. A port nobody has touched only says that everything passes.
+      if (k.poe) j.s("poe_mode", set["poe_mode"].str("auto"));
+      j.s("forward", set["forward"].str("all")).b("autoneg", set["autoneg"].flag(true)).b("isolation", set["isolation"].flag());
+      for (const char* key : {"native_networkconf_id", "tagged_vlan_mgmt", "excluded_networkconf_ids", "voice_networkconf_id", "setting_preference", "port_security_enabled", "port_security_mac_address"})
+        if (set[key]) sending::copy(j, key, set[key]);
       j.n("tx_bytes-r", (uplink ? f.u : f.d) * kMbps).n("rx_bytes-r", (uplink ? f.d : f.u) * kMbps);
       const double day = who >= 0 ? kWho[who].day * 1e9 * 12 : speed ? 3.1e12 : 0;
       j.n("tx_bytes", day * (uplink ? 0.2 : 0.8)).n("rx_bytes", day * (uplink ? 0.8 : 0.2)).n("rx_errors", g == RACK && n == 14 ? 212 : 0).n("tx_errors", 0).n("rx_dropped", g == RACK && n == 14 ? 31 : 0).n("tx_dropped", 0);
-      j.n("link_down_count", g == RACK && n == 14 ? 7 : speed ? 1 : 0).n("mac_table_count", static_cast<double>(behind(g, n, t).size())).s("native_networkconf_id", kNet[net]).s("tagged_vlan_mgmt", access ? "block_all" : "auto").s("forward", access ? "native" : "all");
-      j.b("isolation", net == CAMS).s("stp_state", speed ? "forwarding" : "disabled").s("stp_role", !speed || g == GW ? "disabled" : uplink && g != CORE ? "root" : "designated").n("stp_pathcost", speed >= 10000 ? 2000 : speed == 100 ? 200000 : 20000).arr("stp_state_change_count").obj().n("mst", 0).n("change_count", g == RACK && n == 14 ? 15 : speed ? 2 : 0).end().end().b("aggregated_by", false).b("sfp_found", k.media[0] == 'S' && speed > 0);
+      j.n("link_down_count", g == RACK && n == 14 ? 7 : speed ? 1 : 0).n("mac_table_count", static_cast<double>(behind(g, n, t).size()));
+      j.s("stp_state", speed ? "forwarding" : "disabled").s("stp_role", !speed || g == GW ? "disabled" : uplink && g != CORE ? "root" : "designated").n("stp_pathcost", speed >= 10000 ? 2000 : speed == 100 ? 200000 : 20000).arr("stp_state_change_count").obj().n("mst", 0).n("change_count", g == RACK && n == 14 ? 15 : speed ? 2 : 0).end().end().b("aggregated_by", false).b("sfp_found", k.media[0] == 'S' && speed > 0);
       if (k.media[0] == 'S' && speed) module(j, g, n, told);
       if (g == GW) j.s("network_name", n == 10 ? "wan" : n == 9 ? "wan2" : "lan");
       if (who >= 0) j.obj("last_connection").s("mac", macOf(who)).s("ip", ipOf(who)).b("connected", true).n("last_seen", std::floor(unixTime - (t - told))).end();
@@ -805,14 +960,84 @@ void ports(JsonOut& j, int g, double t, double unixTime) {
   j.end();
 }
 
+/** Takes what was set for the ports of a device. */
+void plugIn(State& to, int g, const std::string& next, double u) {
+  const std::string before = portsSet(g, u);
+  const fc::JsonDoc was(before), is(next);
+  auto& log = to.ports[g];
+  if (log.empty()) log.push_back({0, before});
+  log.push_back({u, next});
+  for (const Socket& s : socketsOf(g)) {
+    auto of = [&](const fc::JsonDoc& d) {
+      for (fc::Json e : d.root())
+        if (e["port_idx"].i() == s.idx) return plugIn(e);
+      return State::Plug();
+    };
+    const State::Plug a = of(was), b = of(is);
+    if (a.same(b)) continue;
+    State::Plug& k = to.plugs[{g, s.idx}];
+    const double at = a.on != b.on || a.power != b.power || a.native != b.native || a.speed != b.speed ? u : k.at;
+    k = b, k.at = at, k.boots = b.on && b.power && !(a.on && a.power);
+  }
+}
+/** Where the console gets the firmware from that a device had before. Nobody asks there for it. */
+std::string olderAt(int g, const std::string& build) { return "https://fw-download.ubnt.com/data/example/" + std::string(kGear[g].code) + "-" + build + ".bin"; }
+/** The console's number for what a device is doing. */
+int stateOf(int g, bool off) {
+  if (const State::Firmware fw = firmwareOf(g); fw.at && house->u > fw.at + 2 && house->u < fw.at + kInstall) return 4;
+  if (off) return 0;
+  auto busy = [&](double since, double takes) { return house->u > since + 1 && house->u < since + takes; };
+  for (const bool five : {false, true})
+    if (const State::Tune* r = g >= HALL ? tuneOf(g, five) : nullptr; r && busy(r->at, kRetune)) return 5;
+  if (const auto it = house->ports.find(g); it != house->ports.end() && busy(it->second.back().first, kReplug)) return 5;
+  return 1;
+}
+/** The radios of an access point with everything that is set for them and that they can do, as JSON. */
+std::string radiosSet(int g) {
+  if (house)
+    if (const auto it = house->radios.find(g); it != house->radios.end()) return it->second.back().second;
+  JsonOut j;
+  j.arr();
+  for (const bool five : {false, true}) {
+    const bool newer = g != KIT;
+    j.obj().s("name", five ? "wifi1" : "wifi0").s("radio", five ? "na" : "ng");
+    if (g == LOFT && five) j.s("channel", "auto");
+    else j.n("channel", channelNow(g, five));
+    j.s("ht", five ? "80" : "20").s("tx_power_mode", "auto").b("min_rssi_enabled", false).n("antenna_gain", five ? 5 : 4).n("antenna_id", -1).b("vwire_enabled", true).b("hard_noise_floor_enabled", false).b("sens_level_enabled", false);
+    j.n("nss", five || g == KIT ? 4 : 2).b("is_11ax", newer).b("is_11ac", true).n("min_txpower", 6).n("max_txpower", five ? 26 : newer ? 24 : 25).b("has_dfs", five).b("has_fccdfs", five).b("has_ht160", five && newer).end();
+  }
+  return j.end().take();
+}
+/** Takes what was set for the radios of an access point. */
+void tune(State& to, int g, fc::Json was, const std::string& next, double u) {
+  const fc::JsonDoc is(next);
+  for (const size_t k : {0, 1}) {
+    const fc::Json a = was[k], b = is.root()[k];
+    if (std::all_of(b.begin(), b.end(), [&](fc::Json x) { return a[x.key()].view() == x.view() && a[x.key()].num() == x.num() && a[x.key()].flag() == x.flag(); }) && a.size() == b.size()) continue;
+    const bool five = k == 1;
+    const int width = atoi(b["ht"].str().c_str()), most = b["max_txpower"].i(), now = channelNow(g, five);
+    const std::string_view power = b["tx_power_mode"].view();
+    State::Tune t{};
+    t.width = width, t.channel = b["channel"].isNum() ? b["channel"].i() : width == 160 && now > 128 ? 36 : now;
+    t.dbm = power == "custom" ? b["tx_power"].i() : power == "high" ? most : power == "medium" ? most - 6 : power == "low" ? b["min_txpower"].i() : five ? 23 : 15;
+    t.floor = b["min_rssi_enabled"].flag() ? b["min_rssi"].i() : 0, t.at = u;
+    to.tunes[{g, five}] = t;
+  }
+  to.radios[g].push_back({u, next});
+}
 void gear(JsonOut& j, int g, double unixTime) {
   const double t = clock(unixTime), told = toldAt(g, t), at = unixTime - (t - told);
   const Gear& d = kGear[g];
   bool off = false;
-  const double back = backAt(g, off);
-  j.obj().s("_id", fc::fmt("dev-%d", g)).s("external_id", fc::fmt("dev-ext-%d", g)).s("mac", d.mac).s("name", titleOf(g)).s("type", d.type).s("model", d.code).s("shortname", d.code).s("ip", d.ip).b("adopted", true).n("state", off ? 0 : 1).b("is_gateway", g == GW);
-  j.s("version", g == GW ? "5.1.4.31210" : "7.3.112.16104").s("displayable_version", g == GW ? "5.1.4" : g >= HALL ? "8.0.33" : "7.3.112").b("upgradable", g == KIT);
-  if (g == KIT) j.s("upgrade_to_firmware", "8.0.41");
+  double back = backAt(g, off);
+  if (back > unixTime) back = 0;  // until then the console has what it said last
+  j.obj().s("_id", fc::fmt("dev-%d", g)).s("external_id", fc::fmt("dev-ext-%d", g)).s("mac", d.mac).s("name", titleOf(g)).s("type", d.type).s("model", d.code).s("shortname", d.code).s("ip", d.ip).b("adopted", true).n("state", stateOf(g, off)).b("is_gateway", g == GW);
+  const State::Firmware fw = firmwareOf(g);
+  const std::string runs = unixTime < fw.at + kInstall ? fw.was : fw.build;
+  const bool more = !fw.next.empty() && runs == fw.build;
+  j.s("version", runs).s("displayable_version", versionText(runs)).b("upgradable", more).n("upgrade_duration", g < HALL ? 300 : 180);
+  if (more) j.s("upgrade_to_firmware", fw.next);
+  if (!fw.last.empty() && runs == fw.build) j.s("previous_firmware_version", fw.last).s("previous_firmware_url", olderAt(g, fw.last));
   const auto tag = house->tags.find(g);
   j.b("locating", tag != house->tags.end() && tag->second.flashing);
   if (g != GW) j.s("led_override", tag == house->tags.end() ? "default" : tag->second.led);
@@ -856,7 +1081,7 @@ void gear(JsonOut& j, int g, double unixTime) {
       Flow nf;
       int leases = 0;
       for (int i = 0; i < kCount; i++)
-        if (kWho[i].net == k && kWho[i].web) nf += flowOf(i, told);
+        if (netOf(i) == k && kWho[i].web) nf += flowOf(i, told);
       for (int i = 0; i < kAll; i++) leases += netOf(i) == k && fixedOf(i).empty() && leasedUntil(i, unixTime) > 0;
       j.obj().s("_id", kNet[k]).s("ip", fc::split(kSubnet[k], '/')[0]).n("active_dhcp_lease_count", leases).n("tx_bytes-r", nf.d * kMbps).n("rx_bytes-r", nf.u * kMbps).end();
     }
@@ -867,19 +1092,15 @@ void gear(JsonOut& j, int g, double unixTime) {
     int on2 = 0, on5 = 0;
     for (int i = 0; i < kCount; i++)
       if (placeOf(i, t) == g && present(i)) (kWho[i].band == 5 ? on5 : on2)++;
-    j.arr("radio_table");
-    j.obj().s("radio", "ng").s("name", "wifi0").n("channel", a.ch2).n("ht", 20).n("nss", g == KIT ? 4 : 2).b("is_11ax", g != KIT).b("is_11ac", true).s("tx_power_mode", "auto").end();
-    j.obj().s("radio", "na").s("name", "wifi1").n("channel", a.ch5).n("ht", 80).n("nss", 4).b("is_11ax", g != KIT).b("is_11ac", true).s("tx_power_mode", "auto").end();
-    j.end().arr("radio_table_stats");
+    j.raw("radio_table", radiosSet(g)).arr("radio_table_stats");
     for (int b = 0; b < 2; b++) {
       const double* l = b ? a.load5 : a.load2;
       const auto [s, r, o] = airOf(g, b != 0, told);
-      j.obj().s("radio", b ? "na" : "ng").s("name", b ? "wifi1" : "wifi0").n("channel", b ? a.ch5 : a.ch2).n("bw", b ? 80 : 20).n("tx_power", b ? 23 : 15).n("num_sta", b ? on5 : on2).n("cu_total", s + r + o).n("cu_self_tx", s).n("cu_self_rx", r).n("tx_retries_pct", l[3]).n("satisfaction", b ? 98 : 91).end();
+      j.obj().s("radio", b ? "na" : "ng").s("name", b ? "wifi1" : "wifi0").n("channel", channelNow(g, b)).n("bw", widthNow(g, b)).n("tx_power", powerNow(g, b)).n("num_sta", b ? on5 : on2).n("cu_total", s + r + o).n("cu_self_tx", s).n("cu_self_rx", r).n("tx_retries_pct", l[3]).n("satisfaction", b ? 98 : 91).end();
     }
     j.end().n("wifi_caps2", g == KIT ? 48 : 5246704).arr("scan_radio_table").end().arr("vap_table");
-    static const char* names[] = {"Rivera", "Rivera Things", "Rivera Guest"};
     for (int s = 0; s < 3; s++)
-      for (int b = 0; b < (s == 1 ? 1 : 2); b++) j.obj().s("essid", names[s]).s("wlanconf_id", fc::fmt("wlan-%d", s)).s("bssid", fc::fmt("02:00:5e:30:%02x:%02x", g, s * 2 + b)).s("radio", b ? "na" : "ng").n("channel", b ? a.ch5 : a.ch2).n("num_sta", 0).b("up", true).end();
+      for (int b = 0; b < (s == 1 ? 1 : 2); b++) j.obj().s("essid", kSsid[s]).s("wlanconf_id", fc::fmt("wlan-%d", s)).s("bssid", fc::fmt("02:00:5e:30:%02x:%02x", g, s * 2 + b)).s("radio", b ? "na" : "ng").n("channel", channelNow(g, b)).n("num_sta", 0).b("up", true).end();
     j.end();
   }
   j.end();
@@ -893,21 +1114,23 @@ void clientRow(JsonOut& j, int i, double unixTime) {
   const int at = placeOf(i, t);
   const Flow f = flowOf(i, std::floor(t));
   bool off = false;
-  const double back = seenAgain(i, off);
+  double back = seenAgain(i, off);
   if (off) return;
-  j.obj().s("_id", idOf(i)).s("mac", macOf(i)).s("hostname", hostOf(i)).s("oui", w.maker).s("ip", ipOf(i)).s("network_id", kNet[w.net]).s("network", kNetName[w.net]).n("vlan", kVlan[w.net]).n("gw_vlan", kVlan[w.net]).b("is_wired", !w.band);
+  if (back > unixTime) back = 0;  // it hasn't gone yet
+  const int net = netOf(i);
+  j.obj().s("_id", idOf(i)).s("mac", macOf(i)).s("hostname", hostOf(i)).s("oui", w.maker).s("ip", ipOf(i)).s("network_id", kNet[net]).s("network", kNetName[net]).n("vlan", kVlan[net]).n("gw_vlan", kVlan[net]).b("is_wired", !w.band);
   j.n("first_seen", opened(unixTime) - 86400.0 * (i == kCount - 1 ? 0.26 : 200 + i * 9)).n("last_seen", std::floor(unixTime) - 1).n("uptime", back ? std::max(1.0, unixTime - back) : w.hours * 3600 + unixTime - opened(unixTime)).n("satisfaction", w.dbm < -75 ? 62 : 98);
   settings(j, i);
   const Visit visit = lately(i, unixTime).back();
   const double used = usedIn(i, visit.from, unixTime, true), down = std::round(used * downPart(i)), up = std::round(used) - down;
   if (!w.band) {
-    j.s("sw_mac", kGear[at].mac).n("sw_port", w.port).n("wired_rate_mbps", w.mbps).n("wired-tx_bytes-r", f.d * kMbps).n("wired-rx_bytes-r", f.u * kMbps).n("wired-tx_bytes", down).n("wired-rx_bytes", up);
+    const State::Plug* p = plugAt(at, w.port);
+    j.s("sw_mac", kGear[at].mac).n("sw_port", w.port).n("wired_rate_mbps", p && p->speed ? std::min(p->speed, w.mbps) : w.mbps).n("wired-tx_bytes-r", f.d * kMbps).n("wired-rx_bytes-r", f.u * kMbps).n("wired-tx_bytes", down).n("wired-rx_bytes", up);
   } else {
     const bool five = w.band == 5;
-    const Radios& a = kAir[at - HALL];
-    const double sig = signalAt(i, at) + std::round(2.4 * (wave(t / 7, i) - 0.5));
+    const double sig = signalAt(i, at) + powerNow(at, five) - (five ? 23 : 15) + std::round(2.4 * (wave(t / 7, i) - 0.5));
     const double rate = five ? 1201 * std::clamp((sig + 92) / 40, 0.2, 1.0) : 287 * std::clamp((sig + 94) / 40, 0.06, 1.0);
-    j.s("ap_mac", kGear[at].mac).s("essid", w.net == HOME ? "Rivera" : "Rivera Things").s("radio", five ? "na" : "ng").s("radio_proto", at == KIT ? (five ? "ac" : "ng") : "ax").n("channel", five ? a.ch5 : a.ch2).n("channel_width", five ? 80 : 20).n("nss", 2);
+    j.s("ap_mac", kGear[at].mac).s("essid", w.net == HOME ? "Rivera" : "Rivera Things").s("radio", five ? "na" : "ng").s("radio_proto", at == KIT ? (five ? "ac" : "ng") : "ax").n("channel", channelNow(at, five)).n("channel_width", widthNow(at, five)).n("nss", 2);
     j.n("signal", sig).n("noise", five ? -96 : -91).n("tx_rate", std::round(rate) * 1000).n("rx_rate", std::round(rate * 0.8) * 1000).n("wifi_tx_retries_percentage", w.dbm < -80 ? 22 : w.dbm < -70 ? 12 : 3).n("roam_count", static_cast<double>(visit.stays.size() - 1));
     j.n("tx_bytes-r", f.d * kMbps).n("rx_bytes-r", f.u * kMbps).n("tx_bytes", down).n("rx_bytes", up);
   }
@@ -952,91 +1175,78 @@ const Rule kRules[] = {
 std::string zoneId(int z) { return fc::fmt("zone-%d", z); }
 /** Those of the rules that block without a word in the log of flows. */
 bool quiet(int rule) { return rule == 0 || rule == 3 || rule == 7 || rule == 15; }
-constexpr int kTablets = 7;
+constexpr int kTablets = 7, kWatching = 9;
 /** When a rule applies. */
 Hours hoursOf(int rule) { return rule == kTablets ? Hours{127, 21 * 60, 7 * 60} : Hours{}; }
 
-/** One end of a policy, as the console's own interface writes it. */
-void endRow(JsonOut& j, const char* key, const State::Made::End& e) {
-  static const std::map<std::string, const char*> lists = {{"MAC", "macs"}, {"CLIENT", "client_macs"}, {"IP", "ips"}, {"NETWORK", "network_ids"}, {"WEB", "web_domains"}, {"APP", "app_ids"}, {"REGION", "regions"}};
-  const bool elsewhere = e.what == "LIST";  // addresses that are kept in a list of their own
-  j.obj(key).s("zone_id", zoneId(e.zone)).s("matching_target", elsewhere ? "IP" : e.what).s("matching_target_type", elsewhere ? "OBJECT" : e.what == "ANY" ? "ANY" : "SPECIFIC");
-  if (const auto it = lists.find(e.what); it != lists.end()) {
-    j.arr(it->second);
-    for (const std::string& v : e.values) e.what == "APP" ? j.raw("", v) : j.s("", v);
-    j.end();
-  }
-  j.s("port_matching_type", e.ports.empty() ? "ANY" : "SPECIFIC");
-  if (!e.ports.empty()) j.s("port", e.ports);
-  j.end();
-}
-void hoursRow(JsonOut& j, const Hours& h) {
-  static const char* const days[] = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"};
-  j.obj("schedule").s("mode", h.always() ? "ALWAYS" : h.days == 127 ? "EVERY_DAY" : "EVERY_WEEK");
-  if (h.days != 127) {
-    j.arr("repeat_on_days");
-    for (int i = 0; i < 7; i++)
-      if (h.days >> i & 1) j.s("", days[i]);
-    j.end().b("time_all_day", h.from == h.until);
-  }
-  if (h.from != h.until) j.s("time_range_start", fc::fmt("%02d:%02d", h.from / 60, h.from % 60)).s("time_range_end", fc::fmt("%02d:%02d", h.until / 60, h.until % 60));
-  j.end();
-}
-
-void policyRows(JsonOut& j, double unixTime) {
-  int at = 10000;
-  auto head = [&](const std::string& id, const std::string& name, const std::string& action, const std::string& proto, int index, bool builtin, const char* states, bool reports, const Hours& hours, const State::Made* own) {
-    const State::Marks m = house && house->policies.count(id) ? house->policies.at(id) : State::Marks{};
-    j.obj().s("_id", id).s("origin_id", "o-" + id).s("name", name).s("action", action).s("protocol", proto).s("ip_version", own ? own->ip : "BOTH").b("enabled", m.on != 0).b("predefined", builtin).n("index", index).s("connection_state_type", states);
-    if (std::string_view(states) == "CUSTOM") j.arr("connection_states").s("", "NEW").s("", "INVALID").end();
-    j.b("create_allow_respond", own && own->answers).b("logging", m.log > 0).b("report_flow", m.report < 0 ? reports : m.report > 0).b("report_flow_supported", std::string_view(states) != "RESPOND_ONLY");
-    if (own && !own->note.empty()) j.s("description", own->note);
-    hoursRow(j, hours);
-  };
-  auto made = [&](const State::Made& r, int index) {
-    head(r.id, r.name, r.action, r.proto, index, false, "ALL", true, r.hours, &r);
-    endRow(j, "source", r.from), endRow(j, "destination", r.to);
-    j.n("hits", std::floor((unixTime - r.since) / 9)).n("last_hit", unixTime * 1000).end();
-  };
-  std::vector<std::string> front;  // whatever was moved to the top last comes first
-  for (size_t i = house ? house->first.size() : 0; i-- > 0;)
-    for (const State::Made& r : house->rules)
-      if (r.id == house->first[i] && std::find(front.begin(), front.end(), r.id) == front.end()) front.push_back(r.id), made(r, 9000 + static_cast<int>(front.size()));
-  for (const Rule& r : kRules) {
-    const int i = static_cast<int>(&r - kRules), index = at++;
-    head(fc::fmt("pol-%d-%d", index, at), r.name, r.action, r.proto, index, false, std::string_view(r.action) == "BLOCK" && !*r.ports && !*r.who ? "CUSTOM" : "ALL", !quiet(i), hoursOf(i), nullptr);  // answers to what the other side began still get through
-    State::Made::End from{r.from}, to{r.to, *r.ip ? "IP" : "ANY", {}, r.ports};
-    if (*r.ip) to.values = {r.ip};
-    const std::string who = r.who;
-    if (who == "list") from.what = "LIST";
-    else if (who.find('/') != std::string::npos) from.what = "IP", from.values = {who};
-    else if (!who.empty()) {
-      from.what = "CLIENT";
-      for (const std::string& k : fc::split(who, ',')) from.values.push_back(macOf(atoi(k.c_str())));
+/** Ids of the policies the house came with, and of those that belong to the gateway. */
+std::string ruleId(int i) { return fc::fmt("pol-%d-%d", 10000 + i, 10001 + i); }
+const Rules& rulesAsTheyCame() {
+  static const Rules all = [] {
+    auto v = std::make_shared<std::vector<HousePolicy>>();
+    for (const Rule& r : kRules) {
+      const int i = static_cast<int>(v->size());
+      HousePolicy p;
+      p.id = ruleId(i), p.name = r.name, p.action = r.action, p.proto = r.proto, p.index = 10000 + i, p.hits = r.hits, p.hours = hoursOf(i), p.reports = !quiet(i), p.answers = i == kWatching;
+      p.from.zone = r.from, p.to.zone = r.to, p.to.ports = r.ports;
+      if (p.action == "BLOCK" && !*r.ports && !*r.who) p.states = "CUSTOM";  // answers to what the other side began still get through
+      if (*r.ip) p.to.what = "IP", p.to.values = {r.ip};
+      const std::string who = r.who;
+      if (who == "list") p.from.what = "LIST";
+      else if (who.find('/') != std::string::npos) p.from.what = "IP", p.from.values = {who};
+      else if (!who.empty()) {
+        p.from.what = "CLIENT";
+        for (const std::string& k : fc::split(who, ',')) p.from.values.push_back(macOf(atoi(k.c_str())));
+      }
+      v->push_back(std::move(p));
     }
-    endRow(j, "source", from), endRow(j, "destination", to);
-    j.n("hits", r.hits).n("last_hit", (unixTime - 40 - r.hits % 900) * 1000).end();
-  }
+    return v;
+  }();
+  return all;
+}
+constexpr int kLate = 2147480000;  // the place of the first that comes after those of the gateway
+/** The person's policies at some time, or null while they were as they came. */
+const std::vector<HousePolicy>* rulesAt(double t) {
+  const std::vector<HousePolicy>* v = nullptr;
   if (house)
-    for (const State::Made& r : house->rules)
-      if (std::find(front.begin(), front.end(), r.id) == front.end()) made(r, at++);
-  at = 30000;
+    for (const auto& [since, rules] : house->eras)
+      if (since < t) v = rules.get();
+  return v;
+}
+/** Every policy of the house, with those that belong to the gateway. */
+std::vector<HousePolicy> policiesNow() {
+  std::vector<HousePolicy> v = house ? *house->rules : *rulesAsTheyCame();
+  auto marked = [&](HousePolicy& p) {  // what can be switched for one of the gateway's own
+    if (!house) return;
+    if (const auto m = house->builtin.find(p.id); m != house->builtin.end()) p.log = m->second.log > 0, p.reports = m->second.report < 0 ? p.reports : m->second.report > 0;
+  };
+  // One for the replies to each that asks for it. They come before everything else of the gateway.
+  for (size_t i = 0, mine = v.size(); i < mine; i++) {
+    if (v[i].action != "ALLOW" || !v[i].answers) continue;
+    HousePolicy p = v[i];
+    p.parent = p.id, p.id = "pol-ret-" + p.id, p.name += " (Return)", p.note.clear(), p.index = 30000 + static_cast<int>(v.size() - mine), p.states = "RESPOND_ONLY", p.builtin = p.reports = true, p.answers = p.log = false, p.hits = 0, p.since = 0;
+    std::swap(p.from, p.to);
+    marked(p);
+    v.push_back(std::move(p));
+  }
+  int at = 30000;
   for (int f = 0; f < 6; f++)
     for (int k = 0; k < 6; k++) {
       const char c = kReach[f][k];
       if (c == '-') continue;
       auto builtin = [&](const char* name, bool open, int index, const char* states) {
-        head(fc::fmt("pol-%d-%d", index, at), name, open ? "ALLOW" : "BLOCK", "all", index, true, states, open, {}, nullptr);
-        endRow(j, "source", {f}), endRow(j, "destination", {k});
-        const int hits = open ? 0 : f == 2 && k == 3 ? 118 : f == 3 && k == 2 ? 64 : 0;
-        if (hits) j.n("hits", hits).n("last_hit", (unixTime - 2000 - hits) * 1000);
-        j.end();
+        HousePolicy p;
+        p.id = fc::fmt("pol-%d-%d", index, at), p.name = name, p.action = open ? "ALLOW" : "BLOCK", p.index = index + 1000, p.states = states, p.reports = open, p.builtin = true;
+        p.from.zone = f, p.to.zone = k, p.hits = open ? 0 : f == 2 && k == 3 ? 118 : f == 3 && k == 2 ? 64 : 0;
+        marked(p);
+        v.push_back(std::move(p));
       };
       const int index = at++;
       builtin("Allow Return Traffic", true, index, "RESPOND_ONLY");
       const bool open = c == 'A' || k == 0;
       builtin(open ? "Allow All Traffic" : "Block All Traffic", open, 2147450000 + at, "ALL");
     }
+  return v;
 }
 
 // ---- the past -----------------------------------------------------------------------------------
@@ -1129,8 +1339,6 @@ std::string trafficAnswer(const std::string& mac, double from, double to, double
   return j.end().text();
 }
 
-/** Ids of the policies in the order policyRows writes them. */
-std::string ruleId(int i) { return fc::fmt("pol-%d-%d", 10000 + i, 10001 + i); }
 std::string builtinId(int from, int to) {
   int at = 30000;
   for (int f = 0; f < 6; f++)
@@ -1197,42 +1405,35 @@ bool within(const Hours& h, double t) {
   if (h.from < h.until) return on(today) && m >= h.from && m < h.until;
   return (on(today) && m >= h.from) || (on(today - 1) && m < h.until);
 }
-/** Whether a policy made from the app is about a flow. */
-bool about(const State::Made& r, const Seen& f) {
-  auto end = [&](const State::Made::End& e, bool source) {
+/** Whether a policy is about a flow. */
+bool about(const HousePolicy& r, const Seen& f) {
+  auto end = [&](const HousePolicy::End& e, bool source) {
     const int who = source ? f.from : f.to;
     auto any = [&](auto&& is) { return std::any_of(e.values.begin(), e.values.end(), is); };
-    if (e.zone != (source ? f.zoneFrom : f.zoneTo) || !portIn(e.ports, source ? f.ownPort : f.port)) return false;
-    if (e.what == "MAC") return who >= 0 && any([&](const std::string& v) { return v == macOf(who); });
-    if (e.what == "IP") return covers(e.values, awayIp(f, source));
-    if (e.what == "NETWORK") return who >= 0 && any([&](const std::string& v) { return v == kNet[netOf(who)]; });
+    if (e.zone != (source ? f.zoneFrom : f.zoneTo) || (!e.ports.empty() && portIn(e.ports, source ? f.ownPort : f.port) == e.otherPorts)) return false;
+    if (!e.mac.empty() && (who < 0 || e.mac != macOf(who))) return false;
+    if (e.what == "CLIENT" || e.what == "MAC") return who >= 0 && any([&](const std::string& v) { return v == macOf(who); });
+    if (e.what == "IP") return covers(e.values, awayIp(f, source)) != e.other;
+    if (e.what == "NETWORK") return who >= 0 && any([&](const std::string& v) { return v == kNet[netThen(who, f.t)]; }) != e.other;
     if (e.what == "WEB") return any([&](const std::string& v) { return f.domain == v || (f.domain.size() > v.size() && f.domain.compare(f.domain.size() - v.size() - 1, std::string::npos, "." + v) == 0); });
     if (e.what == "APP") return f.app >= 0 && any([&](const std::string& v) { return v == std::to_string(kApps[f.app].cat * 65536 + kApps[f.app].id); });
+    if (e.what == "APP_CATEGORY") return f.app >= 0 && any([&](const std::string& v) { return v == std::to_string(kApps[f.app].cat); });
     if (e.what == "REGION") return any([&](const std::string& v) { return v == f.region; });
-    return true;
+    return e.what == "ANY";  // who is on a list, nobody knows
   };
   const std::string proto = fc::lower(f.proto);
-  return f.t > r.since && (r.proto == "all" || r.proto == proto || r.proto == "tcp_udp") && r.ip != "IPV6" && within(r.hours, f.t) && end(r.from, true) && end(r.to, false);
-}
-/** The one of them that decides about a flow, or null. */
-const State::Made* deciding(const Seen& f) {
-  const State::Made* found = nullptr;
-  ptrdiff_t best = -1;  // whatever was moved to the top last comes first
-  for (const State::Made& r : house->rules) {
-    if (const auto m = house->policies.find(r.id); (m != house->policies.end() && !m->second.on) || !about(r, f)) continue;
-    ptrdiff_t place = -1;
-    for (size_t i = 0; i < house->first.size(); i++)
-      if (house->first[i] == r.id) place = static_cast<ptrdiff_t>(i);
-    if (place >= 0 ? place > best : !found && f.rule < 0) found = &r, best = place;
-  }
-  return found;
+  const bool fits = r.proto == "all" || (r.proto == proto || (r.proto == "tcp_udp" && (proto == "tcp" || proto == "udp"))) != r.otherProto;
+  return r.on && fits && r.ip != "IPV6" && within(r.hours, f.t) && end(r.from, true) && end(r.to, false);
 }
 /** Whether the console lists it: not if the policy that decided keeps quiet about what it does. */
 bool listed(const Seen& f) {
+  if (const auto* rules = rulesAt(f.t))
+    for (const HousePolicy& r : *rules)
+      if (r.id == f.policyId) return r.reports;
   const bool came = f.rule < 0 ? !(f.blocked && f.kind == "PREDEFINED_FIREWALL_RULE") : !quiet(f.rule);
   if (!house || f.policyId.empty()) return came;
-  const auto m = house->policies.find(f.policyId);
-  return m == house->policies.end() || m->second.report < 0 || f.t < m->second.reportAt ? came : m->second.report > 0;
+  const auto m = house->builtin.find(f.policyId);
+  return m == house->builtin.end() || m->second.report < 0 || f.t < m->second.reportAt ? came : m->second.report > 0;
 }
 Seen flowAt(double k) {
   auto h = [&](double n) { return hash(k * 1.618 + n * 29.7); };
@@ -1252,19 +1453,19 @@ Seen flowAt(double k) {
     const Spot& s = kSpots[f.app];
     f.domain = s.host, f.region = s.region, f.port = s.port, f.proto = s.proto, f.service = s.port == 443 ? "HTTPS" : s.port == 53 ? "DNS" : s.port == 123 ? "NTP" : "OTHER";
     f.away = fc::fmt("198.51.100.%d", 10 + f.app * 9 + static_cast<int>(4 * h(9)));
-    f.zoneFrom = kWho[f.from].net + 1, f.zoneTo = 0;
+    f.zoneFrom = netThen(f.from, f.t) + 1, f.zoneTo = 0;
     size(downPart(f.from));
     if (f.from == 25) by(11);
     else if ((f.from == 28 || f.from == 35) && within(hoursOf(kTablets), f.t)) by(kTablets);
-    else if (kWho[f.from].net == THINGS) by(f.from == 3 || f.from == 5 || f.from == 30 || f.from == 34 ? 10 : 12);
+    else if (f.zoneFrom == THINGS + 1) by(f.from == 3 || f.from == 5 || f.from == 30 || f.from == 34 ? 10 : 12);
     else if (f.port == 53) by(6);
     else builtin(true);
   } else if (what < 0.86) {  // inside the house
     static const std::array<int, 4> ways[] = {{8, 1, 445, 18}, {9, 1, 445, 18}, {10, 1, 445, 18}, {11, 1, 445, 18}, {3, 1, 8096, 13}, {30, 1, 445, 14}, {2, 1, 445, -1}, {0, 1, 2049, -1}, {7, 1, 445, -1}, {29, 32, 631, -1}, {2, 9, 554, 9}, {25, 2, 445, 15}, {24, 9, 80, -1}};
     const auto& w = ways[static_cast<int>(h(6) * std::size(ways))];
-    f.from = w[0], f.to = w[1], f.port = w[2], f.zoneFrom = kWho[f.from].net + 1, f.zoneTo = kWho[f.to].net + 1;
+    f.from = w[0], f.to = w[1], f.port = w[2], f.zoneFrom = netThen(f.from, f.t) + 1, f.zoneTo = netThen(f.to, f.t) + 1;
     size(0.3);
-    if (w[3] < 0) builtin(kReach[f.zoneFrom][f.zoneTo] == 'A');
+    if (w[3] < 0 || f.zoneFrom != kWho[f.from].net + 1 || f.zoneTo != kWho[f.to].net + 1) builtin(kReach[f.zoneFrom][f.zoneTo] == 'A');
     else by(w[3]);
   } else if (what < 0.955) {  // somebody knocks
     static const int doors[] = {22, 23, 3389, 445, 8080, 5060, 22, 23, 1433, 5900, 8443};
@@ -1305,8 +1506,11 @@ Seen flowAt(double k) {
     if (chosen != s->regions.only && s->regions.way != (in ? "egress" : "ingress"))
       f.type = "PROTECTION", f.kind = "REGION_BLOCKING", f.policy = "Region Blocking", f.policyId.clear(), f.rule = f.sign = -1, f.blocked = true;
   }
-  if (const State::Made* r = house && f.type == "FIREWALL" ? deciding(f) : nullptr) {
-    f.policyId = r->id, f.policy = r->name, f.kind = "FIREWALL_POLICY", f.blocked = r->action != "ALLOW", f.rule = -1;
+  if (const auto* rules = f.type == "FIREWALL" ? rulesAt(f.t) : nullptr) {  // somebody has changed them: they are read from the top
+    const auto r = std::find_if(rules->begin(), rules->end(), [&](const HousePolicy& x) { return about(x, f); });
+    f.rule = -1;
+    if (r != rules->end()) f.policyId = r->id, f.policy = r->name, f.kind = "FIREWALL_POLICY", f.blocked = r->action != "ALLOW";
+    else builtin(kReach[f.zoneFrom][f.zoneTo] == 'A' || !f.zoneTo);
     if (f.down + f.up == 0) size(0.4);
   }
   if (f.blocked) f.down = f.up = f.sec = 0;
@@ -1316,7 +1520,7 @@ const char* const kRisks[] = {"low", "medium", "high"};
 void sideRow(JsonOut& j, const char* key, const Seen& f, bool source) {
   const int who = source ? f.from : f.to, zone = source ? f.zoneFrom : f.zoneTo;
   j.obj(key);
-  if (who >= 0) j.s("mac", macOf(who)).s("client_name", called(who)).s("client_oui", kWho[who].maker).s("ip", ipOf(who)).s("network_id", kNet[kWho[who].net]).s("network_name", kNetName[kWho[who].net]);
+  if (who >= 0) j.s("mac", macOf(who)).s("client_name", called(who)).s("client_oui", kWho[who].maker).s("ip", ipOf(who)).s("network_id", kNet[netThen(who, f.t)]).s("network_name", kNetName[netThen(who, f.t)]);
   else if (zone == 5) j.s("mac", kGear[GW].mac).s("device_name", titleOf(GW)).s("ip", "192.0.2.61");
   else j.s("ip", f.away).s("region", f.region);
   if (who < 0 && !f.domain.empty()) j.arr("domains").s("", f.domain).end();
@@ -1464,7 +1668,7 @@ struct Sum {  // of one step
 Air airThen(int g, bool five, double t, double u) {
   static const double around[3][3] = {{23, 34, 27}, {25, 31, 19}, {24, 16, 29}};  // what the neighbours take of the channels 1, 6 and 11
   const double* l = five ? kAir[g - HALL].load5 : kAir[g - HALL].load2;
-  const int c = channelAt(g, five, t, u), now = five ? kAir[g - HALL].ch5 : kAir[g - HALL].ch2;
+  const int c = channelAt(g, five, t, u), now = channelNow(g, five);
   const double others = five ? l[2] * (c == now ? 1 : 0.5 + hash(c + g)) : around[g - HALL][c / 5];
   const double before = std::clamp((u - t) / 5400, 0.0, 1.0), much = lively(hourOf(t));  // the last figures lead to the ones of now
   auto w = [&](int k, double least, double more) { return (0.75 + 0.5 * wave(t / 5400, g * 10 + five * 5 + k)) * (1 + before * (least + more * much - 1)); };
@@ -1589,7 +1793,7 @@ std::string wifiRows(double from, double to, double u) {
   for (const Row& r : v) {
     const bool five = bandAt(r.i) == 5;
     const double signal = std::round(r.signal / r.time);
-    j.obj().s("band", five ? "na" : "ng").n("channel", channelAt(r.last, five, u, u)).n("channel_width", five ? 80 : 20).s("last_ap_mac", kGear[r.last].mac).n("roams_count", r.roams).n("satisfaction_avg", contentOf(r.i) - 2).n("signal_avg", signal).s("standard", r.last != KIT ? "WIFI_6" : five ? "WIFI_5" : "WIFI_4");
+    j.obj().s("band", five ? "na" : "ng").n("channel", channelAt(r.last, five, u, u)).n("channel_width", widthNow(r.last, five)).s("last_ap_mac", kGear[r.last].mac).n("roams_count", r.roams).n("satisfaction_avg", contentOf(r.i) - 2).n("signal_avg", signal).s("standard", r.last != KIT ? "WIFI_6" : five ? "WIFI_5" : "WIFI_4");
     j.n("total_traffic_percentage", 100 * r.used / std::max(all, 1.0)).n("tx_retries_percentage", std::max(1.4, (-58 - signal) * 0.75)).obj("client").s("mac", macOf(r.i)).s("name", called(r.i)).s("hostname", hostOf(r.i)).end().end();
   }
   return j.end().end().text();
@@ -1616,7 +1820,7 @@ std::string earsOf(int g, double u) {
   j.arr();
   for (int k = HALL; k <= KIT; k++)
     for (int five = 0; k != g && five < 2; five++)
-      j.obj().s("band", five ? "na" : "ng").s("bssid", fc::fmt("02:00:5e:30:%02x:%02x", k, five)).n("channel", five ? kAir[k - HALL].ch5 : kAir[k - HALL].ch2).n("channel_width", five ? 80 : 20).n("last_seen", std::floor(u) - 20).s("mac", kGear[k].mac).s("name", kGear[k].name).n("signal", dbm[g + k - HALL * 2 - 1][five] - (g > k ? 1 : 0)).end();
+      j.obj().s("band", five ? "na" : "ng").s("bssid", fc::fmt("02:00:5e:30:%02x:%02x", k, five)).n("channel", channelNow(k, five != 0)).n("channel_width", widthNow(k, five != 0)).n("last_seen", std::floor(u) - 20).s("mac", kGear[k].mac).s("name", kGear[k].name).n("signal", dbm[g + k - HALL * 2 - 1][five] - (g > k ? 1 : 0)).end();
   return j.end().text();
 }
 std::string macRows(const std::string& body, double u) {
@@ -1678,8 +1882,8 @@ std::string routeRows() {
     if (gateway) j.s("gateway", gateway);
     j.end().end().end();
   };
-  for (int k = 0; k < 4; k++) row(fc::fmt("192.168.%d.0/24", kVlan[k]), "Kernel", kNet[k], nullptr, "");
-  row("10.20.0.0/16", "Static", kNet[HOME], "192.168.1.10", "Virtual machines on VAULT");
+  for (int k = 0; k < 4; k++) row(fc::fmt("192.168.%d.0/24", kVlan[k]), "Kernel", kNet[k].c_str(), nullptr, "");
+  row("10.20.0.0/16", "Static", kNet[HOME].c_str(), "192.168.1.10", "Virtual machines on VAULT");
   row("0.0.0.0/0", "Static", "net-wan", "192.0.2.1", "WAN_DEFAULT_GATEWAY:net-wan");
   return j.end().b("truncated", false).end().text();
 }
@@ -1915,79 +2119,6 @@ std::string logAnswer(const std::string& body, bool counts, double u) {
 
 // ---- UniFi's official API, as far as changes need it ----------------------------------------------
 int endNumber(const std::string& s) { return atoi(s.c_str() + s.rfind('-') + 1); }
-/** The firewall policies as the official API shows them. */
-void officialPolicies(double u, const std::function<void(fc::Json, const std::string& id)>& each) {
-  JsonOut o;
-  o.arr();
-  policyRows(o, u);
-  const fc::JsonDoc d(o.end().text());
-  for (fc::Json p : d.root()) each(p, "of-" + p["_id"].str());
-}
-void officialPolicy(JsonOut& j, fc::Json p, const std::string& id) {
-  auto side = [&](const char* key) { j.obj(key).s("zoneId", "zone-ext-" + std::to_string(endNumber(p[key]["zone_id"].str()))).end(); };
-  j.obj().s("id", id).b("enabled", p["enabled"].flag()).s("name", p["name"].str()).n("index", p["index"].i()).obj("action").s("type", p["action"].str()).end();
-  side("source"), side("destination");
-  j.obj("ipProtocolScope").s("ipVersion", "IPV4_AND_IPV6").end().b("loggingEnabled", p["logging"].flag()).b("reportFlowEnabled", p["report_flow"].flag());
-  j.obj("metadata").s("origin", p["predefined"].flag() ? "SYSTEM_DEFINED" : "USER_DEFINED").b("configurable", true).end().end();
-}
-/** A new policy in the official API's words, taken in the way a console does. Returns why it wouldn't be, or null. */
-const char* madeFrom(fc::Json b, State::Made& k) {
-  auto end = [](fc::Json j, State::Made::End& e) -> const char* {
-    if (!fc::startsWith(j["zoneId"].str(), "zone-ext-")) return "Unknown zone";
-    e.zone = endNumber(j["zoneId"].str());
-    const fc::Json f = j["trafficFilter"];
-    if (!f) return nullptr;
-    static const struct {
-      const char *type, *what, *filter, *list;
-    } kinds[] = {{"MAC_ADDRESS", "MAC", "macAddressFilter", "macAddresses"}, {"IP_ADDRESS", "IP", "ipAddressFilter", "items"}, {"NETWORK", "NETWORK", "networkFilter", "networkIds"}, {"DOMAIN", "WEB", "domainFilter", "domains"},
-                 {"APPLICATION", "APP", "applicationFilter", "applicationIds"}, {"REGION", "REGION", "regionFilter", "regions"}, {"PORT", "ANY", "", ""}};
-    const auto* kind = std::find_if(std::begin(kinds), std::end(kinds), [&](auto& x) { return f["type"].view() == x.type; });
-    if (kind == std::end(kinds)) return "Unknown traffic filter";
-    e.what = kind->what;
-    const fc::Json in = f[kind->filter], ports = f["portFilter"];
-    if ((e.what == "IP" || e.what == "NETWORK") && !in["matchOpposite"]) return "matchOpposite is required";
-    for (fc::Json x : in[kind->list]) {
-      const std::string v = x.isObj() ? x["value"].str() : x.str();
-      if (e.what == "NETWORK" && !fc::startsWith(v, "net-ext-")) return "Unknown network";
-      e.values.push_back(e.what == "NETWORK" ? kNet[std::clamp(endNumber(v), 0, 3)] : v);
-    }
-    if (e.what != "ANY" && e.values.empty()) return "The filter is empty";
-    if (e.what == "ANY" && !ports) return "The filter is empty";
-    if (ports && (!ports["matchOpposite"] || ports["type"].view() != "PORTS" || !ports["items"].size())) return "The port filter is incomplete";
-    std::vector<std::string> list;
-    for (fc::Json x : ports["items"]) list.push_back(x["value"].str());
-    e.ports = fc::join(list, ",");
-    return nullptr;
-  };
-  k.name = b["name"].str(), k.note = b["description"].str(), k.action = b["action"]["type"].str();
-  if (k.name.empty() || !b["enabled"] || !b["loggingEnabled"]) return "A required field is missing";
-  for (const char* no : {end(b["source"], k.from), end(b["destination"], k.to)})
-    if (no) return no;
-  if (k.to.what == "MAC") return "A destination can't be a MAC address";
-  const fc::Json answers = b["action"]["allowReturnTraffic"], scope = b["ipProtocolScope"], proto = scope["protocolFilter"], when = b["schedule"];
-  if ((k.action != "ALLOW" && k.action != "BLOCK" && k.action != "REJECT") || (k.action == "ALLOW") != static_cast<bool>(answers)) return "The action is incomplete";
-  k.answers = answers.flag();
-  if (k.answers && (!k.from.zone || !k.to.zone)) return "Return traffic can't be allowed between these zones";
-  const std::string ip = scope["ipVersion"].str();
-  if (ip != "IPV4" && ip != "IPV6" && ip != "IPV4_AND_IPV6") return "Unknown IP version";
-  k.ip = ip.size() == 4 ? ip : "BOTH";
-  if (proto) k.proto = fc::lower(proto["type"].view() == "PRESET" ? proto["preset"]["name"].str() : proto["matchOpposite"] ? proto["protocol"]["name"].str() : "");
-  if (k.proto.empty() || (k.proto == "icmp" && ip != "IPV4") || (k.proto == "icmpv6" && ip != "IPV6")) return "The protocol doesn't fit";
-  if (!when) return nullptr;
-  static const char* const days[] = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"};
-  const auto minutes = [&](const char* key) {
-    const std::string t = when["timeFilter"][key].str("00:00");
-    return atoi(t.c_str()) * 60 + atoi(t.c_str() + 3);
-  };
-  k.hours.from = minutes("startTime"), k.hours.until = minutes("stopTime");
-  if (when["mode"].view() == "EVERY_DAY") return when["timeFilter"] ? nullptr : "The schedule has no times";
-  if (when["mode"].view() != "EVERY_WEEK" || !when["repeatOnDays"].size()) return "The schedule is incomplete";
-  k.hours.days = 0;
-  for (fc::Json d : when["repeatOnDays"])
-    for (int i = 0; i < 7; i++) k.hours.days |= static_cast<uint8_t>((d.view() == days[i]) << i);
-  return nullptr;
-}
-
 class Demo : public Source {
   /** The house at this moment, for as long as one answer takes. */
   struct At {
@@ -2003,6 +2134,7 @@ class Demo : public Source {
 
  public:
   bool demo() const override { return true; }
+  std::vector<std::string> here() const override { return {"02:00:5e:20:00:03"}; }
 
   fc::HttpReply get(const std::string& path, int) override {
     const At now(*this);
@@ -2016,7 +2148,7 @@ class Demo : public Source {
     if (path.find("/fingerprint_devices/") != std::string::npos) return r.body = catalogue(), r.status = 200, r;
     const size_t in = path.find("/default/"), official = path.find("/integration/v1/");
     const std::string p = path.substr(in == std::string::npos ? official + 16 : in + 9), what = p.substr(0, p.find('?'));
-    if (in == std::string::npos) r.body = answerOfficial(p, now.state.u);
+    if (in == std::string::npos) r.body = answerOfficial(p);
     else if (what == "stat/rogueap") r.body = nearby(now.state.u, param(p, "start"));
     else if (what == "traffic" || fc::startsWith(what, "traffic/")) r.body = trafficAnswer(what.size() > 8 ? what.substr(8) : "", param(p, "start") / 1000, param(p, "end") / 1000, now.state.u);
     else if (what == "traffic-flow-latest-statistics") r.body = flowStats(p.substr(p.find("period=") + 7, p.find('&') - p.find("period=") - 7), static_cast<size_t>(std::max(10.0, param(p, "top"))), now.state.u);
@@ -2164,7 +2296,7 @@ class Demo : public Source {
     if (path.find("schema=activityBySiteByClient&") != std::string::npos) return i >= 0 ? clientSeries(i, from, to, u) : "[]";
     return "";
   }
-  static std::string answerOfficial(const std::string& whole, double u) {
+  static std::string answerOfficial(const std::string& whole) {
     const std::string p = whole.substr(0, whole.find('?'));
     const double offset = param(whole, "offset");
     JsonOut j;
@@ -2190,29 +2322,32 @@ class Demo : public Source {
       return one == all.end() ? "" : one->text;
     }
     if (q == "firewall/policies/ordering") {
-      auto zone = [&](const char* name) {
-        const size_t at = whole.find(name);
-        return zoneId(at == std::string::npos ? 0 : endNumber(whole.substr(at, whole.find('&', at) - at)));
-      };
-      const std::string from = zone("sourceFirewallZoneId="), to = zone("destinationFirewallZoneId=");
-      j.obj().obj("orderedFirewallPolicyIds").arr("beforeSystemDefined");
-      officialPolicies(u, [&](fc::Json f, const std::string& id) {
-        if (!f["predefined"].flag() && f["source"]["zone_id"].view() == from && f["destination"]["zone_id"].view() == to) j.s("", id);
-      });
-      return j.end().arr("afterSystemDefined").end().end().end().text();
+      const auto [from, to] = zonesIn(whole);
+      j.obj().obj("orderedFirewallPolicyIds");
+      for (const bool late : {false, true}) {
+        j.arr(late ? "afterSystemDefined" : "beforeSystemDefined");
+        for (const HousePolicy& x : *house->rules)
+          if (x.from.zone == from && x.to.zone == to && (x.index >= kLate) == late) j.s("", "of-" + x.id);
+        j.end();
+      }
+      return j.end().end().text();
     }
     if (q == "firewall/policies" || fc::startsWith(q, "firewall/policies/")) {
-      std::vector<std::string> rows;
-      std::string one;
-      officialPolicies(u, [&](fc::Json f, const std::string& id) {
-        JsonOut o;
-        officialPolicy(o, f, id);
-        rows.push_back(o.text());
-        if (q == "firewall/policies/" + id) one = o.text();
-      });
-      return q == "firewall/policies" ? page(rows.size(), 50, [&](size_t i) { j.raw("", rows[i]); }) : one;
+      const std::vector<HousePolicy> all = policiesNow();
+      if (q == "firewall/policies") return page(all.size(), 50, [&](size_t i) { officialPolicy(j, all[i]); });
+      const auto one = std::find_if(all.begin(), all.end(), [&](const HousePolicy& x) { return q == "firewall/policies/of-" + x.id; });
+      if (one == all.end()) return "";
+      return officialPolicy(j, *one), j.text();
     }
     return "";
+  }
+  /** The two zones in a question about the order of their policies. */
+  static std::pair<int, int> zonesIn(const std::string& path) {
+    auto zone = [&](const char* name) {
+      const size_t at = path.find(name);
+      return at == std::string::npos ? -1 : endNumber(path.substr(at, path.find('&', at) - at));
+    };
+    return {zone("sourceFirewallZoneId="), zone("destinationFirewallZoneId=")};
   }
   /** Does what a console would, to the invented house. Returns the status it answers with. */
   int change(fc::HttpsWriter::Method m, const std::string& p, fc::Json b, double u, std::string& say) {
@@ -2226,39 +2361,101 @@ class Demo : public Source {
       if (v.size() == 6 && b["action"].view() == "POWER_CYCLE") return state_.cycled[{g, atoi(v[4].c_str())}] = u, 200;
       return 400;
     }
-    if (v.size() < 2 || v[1] != "policies") return 404;
-    if (m == W::Post && v.size() == 2) {
-      State::Made k;
-      if (const char* no = madeFrom(b, k)) return say = JsonOut().obj().n("statusCode", 400).s("message", no).end().text(), 400;
-      k.id = "pol-own-" + std::to_string(++state_.made), k.since = u;
-      say = JsonOut().obj().s("id", "of-" + k.id).end().text();
-      return state_.rules.push_back(k), 200;
+    if (v.size() < 2 || v[0] != "firewall" || v[1] != "policies") return 404;
+    auto no = [&](int status, const std::string& why) {
+      say = JsonOut().obj().n("statusCode", status).s("statusName", status == 404 ? "NOT_FOUND" : "BAD_REQUEST").s("code", "api.firewall.invalid").s("message", why).end().text();
+      return status;
+    };
+    // Every change makes a new list of the person's own policies. The one before stays true for what has happened by then.
+    std::vector<HousePolicy> all = *state_.rules;
+    auto keep = [&] {
+      std::stable_sort(all.begin(), all.end(), [](const HousePolicy& x, const HousePolicy& y) { return x.index < y.index; });
+      state_.rules = std::make_shared<const std::vector<HousePolicy>>(std::move(all));
+      state_.eras.push_back({u, state_.rules});
+      return 200;
+    };
+    auto last = [&](const HousePolicy& k) {
+      int i = 9999;
+      for (const HousePolicy& x : all)
+        if (x.id != k.id && x.from.zone == k.from.zone && x.to.zone == k.to.zone && x.index < kLate) i = std::max(i, x.index);
+      return i + 1;
+    };
+    if (m == W::Post) {
+      HousePolicy k;
+      if (v.size() != 2) return 404;
+      if (const std::string why = policyFrom(b, k); !why.empty()) return no(400, why);
+      k.id = "pol-own-" + std::to_string(++state_.made), k.since = u, k.index = last(k);
+      JsonOut o;
+      officialPolicy(o, k), say = o.text(), all.push_back(k), keep();
+      return 201;
     }
-    if (m == W::Put && v.back() == "ordering") {
-      const std::string id = b["orderedFirewallPolicyIds"]["beforeSystemDefined"][size_t{0}].str();
-      return id.size() > 3 ? state_.first.push_back(id.substr(3)), 200 : 400;
+    if (v.size() != 3) return 404;
+    if (v[2] == "ordering") {
+      const auto [from, to] = zonesIn(p);
+      const fc::Json lists = b["orderedFirewallPolicyIds"];
+      if (m != W::Put) return 404;
+      std::vector<HousePolicy> pair;
+      for (const bool late : {false, true}) {
+        const fc::Json list = lists[late ? "afterSystemDefined" : "beforeSystemDefined"];
+        if (!list.isArr()) return no(400, "Property 'orderedFirewallPolicyIds' is invalid");
+        int place = late ? kLate : 10000;
+        for (fc::Json id : list) {
+          const auto it = std::find_if(all.begin(), all.end(), [&](const HousePolicy& x) { return id.view() == "of-" + x.id && x.from.zone == from && x.to.zone == to; });
+          if (it == all.end()) return no(400, "Unknown firewall policy");
+          pair.push_back(*it), pair.back().index = place++, all.erase(it);
+        }
+      }
+      if (std::any_of(all.begin(), all.end(), [&](const HousePolicy& x) { return x.from.zone == from && x.to.zone == to; })) return no(400, "The list has to name every policy of these zones");
+      all.insert(all.end(), pair.begin(), pair.end());
+      return keep();
     }
-    const std::string id = v.back().size() > 3 ? v.back().substr(3) : "";
-    if (m == W::Delete) return std::erase_if(state_.rules, [&](const State::Made& x) { return x.id == id; }) ? 200 : 404;
-    State::Marks& k = state_.policies[id];
-    if (m == W::Put && b["name"].size() == 0 && !b["name"].view().empty() && !b["id"]) return k.on = b["enabled"].flag(), 200;
-    if (m == W::Patch && b["loggingEnabled"]) return k.log = b["loggingEnabled"].flag(), 200;
-    if (m == W::Patch && b["reportFlowEnabled"]) return k.report = b["reportFlowEnabled"].flag(), k.reportAt = u, 200;
-    return 400;
+    const std::string id = v[2].size() > 3 ? v[2].substr(3) : "";
+    const auto it = std::find_if(all.begin(), all.end(), [&](const HousePolicy& x) { return x.id == id; });
+    const bool own = it != all.end();
+    if (!own) {
+      const auto theirs = policiesNow();
+      if (std::none_of(theirs.begin(), theirs.end(), [&](const HousePolicy& x) { return x.id == id; })) return no(404, "Not found");
+      if (m != W::Patch) return no(400, "Only policies with the origin USER_DEFINED can be changed");
+    }
+    if (m == W::Delete) return all.erase(it), keep();
+    if (m == W::Patch) {
+      const bool log = static_cast<bool>(b["loggingEnabled"]), on = b[log ? "loggingEnabled" : "reportFlowEnabled"].flag();
+      if (b.size() != 1 || (!log && !b["reportFlowEnabled"])) return no(400, "Unknown property");
+      if (own) return (log ? it->log : it->reports) = on, keep();
+      State::Marks& k = state_.builtin[id];
+      return log ? k.log = on : (k.reportAt = u, k.report = on), 200;
+    }
+    HousePolicy k;
+    if (const std::string why = policyFrom(b, k); !why.empty()) return no(400, why);
+    k.id = it->id, k.hits = it->hits, k.since = it->since;
+    k.index = k.from.zone == it->from.zone && k.to.zone == it->to.zone ? it->index : last(k);
+    auto sorted = [](std::vector<std::string> x) { return std::sort(x.begin(), x.end()), x; };
+    if (it->from.what == "CLIENT" && k.from.what == "MAC" && sorted(it->from.values) == sorted(k.from.values)) k.from.what = "CLIENT";  // the other API has one word for both
+    return *it = k, keep();
   }
   /** The same for a client or a Wi-Fi network, through the API that isn't documented. That one gives a code when it refuses. */
   int changeOther(fc::HttpsWriter::Method m, const std::string& p, fc::Json b, double u, std::string& say) {
     using W = fc::HttpsWriter;
-    auto no = [&](const char* code) {
-      say = JsonOut().obj().obj("meta").s("rc", "error").s("msg", std::string("api.err.") + code).end().arr("data").end().end().text();
+    auto refuse = [&](const std::string& code) {
+      say = JsonOut().obj().obj("meta").s("rc", "error").s("msg", code).end().arr("data").end().end().text();
       return 400;
     };
+    auto no = [&](const char* code) { return refuse(std::string("api.err.") + code); };
     if (m == W::Put && fc::startsWith(p, "rest/wlanconf/")) {
       const int s = endNumber(p);
-      if (s < 0 || s > 2 || !b["enabled"]) return no("InvalidPayload");
+      if (s < 0 || s > 2 || p != fc::fmt("rest/wlanconf/wlan-%d", s)) return no("IdInvalid");
       std::lock_guard<std::mutex> lk(mu_);
-      if (b["enabled"].flag() && !state_.wifi[s]) state_.wifiAt[s] = u;
-      return state_.wifi[s] = b["enabled"].flag(), say = wrap([](JsonOut&) {}), 200;
+      State::Ssid& w = state_.ssids[s];
+      const fc::JsonDoc was(w.text);
+      std::string next;
+      if (const std::string why = takeWifi(b, was.root(), next); !why.empty()) return refuse(why);
+      Net before, after;
+      read::wlans(fc::JsonDoc("[" + w.text + "]").root(), before), read::wlans(fc::JsonDoc("[" + next + "]").root(), after);
+      const Wlan &x = before.wlans[0], &y = after.wlans[0];
+      if ((y.on && !x.on) || y.lock != x.lock) w.at = u;
+      if (b["x_passphrase"] && was.root()["x_passphrase"].view() != b["x_passphrase"].view()) w.keyAt = u;
+      w.on = y.on, w.only3 = y.lock == Wlan::Wpa3, w.off = y.off, w.text = std::move(next);
+      return say = wrap([](JsonOut&) {}), 200;
     }
     if (m == W::Put && p == "set/setting/ips_suppression") {
       auto fits = [](fc::Json list) {
@@ -2294,6 +2491,14 @@ class Demo : public Source {
       std::lock_guard<std::mutex> lk(mu_);
       if (cmd == "set-locate" || cmd == "unset-locate") state_.tags[g].flashing = cmd[0] == 's';
       if (cmd == "speedtest" && g == GW) state_.tests.push_back(u);
+      if (cmd == "upgrade" || cmd == "upgrade-external") {
+        const State::Firmware fw = firmwareOf(g);
+        const bool older = cmd != "upgrade";
+        const std::string to = !older ? fw.next : !fw.last.empty() && b["url"].view() == olderAt(g, fw.last) ? fw.last : "";
+        bool off = false;
+        backAt(g, off);
+        if (!to.empty() && stateOf(g, off) == 1) state_.firmware[g] = {to, older ? fw.build : "", older ? "" : fw.build, fw.build, u};
+      }
       if (scan) state_.looks.push_back({g, cmd == "spectrum-scan" ? 0 : band == "na" ? 5 : 2, u});
       return say = wrap([](JsonOut&) {}), 200;  // a console says so to commands it doesn't know, too
     }
@@ -2302,7 +2507,15 @@ class Demo : public Source {
       if (g < 0 || g >= GEAR || p != fc::fmt("rest/device/dev-%d", g)) return no("IdInvalid");
       const std::string_view led = b["led_override"].view();
       if ((b["name"] && b["name"].view().empty()) || (b["led_override"] && led != "on" && led != "off" && led != "default")) return no("InvalidValue");
+      std::string sockets, radios;
+      const fc::JsonDoc air(g >= HALL ? radiosSet(g) : "[]");
+      if (b["port_overrides"])
+        if (const std::string why = takePorts(b["port_overrides"], socketsOf(g), sockets); !why.empty()) return refuse(why);
+      if (b["radio_table"])
+        if (const std::string why = g < HALL ? "api.err.InvalidPayload" : takeRadios(b["radio_table"], air.root(), radios); !why.empty()) return refuse(why);
       std::lock_guard<std::mutex> lk(mu_);
+      if (!sockets.empty()) plugIn(state_, g, sockets, u);
+      if (!radios.empty()) tune(state_, g, air.root(), radios, u);
       if (b["name"]) state_.tags[g].name = b["name"].str();
       if (!led.empty()) state_.tags[g].led = led;
       return say = wrap([](JsonOut&) {}), 200;
@@ -2420,6 +2633,15 @@ class Demo : public Source {
     if (p == "stat/device") return wrap([&](JsonOut& o) {
       for (int g = 0; g < GEAR; g++) gear(o, g, u);
     });
+    if (fc::startsWith(p, "device/") && p.ends_with("/fw-revert-options")) {
+      const int g = gearAt(p.substr(7, 17));
+      const State::Firmware fw = g < 0 ? State::Firmware() : firmwareOf(g);
+      return fw.last.empty() ? "" : j.obj().s("previous_firmware_version", fw.last).s("previous_firmware_url", olderAt(g, fw.last)).end().text();
+    }
+    if (p == "stat/current-channel") return wrap([](JsonOut& o) { o.raw("", channelRow()); });
+    if (p == "get/setting/radio_ai") return wrap([](JsonOut& o) {
+      o.obj().s("_id", "set-ai").s("key", "radio_ai").b("enabled", true).s("setting_preference", "manual").s("cron_expr", "0 3 * * *").arr("optimize").s("", "channel").end().arr("radios").s("", "ng").s("", "na").end().arr("exclude_devices").end().arr("channels_blacklist").end().end();
+    });
     if (fc::startsWith(p, "stat/device/")) return gearAt(p.substr(12)) < 0 ? "" : wrap([&](JsonOut& o) { gear(o, gearAt(p.substr(12)), u); });
     if (p == "content-filtering/categories") {
       j.arr();
@@ -2440,7 +2662,7 @@ class Demo : public Source {
     if (p == "clients/active") {
       j.arr();
       for (int i = 0; i < kCount; i++)
-        if (present(i)) j.obj().s("mac", macOf(i)).s("display_name", called(i)).s("model_name", modelOf(i)).s("oui", kWho[i].maker).s("network_name", kNetName[kWho[i].net]).n("usage_bytes", kWho[i].day * 1e9).end();
+        if (present(i)) j.obj().s("mac", macOf(i)).s("display_name", called(i)).s("model_name", modelOf(i)).s("oui", kWho[i].maker).s("network_name", kNetName[netOf(i)]).n("usage_bytes", kWho[i].day * 1e9).end();
       return j.end().text();
     }
     if (p == "clients/history" || p == "rest/user" || fc::startsWith(p, "rest/user/")) {
@@ -2477,13 +2699,7 @@ class Demo : public Source {
       o.obj().s("_id", "net-wan").s("name", "Internet").s("purpose", "wan").s("wan_networkgroup", "WAN").s("wan_type", "dhcp").obj("wan_provider_capabilities").n("download_kilobits_per_second", 1e6).n("upload_kilobits_per_second", 1e6).end().end();
     });
     if (p == "rest/wlanconf") return wrap([&](JsonOut& o) {
-      static const char* names[] = {"Rivera", "Rivera Things", "Rivera Guest"};
-      static const int nets[] = {HOME, THINGS, GUESTS};
-      for (int s = 0; s < 3; s++) {
-        o.obj().s("_id", fc::fmt("wlan-%d", s)).s("name", names[s]).s("x_passphrase", "an invented password").s("networkconf_id", kNet[nets[s]]).b("enabled", !house || house->wifi[s]).b("is_guest", s == 2).b("l2_isolation", s == 2).s("security", s == 2 ? "open" : "wpapsk").b("wpa3_support", s == 0).b("wpa3_transition", s == 0).b("fast_roaming_enabled", s == 0).arr("wlan_bands").s("", "2g");
-        if (s != 1) o.s("", "5g");
-        o.end().end();
-      }
+      for (const State::Ssid& w : house->ssids) o.raw("", w.text);
     });
     if (p == "firewall/zone") {
       j.arr();
@@ -2500,9 +2716,7 @@ class Demo : public Source {
         j.obj().s("_id", zoneId(f)).s("name", kZones[f]).arr("data");
         for (int k = 0; k < 6; k++) {
           int count = 0;
-          for (const Rule& r : kRules) count += r.from == f && r.to == k;
-          if (house)
-            for (const State::Made& r : house->rules) count += r.from.zone == f && r.to.zone == k;
+          for (const HousePolicy& r : *house->rules) count += r.from.zone == f && r.to.zone == k;
           const char c = kReach[f][k];
           j.obj().s("_id", zoneId(k)).n("policy_count", count);
           if (c == 'A') j.s("action", "allow_all");
@@ -2516,7 +2730,7 @@ class Demo : public Source {
     }
     if (p == "firewall-policies") {
       j.arr();
-      policyRows(j, u);
+      for (const HousePolicy& x : policiesNow()) policyRow(j, x, u);
       return j.end().text();
     }
     if (p == "stat/portforward") return wrap([&](JsonOut& o) {

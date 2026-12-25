@@ -36,6 +36,11 @@ class Ping {
   const std::shared_ptr<Work> work_;
 };
 
+/** The hardware addresses of this PC's network adapters, as far as they are connected. */
+std::vector<std::string> ownMacs();
+/** That of the adapter which has an IP address. Empty if none has it, or if it has no hardware address. */
+std::string ownMac(const std::string& ip);
+
 /** What wakes up a device: six bytes of 255 and then its hardware address, sixteen times. Empty if that is none. */
 std::string wakePacket(const std::string& mac);
 /** Sends that to everybody on the networks this PC is connected to. Returns what went wrong, or nothing. Whether the device wakes up is up to its own settings. */

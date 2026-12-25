@@ -37,6 +37,8 @@ std::string join(const std::vector<std::string>& v, std::string_view sep);
 /** "a, b and c" */
 std::string listOf(const std::vector<std::string>& v);
 std::string plural(long long n, const char* one, const char* many);
+/** How many characters there are in UTF-8. */
+size_t lengthOf(std::string_view s);
 /** Rows of cells as the text of a CSV file, so that a spreadsheet opens it as it is. */
 std::string csv(const std::vector<std::vector<std::string>>& rows);
 
@@ -48,10 +50,10 @@ class JsonDoc {
   explicit JsonDoc(std::string text);
   JsonDoc(const JsonDoc&) = delete;
   JsonDoc& operator=(const JsonDoc&) = delete;
+  /** Overwrites the text: an answer can hold passwords and keys, also ones that nobody asked for. */
+  ~JsonDoc() { wipe(); }
   bool ok() const { return ok_; }
   Json root() const;
-  /** Overwrites the text and lets go of it, for an answer that holds a password. */
-  void wipe();
   size_t size() const { return text_.size(); }
 
  private:
@@ -66,6 +68,7 @@ class JsonDoc {
     uint32_t first = 0;  // the first child, 0 for none
     uint32_t count = 0;
   };
+  void wipe();
   bool value(size_t& p, uint32_t at, int depth);
   bool string(size_t& p, std::string_view& out);
   void space(size_t& p) const;
@@ -129,6 +132,7 @@ class JsonOut {
   JsonOut& raw(std::string_view key, std::string_view json);
   const std::string& text() const { return out_; }
   /** Room for so many bytes at once, so that growing leaves no copies of a password behind. */
+  JsonOut& room(size_t bytes) { return out_.reserve(bytes), *this; }
   /** The text itself rather than a copy, at the end. */
   std::string take() { return std::move(out_); }
 
@@ -183,8 +187,9 @@ uint64_t fnv64(std::string_view s, uint64_t seed = 1469598103934665603ull);
 /** Encrypts for this Windows user on this PC (DPAPI). Empty on failure. */
 std::string protect(std::string_view secret);
 std::string unprotect(std::string_view hexBlob);
-/** Overwrites the characters before letting go of them. */
+/** Overwrites the characters before letting go of them, also what a longer text has left behind the end. */
 void wipe(std::string& s);
+void wipe(std::wstring& s);
 
 struct ComInit {
   HRESULT hr;

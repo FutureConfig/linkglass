@@ -333,7 +333,7 @@ bool collide(const Forward& a, const Forward& b) {
 }
 std::string wrong(const Net& n, const Forward& f, const Forward* old) {
   if (fc::trim(f.name).empty()) return "Enter a name.";
-  if (f.name.size() > 128) return "A name can have up to 128 characters.";
+  if (fc::lengthOf(f.name) > 128) return "A name can have up to 128 characters.";
   const auto out = portsIn(f.port), in = portsIn(f.toPort.empty() ? f.port : f.toPort);
   if (out.empty()) return "Enter a port such as 443, or a range such as 8000-8100.";
   if (in.empty()) return "Enter an internal port such as 443, or a range such as 8000-8100.";
@@ -382,7 +382,7 @@ std::string wrong(const Net&, const DnsRecord& r, const DnsRecord*) {
 std::string wrong(const Net&, const Detour&, const Detour*) { return "Policy-based routes can only be edited in UniFi."; }
 std::string wrong(const Net& n, const ContentFilter& f, const ContentFilter* old) {
   if (fc::trim(f.name).empty()) return "Enter a name.";
-  if (f.name.size() > 128) return "A name can have up to 128 characters.";
+  if (fc::lengthOf(f.name) > 128) return "A name can have up to 128 characters.";
   if (f.categories.empty()) return "Select at least one category.";
   if (f.networks.empty() == f.clients.empty()) return f.networks.empty() ? "Select at least one network or client." : "Select either networks or clients.";
   for (const std::string& id : f.networks)

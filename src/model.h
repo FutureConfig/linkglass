@@ -47,6 +47,14 @@ struct Port {
   double seenAt = 0;
   std::optional<Module> module;
   int bundle = 0;  // the first port of the bundle it belongs to
+  // What somebody can set for it. Its name, networks and isolation are above.
+  std::string poeMode;      // "auto", "off", "pasv24", "passthrough"; empty without PoE
+  std::vector<int> speeds;  // the ones it can be held to, Mbps
+  int held = 0;             // the one it is held to. 0: the two ends agree on one
+  std::string profile;      // the id of a port profile, which decides about everything but its name and PoE
+  std::string job;          // "mirror" or "aggregate", for one that isn't an ordinary port
+  bool reserved = false;    // only the devices on its list may use it
+  bool untold = false;      // the console says nothing about its network, which is the default one then: see Net::network
 };
 
 struct Radio {
@@ -60,6 +68,13 @@ struct Radio {
   double retries = 0;                 // percent
   int experience = -1;
   std::string standard;
+  // What is set for it. It can be doing something else: after it has heard radar, for example.
+  int setChannel = 0, setWidth = 0;     // 0: the access point chooses
+  std::string powerMode;                // "auto", "high", "medium", "low", "custom", "disabled"
+  int setPower = 0;                     // dBm, for "custom"
+  int floor = 0;                        // clients with a weaker signal are disconnected, dBm. 0: none are
+  int least = 0, most = 0, widest = 0;  // the power and width it is capable of: dBm, MHz
+  bool radar = false;                   // it can use channels that radar has the first right to
 };
 struct Vap {
   std::string ssid, wlanId, bssid;
@@ -100,11 +115,19 @@ struct Device {
   std::vector<Port> ports;
   std::vector<Radio> radios;
   std::vector<Vap> vaps;
+  std::string build;        // its firmware as the console compares it, which can be longer than the version it shows
+  std::string lastVersion;  // the firmware it had before, if the console can install that again
+  double updateTakes = 0;   // how long the console expects an update to take, in seconds
   std::string led;         // its status LED: "on", "off", or "default" for what the site is set to. Empty: it doesn't say
   bool locating = false;   // the LED flashes, so that somebody can find it
   bool quickScan = true;   // it can measure one band and keep its clients
   bool scanRadio = false;  // it has a radio only for scanning, so that a full scan leaves its Wi-Fi on
+  double flashing = 0;     // since when it has been installing firmware, also before it begins and while it is offline for that. Live knows
   bool online() const { return state == 1 || state == 4 || state == 5; }
+  /** It is installing firmware, or has been told to, and must not lose its power. */
+  bool updating() const { return state == 4 || flashing > 0; }
+  /** It has been told to and hasn't begun yet. */
+  bool awaiting() const { return updating() && state != 4 && online(); }
   const Port* port(int idx) const {
     for (const Port& p : ports)
       if (p.idx == idx) return &p;
@@ -156,12 +179,6 @@ struct Network {
   int leases = -1;  // -1: the gateway doesn't say
   double leaseTime = 0, down = 0, up = 0;
 };
-struct Wlan {
-  std::string id, name, networkId, security;
-  bool on = true, hidden = false, guest = false, isolated = false, fastRoaming = false, open = false;
-  std::vector<Band> bands;
-  int clients = 0;
-};
 
 struct Zone {
   std::string id, name, key;
@@ -175,9 +192,26 @@ struct Hours {
   bool always() const { return days == 127 && from == until; }
   bool operator==(const Hours&) const = default;
 };
+/** Each minute of the week from Monday on: whether one of these covers it. */
+std::vector<bool> weekOf(const std::vector<Hours>& v);
+/** Whether two lists cover the same, however they divide it. */
+inline bool sameTimes(const std::vector<Hours>& a, const std::vector<Hours>& b) { return a == b || weekOf(a) == weekOf(b); }
+struct Wlan {
+  std::string id, name, networkId, security;
+  bool on = true, hidden = false, guest = false, isolated = false, fastRoaming = false, open = false;
+  std::vector<Band> bands;
+  int clients = 0;
+  enum Lock : uint8_t { Open, Wpa2, Wpa23, Wpa3, Enterprise, Other } lock = Wpa2;
+  std::vector<Hours> off;       // when the access points don't broadcast it
+  bool oddTimes = false;        // it has a schedule that can't be put like that
+  bool keys = false;            // it has several passwords, each for a network of its own
+  bool simple = false;          // UniFi's enhanced IoT connectivity, which goes without WPA3
+  bool mlo = false;             // Wi-Fi 7 clients can use several bands at once, which takes WPA3
+  bool fast3 = false, strong3 = false;  // fast roaming and 192-bit encryption for WPA3
+};
 struct Match {
   std::string zoneId;
-  enum What : uint8_t { Any, Ips, Networks, Clients, Macs, Domains, Apps, Regions, Other } what = Any;
+  enum What : uint8_t { Any, Ips, Networks, Clients, Macs, Domains, Apps, AppKinds, Regions, Other } what = Any;
   std::vector<std::string> values;  // addresses, subnets and ranges; ids; MACs; names
   bool not_ = false;
   std::vector<std::string> macs;  // on top of that, only traffic from these hardware addresses; none for any
@@ -188,10 +222,15 @@ struct Match {
 struct Policy {
   std::string id, name, action, protocol, ip, states, icmp;  // action: ALLOW, BLOCK, REJECT; ip: BOTH, IPV4, IPV6
   std::string schedule;  // "Every day, 21:00\xE2\x80\x9306:00"; empty for always
+  Hours hours;           // the same, where it is the same every week
+  bool dated = false;    // it isn't, or can't be made out
   std::string origin;    // the id it goes by in the log of flows
+  std::string parent;    // the policy the console has made this one for, to let the replies through
   std::string note;      // what somebody wrote about it
   int index = 0;
-  bool on = true, builtin = false, answers = false, protocolNot = false, log = false, ipsec = false;
+  bool on = true, builtin = false, answers = false, protocolNot = false, log = false;
+  bool vague = false;    // a built-in one with a condition that the console doesn't list
+  enum Tunnel : uint8_t { Either, Inside, Outside } ipsec = Either;  // whether it has to come through an IPsec tunnel
   bool reports = false, canReport = false;  // what it matches is listed among the flows
   Match from, to;
   int64_t hits = -1;
@@ -300,6 +339,20 @@ struct ContentFilter {
   }
 };
 
+/** The channels that are allowed in the country the console is set to. */
+struct Allowed {
+  std::map<std::pair<Band, int>, std::vector<int>> channels;  // by band and width, MHz
+  std::vector<int> radar;                                     // those on 5 GHz that radar has the first right to
+};
+/** Channel AI: the console changes the channels itself now and then. */
+struct Tuning {
+  bool on = false;
+  std::vector<Band> bands;
+  std::vector<std::string> except;  // the MACs of access points it leaves alone
+  /** Whether it can change the channel of this radio. */
+  bool moves(const std::string& ap, Band b) const { return on && std::find(bands.begin(), bands.end(), b) != bands.end() && std::find(except.begin(), except.end(), ap) == except.end(); }
+};
+
 struct Neighbour {
   struct Ear {
     std::string ap;
@@ -370,6 +423,12 @@ struct Net {
   double at = 0;
   std::string console, consoleCode, app, os;  // consoleCode: the model it runs on; app: version of UniFi Network
   std::vector<std::string> consoleAt;         // its addresses, the one Linkglass reaches it at among them
+  int consolePort = 443;
+  /** Linkglass's connection to the console: the addresses at both ends, and the MAC of the adapter of this PC it goes over. Empty until there was one. */
+  struct Way {
+    std::string from, to, mac;  // mac: also empty for an adapter that has none, such as that of a VPN
+  } way;
+  std::vector<std::string> here;  // the MACs of this PC
   bool demo = false;
 
   std::vector<Device> devices;
@@ -392,6 +451,8 @@ struct Net {
   std::vector<Exclusion> exclusions;
   Regions regions;
   std::vector<ContentFilter> filters;
+  Allowed allowed;
+  Tuning tuning;
   std::vector<std::string> topics;                         // the kinds of websites those can block, in the console's words
   std::vector<Neighbour> neighbours;                       // heard in the last day
   std::shared_ptr<const std::vector<Neighbour>> around;    // the same for the last 30 days, which is as long as the console keeps them
@@ -426,12 +487,27 @@ struct Net {
   void index();
   const Device* device(const std::string& mac) const { return find(devices, deviceAt, mac); }
   const Client* client(const std::string& mac) const { return find(clients, clientAt, mac); }
+  /** This PC, if it is on this network. With two adapters connected, the one that Linkglass reaches the console over. */
+  const Client* thisPc() const {
+    if (const Client* c = client(way.mac); c && c->online) return c;
+    for (const std::string& m : here)
+      if (const Client* c = client(m); c && c->online) return c;
+    return nullptr;
+  }
   const Client* record(const std::string& mac) const {
     if (!known) return nullptr;
     const auto it = known->find(mac);
     return it == known->end() ? nullptr : &it->second;
   }
   const Network* network(const std::string& id) const { return find(networks, networkAt, id); }
+  /** The one without a tag, which a port is in when nobody has set another. */
+  const Network* untagged() const {
+    for (const Network& w : networks)
+      if (w.vlan == 1) return &w;
+    return nullptr;
+  }
+  /** What is untagged at a port, or null. */
+  const Network* network(const Port& p) const { return p.untold && p.on && !p.role.starts_with("wan") ? untagged() : network(p.networkId); }
   const Wlan* wlan(const std::string& id) const { return find(wlans, wlanAt, id); }
   const Zone* zone(const std::string& id) const { return find(zones, zoneAt, id); }
   const SpeedLimit* limit(const std::string& id) const {
@@ -440,8 +516,11 @@ struct Net {
     return nullptr;
   }
   const Policy* policy(const std::string& id) const {
+    if (id.empty()) return nullptr;
     for (const Policy& p : policies)
-      if (!id.empty() && (p.id == id || p.origin == id)) return &p;
+      if (p.id == id) return &p;
+    for (const Policy& p : policies)
+      if (p.origin == id) return &p;
     return nullptr;
   }
   const Device* gateway() const {
@@ -463,10 +542,13 @@ struct Net {
   }
 };
 
+/** "WPA2/WPA3" */
+const char* lockName(Wlan::Lock l);
 const char* bandName(Band b);   // "2.4 GHz"
 const char* bandShort(Band b);  // "2.4"
 Band bandOf(std::string_view console);  // "ng" and "2g", "na" and "5g", "6e" and "6g"
 std::string speedName(int mbps);  // "2.5 Gbps", "100 Mbps"
+std::string signalText(int dbm);  // "-75 dBm", with a real minus sign
 std::string leaseText(double seconds);  // "1 day"
 /** "20 Mbps down, 5 Mbps up"; "No limit" without one. */
 std::string limitText(const SpeedLimit& l);
@@ -486,6 +568,8 @@ std::string brandOf(const std::string& maker);
 std::string titleOf(const Net& n, const Alert& a);
 /** "Every day, 21:00\xE2\x80\x9306:00", "Monday to Friday"; nothing for always. */
 std::string hoursText(const Hours& h);
+/** "7.1.26" for "7.1.26.15869": without the number of the build. */
+std::string versionText(const std::string& build);
 /** "21:00", "9.30" or "7", as somebody typed it, in minutes after midnight. -1 for anything else. */
 int minutesOf(std::string_view typed);
 /** Where a client is plugged in or which access point it is on: "Study rack, port 7". */
@@ -496,6 +580,8 @@ namespace read {
 using fc::Json;
 /** The undocumented API can say no with status 200. */
 bool refused(const fc::JsonDoc& answer);
+/** Whether somebody has given a port this name. "Port 7" and "SFP+ 2" are what one is called without. */
+bool givenName(const std::string& s);
 void devices(Json data, Net& n);
 void gateway(Json data, Net& n);  // the gateway's own record alone, which changes every second
 void clients(Json data, Net& n);
@@ -518,6 +604,8 @@ void routes(Json data, Net& n);
 void guard(Json data, Net& n);
 void exclusions(Json data, Net& n);
 void regions(Json data, Net& n);
+void allowed(Json data, Net& n);
+void tuning(Json data, Net& n);
 void filters(Json data, Net& n);
 void topics(Json data, Net& n);
 void neighbours(Json data, Net& n);

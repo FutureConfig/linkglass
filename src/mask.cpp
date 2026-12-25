@@ -106,6 +106,7 @@ class Masked : public Source {
     return real;
   }
   fc::HttpReply rewritten(fc::HttpReply r, Mode mode) {
+    r.from.clear(), r.to.clear();  // real addresses
     if (!r.ok()) {
       r.body.clear();
       return r;
@@ -269,8 +270,7 @@ class Masked : public Source {
   std::string standIn(const std::string& real) {
     if (auto it = word_.find(real); it != word_.end()) return it->second;
     static const char* const words[] = {"Elm", "Oak", "Ash", "Fern", "Moss", "Dune", "Reed", "Lake", "Birch", "Cedar", "Maple", "Heron", "Otter", "Finch", "Amber", "Slate", "Willow", "Meadow", "Harbor", "Pebble", "Linden", "Quartz", "Juniper", "Lantern", "Thistle", "Orchard", "Magnolia", "Sandpiper"};
-    size_t want = 0;
-    for (char c : real) want += (c & 0xC0) != 0x80;
+    const size_t want = fc::lengthOf(real);
     uint64_t h = fc::fnv64(real, seed_);
     std::string s;
     for (int guard = 0; guard < 40 && s.size() + 4 <= std::max<size_t>(want, 4); guard++) {

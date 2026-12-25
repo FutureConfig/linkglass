@@ -50,7 +50,7 @@ Rows portRows(const std::vector<PortAt>& v) {
   Rows o = {{"Device", "Port", "Port Name", "Status", "Connected Device", "Network", "Link Speed (Mbps)", "Max Speed (Mbps)", "PoE (W)", "Download (Mbps)", "Upload (Mbps)", "Errors (Last Hour)", "Total Errors", "Dropped Packets", "Link Drops", "Total Traffic (bytes)", "Spanning Tree Role", "Spanning Tree State", "SFP Module"}};
   for (const PortAt& x : v) {
     const net::Port& p = *x.p;
-    const net::Network* w = N->network(p.networkId);
+    const net::Network* w = N->network(p);
     const bool lit = p.up && x.d->online();
     o.push_back({x.d->name, std::to_string(p.idx), p.name, !p.on ? "Disabled" : lit ? "Active" : "Not connected", lit ? plugged(*x.d, p.idx).name : "", w ? w->name : "", lit && p.speed ? std::to_string(p.speed) : "", p.top ? std::to_string(p.top) : "", p.feeding ? plain(p.watts) : "", megabits(downOf(p)), megabits(upOf(p)), std::to_string(p.risen), std::to_string(p.errors), std::to_string(p.drops), std::to_string(p.linkDowns), plain(std::floor(p.rxBytes + p.txBytes)), lit ? titled(p.stpRole) : "", lit ? titled(p.stp) : "", p.module ? p.module->name : ""});
   }
@@ -65,7 +65,7 @@ void allPorts(const R& r) {
       const bool lit = p.up && d.online();
       if (g_which == 0 ? !lit : g_which == 1 ? lit : g_which == 2 && !p.feeding) continue;
       if (!words.empty()) {
-        const net::Network* w = N->network(p.networkId);
+        const net::Network* w = N->network(p);
         const Plugged what = plugged(d, p.idx);
         if (!has(fc::lower(d.name + " port " + std::to_string(p.idx) + " " + p.name + " " + what.name + " " + what.client + " " + (w ? w->name : "") + " " + net::speedName(p.speed) + (p.module ? " sfp " + p.module->name : "")), words)) continue;
       }
@@ -119,7 +119,7 @@ void allPorts(const R& r) {
       case Num: c = cmp(p.idx, q.idx); break;
       case What: c = compareText(names[a.p], names[b.p]); break;
       case Netw: {
-        const net::Network *x = N->network(p.networkId), *y = N->network(q.networkId);
+        const net::Network *x = N->network(p), *y = N->network(q);
         c = compareText(x ? x->name : "", y ? y->name : "");
         break;
       }
@@ -150,7 +150,7 @@ void allPorts(const R& r) {
         case Netw:
           if (what.wan) break;
           if (what.gear && p.tagged != net::Port::NoneOf) t.put(row, n, "All networks", ink);
-          else if (const net::Network* w = N->network(p.networkId)) networkTag(b.x + 8, b.cy(), w, b.w - 12);
+          else if (const net::Network* w = N->network(p)) networkTag(b.x + 8, b.cy(), w, b.w - 12);
           break;
         case Speed:
           if (!lit) break;

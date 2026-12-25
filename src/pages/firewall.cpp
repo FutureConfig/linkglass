@@ -145,15 +145,24 @@ void grid(const R& r, const std::vector<const net::Zone*>& z, const std::pair<st
 
 // ---- the policies of a pair --------------------------------------------------------------------------------------
 enum class Show : uint8_t { Either, Pair, Mine };  // either: with a switch
+/** Why no policy can be added for two zones, or nothing. */
+std::string noNewPolicy(const std::pair<std::string, std::string>& on) {
+  Policy p;
+  p.from.zoneId = on.first, p.to.zoneId = on.second;
+  return net::barred(*N, net::editing(p));
+}
 /** Who one end of a policy is about, in full. */
 std::string endText(const net::Match& m) {
   std::vector<std::string> v;
+  const auto count = static_cast<long long>(m.values.size());
+  if (m.what == net::Match::Apps) return fc::plural(count, "app", "apps");  // the console tells only their numbers
+  if (m.what == net::Match::AppKinds) return fc::plural(count, "app category", "app categories");
   for (const std::string& s : m.values) {
     const net::Client* c = m.what == net::Match::Clients || m.what == net::Match::Macs ? N->client(fc::lower(s)) : nullptr;
     const net::Network* w = m.what == net::Match::Networks ? N->network(s) : nullptr;
-    v.push_back(c ? nameOf(*c) : w ? w->name : s);
+    v.push_back(c ? nameOf(*c) : w ? w->name : m.what == net::Match::Regions ? countryName(s) : s);
   }
-  return (m.not_ ? "all except " : "") + fc::listOf(v);
+  return (m.not_ ? "All except " : "") + fc::listOf(v);
 }
 Rows policyRows(const std::vector<const Policy*>& v, const std::vector<bool>& dead) {
   Rows o = {{"Name", "Status", "Action", "Source Zone", "Source", "Destination Zone", "Destination", "Match", "IP Version", "Schedule", "Hits", "Last Hit", "Type", "Syslog Logging", "Flow Logging", "Description"}};
@@ -165,11 +174,12 @@ Rows policyRows(const std::vector<const Policy*>& v, const std::vector<bool>& de
 }
 void policies(const R& r, const std::pair<std::string, std::string>& on, Show show = Show::Either) {
   card(r, 12, col(pal::panel), col(pal::border));
-  float sw = 26;  // the button at the end
+  const std::vector<Tool> add = {{"Add", [on] { editPolicy(nullptr, on.first, on.second); }, noNewPolicy(on)}};
+  float sw = 38 + (r.r() - tools(r.r(), 0, add, false));  // the buttons at the end
   if (show == Show::Either) {
     const std::vector<std::string> names = {"Selected Zones", "All Custom"};
     sw += segmentedW(names) + 8;
-    const int hit = segmented(r.r() - 10 - sw, r.y + 5, names, g_list);
+    const int hit = segmented(r.r() - sw, r.y + 5, names, g_list);
     if (hit >= 0) g_list = hit, g_table.scroll = {}, dirty(2);
   }
   const bool mine = show == Show::Mine || (show == Show::Either && g_list);
@@ -186,6 +196,7 @@ void policies(const R& r, const std::pair<std::string, std::string>& on, Show sh
   }
   const std::vector<bool> dead = mine ? std::vector<bool>(v.size()) : net::neverRead(v);
   if (!v.empty()) exportButton(r.r() - 10, r.y + 18, mine ? "custom policies" : "policies " + zoneName(*N, on.first) + " to " + zoneName(*N, on.second), [&] { return policyRows(v, dead); });
+  tools(r.r() - 38, r.y + 8, add);
 
   Table& t = show == Show::Mine ? g_mine : g_table;
   t.sort = -1;
@@ -493,7 +504,7 @@ void side(const R& r, bool withForwards) {
   const net::Forward* f = g_forward.empty() ? nullptr : forwardOf(g_forward);
   auto parts = [&](float y, bool draw) {
     const float top = y;
-    if (p) y = factPanel({r.x, y, r.w, 0}, fc::upper(p->name.empty() ? "Policy" : p->name), pal::blue, "", policyFacts(*p), draw) + kGap;
+    if (p) y = factPanel({r.x, y, r.w, 0}, fc::upper(p->name.empty() ? "Policy" : p->name), pal::blue, "", policyFacts(*p), draw, "", policyTools(*p)) + kGap;
     if (f) y = factPanel({r.x, y, r.w, 0}, fc::upper(f->name.empty() ? "Port Forward" : f->name), pal::orange, "", forwardFacts(*f), draw, f->upnp ? "A program on this client opened the port with UPnP. Only that can change it." : "", f->upnp ? std::vector<Tool>() : itemTools(*f, [key = g_forward] {
       if (const net::Forward* one = forwardOf(key)) editForward(one);
     })) + kGap;
@@ -519,10 +530,13 @@ std::vector<Fact> policyFacts(const net::Policy& p) {
   if (p.to.what != net::Match::Any) f.push_back({"Destination", p.to.values.empty() ? "Matching list" : endText(p.to)});
   f.push_back({"Match", net::describe(*N, p)});
   if (p.ip != "BOTH") f.push_back({"IP Version", p.ip == "IPV6" ? "IPv6" : "IPv4"});
+  if (p.ipsec != net::Policy::Either) f.push_back({"IPsec", p.ipsec == net::Policy::Inside ? "IPsec Traffic Only" : "Non-IPsec Traffic Only"});
+  if (!p.states.empty() || p.action != "ALLOW") f.push_back({"Connection State", net::statesText(p)});
   if (!p.schedule.empty()) f.push_back({"Schedule", p.schedule});
   if (p.hits >= 0) f.push_back({"Hits", withCommas(p.hits)});
   if (p.lastHit > 0 && p.hits) f.push_back({"Last Hit", fc::agoOf(p.lastHit)});
-  f.push_back({"Type", p.builtin ? "Built-in" : "Custom"});
+  if (!p.builtin && p.action == "ALLOW") f.push_back({"Auto Allow Return Traffic", p.answers ? "On" : "Off"});
+  f.push_back({"Type", p.builtin ? "Built-in" : net::ours(p) ? "Created by Linkglass" : "Custom"});
   if (!p.note.empty() && p.note != net::kMade) f.push_back({"Description", p.note});
   auto set = [&](const char* name, bool on, net::Change::Kind k) {
     f.push_back({name, "", pal::text});
@@ -531,7 +545,6 @@ std::vector<Fact> policyFacts(const net::Policy& p) {
   set("Enabled", p.on, net::Change::Policy);
   set("Syslog Logging", p.log, net::Change::Logging);
   if (p.canReport) set("Flow Logging", p.reports, net::Change::Reporting);
-  if (net::ours(p)) f.push_back({"Created by Linkglass", ""}), f.back().change = net::removal(p), f.back().act = "Delete";
   return f;
 }
 
@@ -558,11 +571,12 @@ void firewallPage(const R& page) {
     // An address that belongs to a client is better known by its name.
     if (End e = g_to; net::resolve(*N, e) && e.kind == End::Client) g_to = {End::Client, e.mac};
   }
+  if (const std::string id = policyMade(); !id.empty()) pick(id);
   const auto on = pairOf();
   const float sw = a.w > 1900 ? 420.f : 352.f;
   R left = a;
   if (a.w < 900) {
-    const std::vector<std::string> tabs = {"Policies", "Test and Forwards"};
+    const std::vector<std::string> tabs = {"Policies", N->policy(g_policy) ? "Details" : "Test and Forwards"};
     const float w = segmentedW(tabs);
     const int hit = segmented(a.r() - w, a.y, tabs, g_side);
     if (hit >= 0) g_side = hit != 0;

@@ -257,7 +257,8 @@ void spinner(float cx, float cy, float rad, const Color& c);
 struct TextField {
   std::wstring w;
   size_t caret = 0, anchor = 0;
-  bool focused = false, password = false;
+  bool focused = false;
+  bool password = false, shown = false;  // dots stand for the characters of a password, unless somebody wants to see them
   double blink = 0;
   float scroll = 0;
   float goal = -1;  // where the arrow keys stay when they go up and down through several lines
@@ -266,9 +267,9 @@ struct TextField {
     w = fc::wide(s);
     caret = anchor = w.size();
   }
+  /** Also overwrites what was typed. */
   void clear() {
-    if (password && !w.empty()) SecureZeroMemory(w.data(), w.size() * sizeof(wchar_t));
-    w.clear();
+    fc::wipe(w);
     caret = anchor = 0;
   }
 };
@@ -299,7 +300,8 @@ void tip(std::string_view hint);
 void drawTip();
 /** A popup under `anchor`, called every frame while open. Returns the item chosen, -1 none yet, -2 dismissed. */
 int menu(const R& anchor, const std::vector<std::string>& items, int checked, float width = 200);
-bool copyText(std::string_view s);
+/** `secret`: a password stays out of the clipboard history, and isn't sent to this person's other PCs. */
+bool copyText(std::string_view s, bool secret = false);
 /** For automated runs: copying and pasting stay within the app and leave the clipboard of whoever is at the PC alone. */
 void ownClipboard();
 
