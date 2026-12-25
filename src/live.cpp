@@ -277,6 +277,11 @@ std::shared_ptr<const Changing> Live::changing() const {
   std::lock_guard<std::mutex> lk(mu_);
   return changing_;
 }
+bool Live::firmware() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  const double t = fc::unixNow();
+  return std::any_of(installs_.begin(), installs_.end(), [&](const auto& x) { return t - x.second.since < std::max(installing, 3 * x.second.takes) + 60; });
+}
 void Live::know(const std::string& bssid, bool known) {
   {
     std::lock_guard<std::mutex> lk(mu_);

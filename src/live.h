@@ -124,6 +124,8 @@ class Live {
   /** Changes something on the console. One at a time: false, and nothing done, while another is under way. */
   bool change(const Change& c);
   std::shared_ptr<const Changing> changing() const;
+  /** A device was told to install firmware, and hasn't come back with it yet. */
+  bool firmware() const;
   /** Marks a neighbouring network as known, or takes that back. This stays on this PC. */
   void know(const std::string& bssid, bool known);
   /** What the console remembers: usage and flows. */

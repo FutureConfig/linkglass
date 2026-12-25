@@ -1,5 +1,6 @@
 // The window, the thread that draws in it, and what is remembered between runs.
 #include "app.h"
+#include "update.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -22,6 +23,11 @@ bool background = false;
 namespace {
 HWND g_hwnd = nullptr;
 std::atomic<bool> g_quit{false}, g_locked{false}, g_screenOff{false};
+constexpr int kCannotRun = static_cast<int>(0xC0000001);  // as after a crash, so that the version before this one comes back if it was replaced just now
+std::atomic<bool> g_failed{false};  // this one can't
+bool g_new = false;                 // it has just replaced that one
+std::atomic<bool> g_again{false};   // a new version is in place: start it at the end
+bool g_small = false;               // the window was minimised then
 std::atomic<LPCWSTR> g_cursor{IDC_ARROW};
 bool g_moving = false, g_demo = false, g_keep = true, g_mask = false;
 View g_view;
@@ -122,6 +128,7 @@ void loadSettings() {
       for (auto& [name, bit] : kTell)
         if (one.str() == name) cfg.tell |= bit;
   }
+  cfg.updates = j["updates"].flag(true);
   if (const fc::Json w = j["window"]; w.size() == 5) {
     cfg.place.length = sizeof cfg.place;
     cfg.place.rcNormalPosition = {w[0].i(), w[1].i(), w[2].i(), w[3].i()};
@@ -136,7 +143,7 @@ void saveSettings() {
   j.obj().s("host", cfg.host).n("port", cfg.port).s("certificate", cfg.cert).s("key", cfg.key).s("console", cfg.console).n("hdr", cfg.hdr).n("span", cfg.span).b("changes", cfg.changes).arr("notifications");
   for (auto& [name, bit] : kTell)
     if (cfg.tell & bit) j.s("", name);
-  j.end();
+  j.end().b("updates", cfg.updates);
   if (cfg.placed) {
     const RECT& r = cfg.place.rcNormalPosition;
     j.arr("window").n("", r.left).n("", r.top).n("", r.right).n("", r.bottom).n("", cfg.place.showCmd == SW_SHOWMAXIMIZED).end();
@@ -189,11 +196,17 @@ void openByName(const std::string& s) {
 
 void content() {
   setLayer(0);
-  const R all{0, 0, G.W, G.H};
-  if (!live) return connectPage(all);
+  R area{12, 0, G.W - 24, G.H - 12};
+  if (!live) {
+    updateBar(area);
+    return connectPage({0, 0, G.W, area.b() + 12});
+  }
   sidebar({0, 0, kSide, G.H});
-  R area{kSide + 12, 0, G.W - kSide - 24, G.H - 12};
+  area.x += kSide, area.w -= kSide;
   banner(area);
+  const bool less = updateBarH() > 0;
+  updateBar(area);
+  if (less) pushClip({kSide, 0, G.W - kSide, area.b() + kGap / 2});  // a low window has no room for all of some pages then
   if (!waiting(area)) switch (g_view.page) {
     case Page::Overview: overview(area); break;
     case Page::Device: devicePage(area); break;
@@ -208,6 +221,7 @@ void content() {
     case Page::Flows: flowsPage(area); break;
     case Page::Traffic: trafficPage(area); break;
   }
+  if (less) popClip();
   if (keyWith('K', true)) openFind();
   if (key(VK_F5) && live) live->refresh();
   if (key(VK_ESCAPE) || key(VK_BROWSER_BACK) || keyWith(VK_LEFT, false, true)) goBack();
@@ -226,7 +240,10 @@ void render() {
   fc::nameThread(L"render");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   if (!init(g_hwnd)) {
-    MessageBoxW(background ? nullptr : g_hwnd, L"Direct3D could not be started.", APP_WIDE(APP_NAME), MB_ICONERROR);
+    if (IsWindow(g_hwnd)) {  // it can have been closed already
+      g_failed = true;
+      if (!g_new) MessageBoxW(background ? nullptr : g_hwnd, L"Direct3D could not be started.", APP_WIDE(APP_NAME), MB_ICONERROR);
+    }
     PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     return;
   }
@@ -245,6 +262,7 @@ void render() {
     }
     takeInput();
     notifications();
+    if (updates() && !g_again.exchange(true)) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     if (!visible) {
       wait(200);
       continue;
@@ -382,9 +400,11 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         stopDrawing();
         saveSettings();
         live.reset();
+        stopUpdates();
       }
       return 0;
     case WM_DESTROY:
+      g_small = IsIconic(h) != 0;
       rememberPlace(h);
       PostQuitMessage(0);
       return 0;
@@ -497,7 +517,7 @@ bool openFromFile(const std::string& path) {
 int run(HINSTANCE inst, int show) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   fc::setApp(APP_WIDE(APP_NAME));
-  std::string script, size;
+  std::string script, size, standIn, was;
   bool keep = false;
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -508,9 +528,12 @@ int run(HINSTANCE inst, int show) {
     else if (a == "--env") env = next, i++;
     else if (a == "--size") size = next, i++;
     else if (a == "--keep") keep = true;
+    else if (a == "--updates") standIn = fc::startsWith(next, "http://127.0.0.1:") ? next : "", i++;  // asks this instead of GitHub
+    else if (fc::startsWith(a, "--updated=")) was = fc::versionFrom(a.substr(10)).text();  // from the version before this one, which has just put it in place
     else if (a == "--script") script = next, background = true, i++;  // stays behind the windows of whoever is at the PC
   }
   LocalFree(argv);
+  g_new = !was.empty();
   if (background) ownClipboard();
   const bool remembers = !background || keep;  // a scripted run starts afresh and leaves nothing behind, unless told otherwise
   g_keep = remembers && env.empty();
@@ -534,7 +557,7 @@ int run(HINSTANCE inst, int show) {
     w = r.right - r.left, h = r.bottom - r.top;
   }
   g_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, g_demo ? APP_WIDE(APP_NAME) L" \x2013 demo" : APP_WIDE(APP_NAME), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, w, h, nullptr, nullptr, inst, nullptr);
-  if (!g_hwnd) return 1;
+  if (!g_hwnd) return kCannotRun;
   const BOOL dark = TRUE;
   DwmSetWindowAttribute(g_hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark);
   const COLORREF caption = RGB(9, 11, 15);
@@ -555,13 +578,17 @@ int run(HINSTANCE inst, int show) {
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     SetWindowPos(g_hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   } else if (cfg.placed && size.empty()) {
-    if (show != SW_SHOWNORMAL && show != SW_SHOWDEFAULT) cfg.place.showCmd = show;  // a shortcut that asks for minimised or maximised
+    if (show != SW_SHOWNORMAL && show != SW_SHOWDEFAULT) {  // a shortcut that asks for minimised or maximised
+      if (cfg.place.showCmd == SW_SHOWMAXIMIZED) cfg.place.flags |= WPF_RESTORETOMAXIMIZED;
+      cfg.place.showCmd = show;
+    }
     SetWindowPlacement(g_hwnd, &cfg.place);  // Windows pulls it back on screen if the monitor is gone
   } else {
     ShowWindow(g_hwnd, show);
   }
   WTSRegisterSessionNotification(g_hwnd, NOTIFY_FOR_THIS_SESSION);
   RegisterPowerSettingNotification(g_hwnd, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
+  startUpdates(!g_demo && !g_mask, standIn, was);
   g_render = std::thread(render);
   std::thread player;
   if (!script.empty()) player = std::thread(drive, script);
@@ -575,7 +602,9 @@ int run(HINSTANCE inst, int show) {
   if (player.joinable()) player.join();
   saveSettings();
   live.reset();
-  return 0;
+  if (g_again) startNewVersion(g_small ? SW_SHOWMINNOACTIVE : SW_SHOWNORMAL);
+  else stopUpdates();
+  return g_failed ? kCannotRun : 0;
 }
 
 }  // namespace app

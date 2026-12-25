@@ -5,6 +5,7 @@ rem   build.cmd          the app
 rem   build.cmd dev      the app as <name>-dev.exe (leaves a running one alone)
 rem   build.cmd test     the tests, and runs them
 rem   build.cmd release  the app and the tests, then build\<name>-<version>-win-x64.zip (exe, README, LICENCE)
+rem A full build also writes build\<name>.exe.sha256: a release carries it beside the exe, for updates.
 setlocal
 cd /d "%~dp0"
 
@@ -34,9 +35,9 @@ if not defined EXE (echo Could not read the name from src\version.h & exit /b 1)
 if not exist build\obj mkdir build\obj
 if not exist build\gen mkdir build\gen
 set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W4 /wd4100 /wd4127 /wd4324 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Ishared /Isrc /Ibuild\gen
-set SHARED=shared\util.cpp shared\http.cpp
+set SHARED=shared\util.cpp shared\http.cpp shared\update.cpp
 set CORE=src\read.cpp src\demo.cpp src\live.cpp src\mask.cpp src\rules.cpp src\health.cpp src\past.cpp src\record.cpp src\change.cpp src\policies.cpp src\settings.cpp src\items.cpp src\demo_items.cpp src\demo_policies.cpp src\demo_settings.cpp src\air.cpp src\blocks.cpp src\reach.cpp
-set LIBS=user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib advapi32.lib bcrypt.lib crypt32.lib winhttp.lib iphlpapi.lib ws2_32.lib
+set LIBS=user32.lib gdi32.lib shell32.lib shlwapi.lib ole32.lib advapi32.lib bcrypt.lib crypt32.lib winhttp.lib iphlpapi.lib ws2_32.lib version.lib
 set GFXLIBS=d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dxguid.lib windowscodecs.lib comctl32.lib wtsapi32.lib runtimeobject.lib
 
 if "%1"=="test" goto :test
@@ -50,10 +51,13 @@ set OBJ=build\obj\app
 if "%1"=="dev" set OUT=build\%EXE%-dev.exe
 if "%1"=="dev" set OBJ=build\obj\dev
 if not exist %OBJ% mkdir %OBJ%
+rem 0x800: Windows' own DLLs come from its system folder only, not from the one the exe is in.
 echo == app
 rc /nologo /fo %OBJ%\app.res src\app.rc || exit /b 1
 cl %CFLAGS% /Fo%OBJ%\ /Fd%OBJ%\ %SHARED% shared\draw.cpp shared\ui.cpp %CORE% src\main.cpp src\pages\*.cpp %OBJ%\app.res /Fe:%OUT% ^
-  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO %LIBS% %GFXLIBS% || exit /b 1
+  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /DEPENDENTLOADFLAG:0x800 %LIBS% %GFXLIBS% || exit /b 1
+rem The checksum an update checks the download against.
+if not "%1"=="dev" powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $h = (Get-FileHash -Algorithm SHA256 -LiteralPath '%OUT%').Hash.ToLower(); [IO.File]::WriteAllText('%OUT%.sha256', $h + '  %EXE%.exe' + [char]10)" || exit /b 1
 echo == done: %OUT%
 if not "%1"=="release" exit /b 0
 

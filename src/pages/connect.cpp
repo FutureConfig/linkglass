@@ -89,6 +89,8 @@ std::string fingerprint(const std::string& hex) {
 bool isKnown() { return !cfg.cert.empty() && cfg.host == g_found.host && cfg.port == g_found.port; }
 }  // namespace
 
+bool connecting() { return !live && (g_trying.valid() || !g_key.w.empty()); }
+
 void connectPage(const R& r) {
   if (!g_started) {
     g_started = true;

@@ -11,6 +11,10 @@
 #include "live.h"
 #include "reach.h"
 #include "rules.h"
+#include "update.h"
+
+#include <sddl.h>
+#include <winsock2.h>
 
 using namespace net;
 
@@ -4903,6 +4907,986 @@ static void keepingUp() {
   DeleteFileW(file.c_str());
 }
 
+/** A stand-in for GitHub on this PC. */
+struct Stand {
+  struct Reply {
+    int status = 200;
+    std::string body, more;  // more: further header lines
+    size_t length = 0;       // what it says about its length, if that isn't true
+    bool hangs = false;      // half of it comes, and then nothing
+  };
+  std::function<Reply(const std::string& path)> answer;
+
+  Stand() {
+    WSADATA w;
+    WSAStartup(MAKEWORD(2, 2), &w);
+    s_ = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET, a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int n = sizeof a;
+    CHECK(!::bind(s_, reinterpret_cast<sockaddr*>(&a), n) && !listen(s_, 8) && !getsockname(s_, reinterpret_cast<sockaddr*>(&a), &n));
+    port_ = ntohs(a.sin_port);
+    thread_ = std::thread([this] { serve(); });
+  }
+  ~Stand() { close(); }
+  void close() {
+    off_ = true;
+    if (const SOCKET s = s_.exchange(INVALID_SOCKET); s != INVALID_SOCKET) closesocket(s);
+    if (thread_.joinable()) thread_.join(), WSACleanup();
+  }
+  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+  std::vector<std::string> asked() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return asked_;
+  }
+  int count(const std::string& path) {
+    int n = 0;
+    for (const std::string& a : asked()) n += fc::startsWith(a, "GET " + path + " ");
+    return n;
+  }
+
+ private:
+  void serve() {
+    for (;;) {
+      const SOCKET c = accept(s_, nullptr, nullptr);
+      if (c == INVALID_SOCKET) return;
+      std::string in;
+      char buf[4096];
+      for (int n; in.find("\r\n\r\n") == std::string::npos && (n = recv(c, buf, sizeof buf, 0)) > 0;) in.append(buf, n);
+      const size_t from = in.find(' ') + 1;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        asked_.push_back(in);
+      }
+      const Reply r = answer(in.substr(from, in.find(' ', from) - from));
+      std::string out = "HTTP/1.1 " + std::to_string(r.status) + " Whatever\r\nConnection: close\r\nContent-Length: " + std::to_string(r.length ? r.length : r.body.size()) + "\r\n" + r.more + "\r\n" + r.body;
+      if (r.hangs) out.resize(out.size() - r.body.size() / 2);
+      for (size_t at = 0; at < out.size();) {
+        const int n = send(c, out.data() + at, static_cast<int>(std::min<size_t>(out.size() - at, 1 << 20)), 0);
+        if (n <= 0) break;
+        at += n;
+      }
+      if (!r.hangs) shutdown(c, SD_SEND);
+      const DWORD soon = 20;
+      setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&soon), sizeof soon);
+      for (int n; !off_ && ((n = recv(c, buf, sizeof buf, 0)) > 0 || (n < 0 && WSAGetLastError() == WSAETIMEDOUT));) {}
+      closesocket(c);
+    }
+  }
+  std::atomic<SOCKET> s_{INVALID_SOCKET};
+  int port_ = 0;
+  std::atomic<bool> off_{false};
+  std::mutex mu_;
+  std::vector<std::string> asked_;
+  std::thread thread_;
+};
+
+/** A copy that runs, as far as Windows is concerned: it has been loaded, and gets no further. */
+struct Running {
+  explicit Running(const std::wstring& exe) {
+    STARTUPINFOW si{sizeof si};
+    CHECK(CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &p_) != 0);
+  }
+  ~Running() { end(); }
+  void end() {
+    if (!p_.hProcess) return;
+    TerminateProcess(p_.hProcess, 0), WaitForSingleObject(p_.hProcess, 10000);
+    CloseHandle(p_.hThread), CloseHandle(p_.hProcess);
+    p_ = {};
+  }
+
+ private:
+  PROCESS_INFORMATION p_{};
+};
+/** Looks all the time whether there is a file with this name. */
+struct Watched {
+  explicit Watched(const std::wstring& path) {
+    look_ = std::thread([this, path] {
+      for (double gone = 0; !off_; looks_ = true) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) gone = 0;
+        else if (gone) longest_ = std::max(longest_, fc::nowSec() - gone);
+        else gone = fc::nowSec(), longest_ = std::max(longest_, 1e-6);
+      }
+    });
+    while (!looks_) Sleep(1);
+  }
+  ~Watched() { always(); }
+  bool always() { return longest() == 0; }
+  /** For how many seconds at a time there was none. */
+  double longest() {
+    off_ = true;
+    if (look_.joinable()) look_.join();
+    return longest_;
+  }
+
+ private:
+  std::thread look_;
+  std::atomic<bool> off_{false}, looks_{false};
+  double longest_ = 0;
+};
+/** Holds on to a file as soon as it is there, for so many seconds, as whoever checks new files for viruses can. `after`: not before there is no file with this name any more. */
+struct Snatch {
+  Snatch(const std::wstring& path, double seconds, const std::wstring& after = {}) {
+    look_ = std::thread([this, path, seconds, after] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+      const HANDLE news = FindFirstChangeNotificationW(path.substr(0, path.find_last_of(L'\\')).c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
+      ready_ = true;
+      while (!off_ && !after.empty() && GetFileAttributesW(after.c_str()) != INVALID_FILE_ATTRIBUTES) {}
+      HANDLE h = INVALID_HANDLE_VALUE;
+      while (!off_ && (h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr)) == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_SHARING_VIOLATION) Sleep(1);
+        else if (WaitForSingleObject(news, 100) == WAIT_OBJECT_0) FindNextChangeNotification(news);
+      }
+      FindCloseChangeNotification(news);
+      for (const double t = fc::nowSec(); !off_ && fc::nowSec() - t < seconds;) Sleep(5);
+      if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    });
+    while (!ready_) Sleep(1);
+  }
+  ~Snatch() { off_ = true, look_.join(); }
+
+ private:
+  std::thread look_;
+  std::atomic<bool> off_{false}, ready_{false};
+};
+/** This program in the part of a copy of the app: what it was started with, how it ends, or an update that somebody interrupts. */
+static int child(const std::vector<std::string>& what) {
+  const std::wstring exe = fc::thisExe();
+  if (what[0] == "crash") TerminateProcess(GetCurrentProcess(), static_cast<UINT>(EXCEPTION_ACCESS_VIOLATION));
+  if (what[0] == "trap") TerminateProcess(GetCurrentProcess(), static_cast<UINT>(EXCEPTION_BREAKPOINT));
+  if (what[0] == "note") fc::writeFileAtomic(exe + L".note", fc::utf8(fc::argumentsOf(GetCommandLineW())) + (strstr(GetCommandLineA(), " --updated=0.3.0") ? " updated" : ""));
+  if (what[0] == "stay") fc::writeFileAtomic(exe + L".id", std::to_string(GetCurrentProcessId()));
+  if (what[0] == "stay")
+    for (int i = 0; i < 600 && GetFileAttributesW((exe + L".go").c_str()) == INVALID_FILE_ATTRIBUTES; i++) Sleep(50);
+  if (what[0] == "update" && what.size() > 2) {
+    fc::Updater u({"Linkglass", "linkglass.exe", "0.3.0", what[1], what[2]}, exe, [] {});
+    u.check();
+    waitFor([&] { return u.state()->phase == fc::Update::Available; });
+    u.install();
+    if (what.size() == 3) return Sleep(30000), 0;
+    waitFor([&] { return u.state()->phase == fc::Update::Installed; });
+    return 10 + u.start(L"", SW_HIDE);
+  }
+  return 0;
+}
+
+/** New versions of the app: which ones are offered, and that nothing but the published file takes the place of a copy. */
+static void updating() {
+  printf("new versions of the app\n");
+  using V = fc::Version;
+  using U = fc::Update;
+  CHECK(fc::versionFrom("0.3.0") == V{0, 3, 0} && fc::versionFrom("v12.0.345") == V{12, 0, 345} && fc::versionFrom("v0.3.0").text() == "0.3.0");
+  for (const char* bad : {"", "v", "1", "1.2", "1.2.3.4", "1.2.x", "1..2", "1.2.", ".1.2", "-1.2.3", "1.2.-3", " 1.2.3", "1.2.3 ", "1.2.3-beta", "vv1.2.3", "1234567.0.0", "0x1.2.3", "nightly"}) CHECK(!fc::versionFrom(bad).ok());
+  CHECK(fc::versionFrom("0.10.0") > fc::versionFrom("0.9.9") && fc::versionFrom("1.0.0") > fc::versionFrom("0.99.99") && fc::versionFrom("0.3.1") > fc::versionFrom("0.3.0") && !(fc::versionFrom("0.3.0") > fc::versionFrom("0.3.0")));
+  CHECK(!V{}.ok() && V{}.text().empty() && V{} < fc::versionFrom("0.0.0"));
+
+  // The arguments go on to the new version, without what the last update added.
+  CHECK(fc::argumentsOf(L"\"C:\\some place\\linkglass.exe\" --demo --size 900x700") == L"--demo --size 900x700");
+  CHECK(fc::argumentsOf(L"C:\\linkglass.exe --env \"C:\\a b\\.env\"  ") == L"--env \"C:\\a b\\.env\"");
+  CHECK(fc::argumentsOf(L"\"C:\\linkglass.exe\"").empty() && fc::argumentsOf(L"linkglass.exe").empty() && fc::argumentsOf(L"").empty() && fc::argumentsOf(L"\"linkglass.exe").empty());
+  CHECK(fc::argumentsOf(L"\"C:\\linkglass.exe\" --updated=0.2.0").empty() && fc::argumentsOf(L"\"C:\\linkglass.exe\" --demo --updated=0.2.0") == L"--demo");
+  CHECK(fc::argumentsOf(L"\"C:\\linkglass.exe\" --updated=0.2.0 --demo --updated=0.2.1") == L"--demo");
+
+  // A folder with a copy of the app in it. What takes its place has to be a program with a version, so it is one of Windows' own.
+  const std::wstring dir = fc::appDir() + L"\\updating", exe = dir + L"\\linkglass.exe", fresh = exe + L".new-version", old = exe + L".old-version";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  wchar_t system[MAX_PATH];
+  GetSystemDirectoryW(system, MAX_PATH);
+  std::string program;
+  CHECK(fc::readFile(std::wstring(system) + L"\\where.exe", program) && fc::startsWith(program, "MZ"));
+  CHECK(fc::writeFileAtomic(exe, program));
+  const V is = fc::versionIn(exe);
+  CHECK(is.ok() && is.a >= 6 && !fc::versionIn(dir + L"\\nothing.exe").ok());
+  const std::string mine = "this copy of the app";
+  auto there = [&](const std::wstring& path) {
+    std::string s;
+    return fc::readFile(path, s) ? s : std::string("(nothing)");
+  };
+  auto afresh = [&] { return DeleteFileW(old.c_str()), fc::writeFileAtomic(exe, mine); };
+  auto files = [&] {
+    int n = 0;
+    WIN32_FIND_DATAW f;
+    const HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &f);
+    do n += !(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    while (FindNextFileW(h, &f));
+    FindClose(h);
+    return n;
+  };
+  CHECK(afresh() && !fc::versionIn(exe).ok() && files() == 1);
+
+  // What it has been asked, and what it says about the latest release.
+  const std::string latest = "/repos/x/linkglass/releases/latest", releases = "/x/linkglass/releases", good = "v" + is.text();
+  auto listing = [](const std::string& tag, double size, bool sum = true, const std::string& more = "") {
+    return "{\"tag_name\":\"" + tag + "\"," + more + "\"published_at\":\"2026-12-03T04:05:06Z\",\"assets\":[{\"name\":\"linkglass-9.9.9-win-x64.zip\",\"size\":77},{\"name\":\"linkglass.exe\",\"size\":" + fc::fmt("%.0f", size) + "}" +
+           (sum ? ",{\"name\":\"linkglass.exe.sha256\",\"size\":80}" : "") + "]}";
+  };
+  Stand hub;
+  std::mutex mu;  // for these: what it answers changes while it runs
+  Stand::Reply list, sum, file;
+  auto set = [&](Stand::Reply& r, Stand::Reply is_) {
+    std::lock_guard<std::mutex> lk(mu);
+    r = std::move(is_);
+  };
+  hub.answer = [&](const std::string& path) -> Stand::Reply {
+    std::lock_guard<std::mutex> lk(mu);
+    if (path == latest) return list;
+    if (path == releases + "/download/" + good + "/linkglass.exe.sha256") return sum;
+    if (path == releases + "/download/" + good + "/linkglass.exe") return file;
+    return {404};
+  };
+  const std::string right = fc::sha256Hex(program.data(), program.size());
+  auto publish = [&](const std::string& what) { set(list, {200, listing(good, static_cast<double>(what.size()))}), set(sum, {200, fc::sha256Hex(what.data(), what.size()) + "  linkglass.exe\n"}), set(file, {200, what}); };
+  auto published = [&] { publish(program); };
+  published();
+  auto from = [&](const std::string& version, double first = 1e9, double again = 1e9, double retry = 1e9) { return fc::Updater::From{"Linkglass", "linkglass.exe", version, hub.url() + latest, hub.url() + releases, first, again, retry}; };
+  auto ended = [](const fc::Updater& u, U::Phase p, double seconds = 8) { return waitFor([&] { const auto s = u.state(); return s->phase == p && !s->checking; }, seconds); };
+  auto checked = [&](fc::Updater& u) {  // another answer to a check
+    const auto was = u.state();
+    u.check();
+    CHECK(waitFor([&] { return u.state() != was && !u.state()->checking; }));
+    return u.state();
+  };
+
+  {  // which releases are offered
+    std::atomic<int> changed{0};
+    fc::Updater u(from("0.3.0"), exe, [&] { changed++; });
+    CHECK(u.state()->phase == U::Idle);
+    auto s = checked(u);
+    CHECK(s->phase == U::Available && s->version == is.text() && s->stuck.empty() && s->text.empty() && s->published == 1796270706 && std::abs(s->checked - fc::unixNow()) < 5 && changed >= 2);
+    set(list, {500});
+    s = checked(u);
+    CHECK(s->phase == U::Available && s->version == is.text() && s->text == "GitHub answered with HTTP status 500.");  // which it still is
+    set(list, {200, listing(good, static_cast<double>(program.size()), false)});
+    s = checked(u);
+    CHECK(s->phase == U::Available && s->stuck == "This release has no files for an update.");
+    for (const std::string& body : {listing(good, 0), listing(good, -5), listing(good, 1e12), "{\"tag_name\":\"" + good + "\"}", "{\"tag_name\":\"" + good + "\",\"assets\":{\"name\":\"linkglass.exe\"}}"}) {
+      set(list, {200, body});
+      CHECK(!checked(u)->stuck.empty());
+    }
+    published();
+    s = checked(u);
+    CHECK(s->stuck.empty() && s->text.empty());
+    for (const char* tag : {"v0.3.0", "v0.2.9", "v0.0.0"}) {
+      set(list, {200, listing(tag, 1000)});
+      s = checked(u);
+      CHECK(s->phase == U::Latest && s->version.empty() && s->stuck.empty() && s->text.empty() && s->published == 0);
+    }
+    // Something else has been published, or nothing.
+    for (const Stand::Reply& reply : {Stand::Reply{200, listing("nightly", 1000)}, {200, listing("v9.1", 1000)}, {200, listing("9.1.0", 1000)}, {200, listing("V9.1.0", 1000)}, {200, listing("v09.1.0", 1000)}, {200, listing("v9.1.0-rc1", 1000)}, {200, listing("", 1000)},
+                                      {200, listing("v9.1.0", 1000, true, "\"draft\":true,")}, {200, listing("v9.1.0", 1000, true, "\"prerelease\":true,")}, {200, "{}"}, {404, "{\"message\":\"Not Found\"}"}}) {
+      set(list, reply);
+      s = checked(u);
+      CHECK(s->phase == U::Unknown && s->text == "No release was found." && s->version.empty() && s->stuck.empty() && s->published == 0 && std::abs(s->checked - fc::unixNow()) < 5);
+    }
+
+    // No answer, or none that makes sense.
+    const std::pair<Stand::Reply, std::string> odd[] = {
+        {{200, "<html>"}, "GitHub's answer couldn't be read."},
+        {{200, ""}, "GitHub's answer couldn't be read."},
+        {{200, "[]"}, "GitHub's answer couldn't be read."},
+        {{200, listing(good, 1000).substr(0, 60)}, "GitHub's answer couldn't be read."},
+        {{403, "", "x-ratelimit-remaining: 0\r\n"}, "Too many requests to GitHub from this network. Try again in an hour."},
+        {{429}, "Too many requests to GitHub from this network. Try again in an hour."},
+        {{403, "", "x-ratelimit-remaining: 12\r\n"}, "GitHub answered with HTTP status 403."},
+        {{503}, "GitHub answered with HTTP status 503."},
+        {{200, std::string(5 << 20, ' ')}, "GitHub sent more than expected."},
+        {{200, listing(good, 1000), "", 100000}, "The connection to GitHub was closed."},
+    };
+    for (const auto& [reply, text] : odd) {
+      set(list, reply);
+      s = checked(u);
+      CHECK(s->phase == U::Unknown && s->text == text);
+      if (s->text != text) printf("    got: %s\n", s->text.c_str());
+    }
+    set(list, {302, "", "Location: /repos/x/linkglass/releases/elsewhere\r\n"});
+    CHECK(checked(u)->text == "No release was found." && hub.count("/repos/x/linkglass/releases/elsewhere") == 1);  // it is followed, and there is nothing there
+    published();
+    CHECK(checked(u)->phase == U::Available && there(exe) == mine && files() == 1);
+    // All of what it says about itself.
+    const std::string asked = fc::lower(hub.asked().back());
+    CHECK(fc::startsWith(asked, "get " + latest + " http/1.1\r\n") && asked.find("\r\nuser-agent: linkglass/0.3.0\r\n") != std::string::npos);
+    for (const std::string& raw : fc::split(asked, '\n'))
+      if (const std::string l = fc::trim(raw); !l.empty() && !fc::startsWith(l, "get ")) CHECK(fc::startsWith(l, "user-agent: linkglass/0.3.0") || fc::startsWith(l, "host: 127.0.0.1:") || l == "connection: keep-alive" || l == "accept: application/vnd.github+json" || l == "x-github-api-version: 2022-11-28");
+  }
+  {  // not without TLS, other than on this PC
+    for (const char* address : {"http://example.invalid/latest", "http://localhost/latest", "http://127.0.0.1.example.invalid/latest", "http://127.0.0.2/latest", "http://user@example.invalid/", "ftp://127.0.0.1/latest", "file:///C:/latest", "latest", ""}) {
+      auto f = from("0.3.0");
+      f.latest = address;
+      fc::Updater u(f, exe, [] {});
+      CHECK(checked(u)->text == "This address isn't allowed.");
+      if (u.state()->text != "This address isn't allowed.") printf("    got: %s: %s\n", address, u.state()->text.c_str());
+    }
+    Stand gone;
+    const std::string url = gone.url();
+    gone.close();
+    auto f = from("0.3.0");
+    f.latest = url + latest;
+    fc::Updater u(f, exe, [] {});
+    CHECK(checked(u)->text == "GitHub can't be reached.");
+  }
+  {  // when it asks by itself
+    const int before = hub.count(latest);
+    fc::Updater u(from("0.3.0", 0.1, 0.15, 0.6), exe, [] {});
+    Sleep(300);
+    CHECK(hub.count(latest) == before && u.state()->phase == U::Idle);  // not unless it is told to
+    u.automatic(true);
+    CHECK(waitFor([&] { return hub.count(latest) >= before + 3; }) && u.state()->phase == U::Available);
+    set(list, {500});
+    Sleep(400);
+    const int then = hub.count(latest);
+    Sleep(300);
+    CHECK(hub.count(latest) <= then + 1);  // without an answer it waits for longer
+    u.automatic(false);
+    Sleep(50);
+    const int last = hub.count(latest);
+    Sleep(800);
+    CHECK(hub.count(latest) == last);
+    published();
+    fc::Updater early(from("0.3.0", 0.6), exe, [] {});  // told to before it is time
+    Sleep(200);
+    CHECK(early.state()->phase == U::Idle);
+    early.automatic(true);
+    CHECK(ended(early, U::Available));
+  }
+
+  // Putting one in place.
+  auto offered = [&](const std::string& version = "0.3.0") {
+    afresh();
+    auto u = std::make_unique<fc::Updater>(from(version), exe, [] {});
+    u->check();
+    CHECK(ended(*u, U::Available));
+    return u;
+  };
+  {
+    auto u = offered();
+    u->install();
+    CHECK(ended(*u, U::Installed) && u->state()->part == 1 && u->state()->version == is.text());
+    CHECK(there(exe) == program && there(old) == mine && files() == 2 && fc::versionIn(exe) == is);
+    const size_t n = hub.asked().size();
+    u->install(), u->check();
+    Sleep(200);
+    CHECK(hub.asked().size() == n && u->state()->phase == U::Installed);  // all that is left is to start it
+    u.reset();
+    // The next start tidies up, and leaves alone what isn't from an update.
+    fc::writeFileAtomic(fresh, "half"), fc::writeFileAtomic(old + L"-1234", "x"), fc::writeFileAtomic(exe + L".old", "mine"), fc::writeFileAtomic(dir + L"\\linkglass.old-version", "mine");
+    fc::Updater next(from(is.text()), exe, [] {});
+    CHECK(waitFor([&] { return files() == 3; }) && there(exe) == program && there(exe + L".old") == "mine" && there(dir + L"\\linkglass.old-version") == "mine");
+    CHECK(checked(next)->phase == U::Latest);
+    DeleteFileW((exe + L".old").c_str()), DeleteFileW((dir + L"\\linkglass.old-version").c_str());
+  }
+  for (const std::string& way : {fc::lower(right), [&] { std::string s = right; for (char& c : s) c = static_cast<char>(toupper(c)); return s; }() + " *linkglass.exe\r\n", right}) {  // as other tools write it
+    set(sum, {200, way});
+    auto u = offered();
+    u->install();
+    CHECK(ended(*u, U::Installed) && there(exe) == program);
+  }
+  published();
+  {  // GitHub keeps the files elsewhere
+    set(file, {302, "", "Location: /elsewhere\r\n"});
+    auto u = offered();
+    const auto was = hub.answer;
+    hub.answer = [&](const std::string& path) { return path == "/elsewhere" ? Stand::Reply{200, program} : was(path); };
+    u->install();
+    CHECK(ended(*u, U::Installed) && there(exe) == program && hub.count("/elsewhere") == 1);
+    hub.answer = was;
+    published();
+  }
+  {  // another copy that runs has already put it there
+    auto u = offered();
+    fc::writeFileAtomic(exe, program);
+    const int n = hub.count(releases + "/download/" + good + "/linkglass.exe");
+    u->install();
+    CHECK(ended(*u, U::Installed) && there(exe) == program && files() == 1 && hub.count(releases + "/download/" + good + "/linkglass.exe") == n);
+  }
+
+  // When it isn't what was published, this copy stays as it is.
+  auto refused = [&](const std::string& why) {
+    auto u = offered();
+    return [&, why, u = std::shared_ptr<fc::Updater>(std::move(u))] {
+      u->install();
+      const bool over = ended(*u, U::Failed, 20);
+      if (!over || u->state()->text != why) printf("    got: %s\n", u->state()->text.c_str());
+      return over && u->state()->text == why && there(exe) == mine && files() == 1;
+    };
+  };
+  const std::string otherwise = "The download doesn't match the published checksum.";
+  {
+    auto go = refused(otherwise);
+    set(sum, {200, "0" + right.substr(1) + "  linkglass.exe\n"});
+    if (right[0] == '0') set(sum, {200, "1" + right.substr(1)});
+    CHECK(go());
+  }
+  for (const std::string& junk : {std::string(), std::string("<html>"), right.substr(1), right + "0", "  " + right, std::string(64, 'g')}) {
+    auto go = refused("The checksum of this release couldn't be read.");
+    set(sum, {200, junk});
+    CHECK(go());
+  }
+  {
+    auto go = refused("GitHub sent more than expected.");
+    published(), set(sum, {200, std::string(5000, 'a')});
+    CHECK(go());
+  }
+  {
+    auto go = refused("GitHub answered with HTTP status 404.");
+    published(), set(sum, {404});
+    CHECK(go());
+  }
+  {
+    auto go = refused("GitHub answered with HTTP status 404.");
+    published(), set(file, {404});
+    CHECK(go());
+  }
+  {
+    auto go = refused(otherwise);
+    std::string changed = program;
+    changed[changed.size() / 2] ^= 1;
+    published(), set(file, {200, changed});
+    CHECK(go());
+  }
+  {
+    auto go = refused(otherwise);
+    published(), set(file, {200, program.substr(0, program.size() - 1)});
+    CHECK(go());
+  }
+  {
+    auto go = refused("GitHub sent more than expected.");
+    published(), set(file, {200, program + "x"});
+    CHECK(go());
+  }
+  {
+    auto go = refused("The connection to GitHub was closed.");
+    published(), set(file, {200, program.substr(0, 30000), "", program.size()});
+    CHECK(go());
+  }
+  {  // the right file, for a version that isn't in it
+    const V other{is.a, is.b, is.c + 1};
+    published(), set(list, {200, listing("v" + other.text(), static_cast<double>(program.size()))});
+    auto go = refused("The download isn't version " + other.text() + ".");
+    const auto was = hub.answer;
+    hub.answer = [&](const std::string& path) {
+      std::string p = path;
+      if (const size_t at = p.find(other.text()); at != std::string::npos) p.replace(at, other.text().size(), is.text());
+      return was(p);
+    };
+    CHECK(go());
+    hub.answer = was;
+  }
+  {  // no program at all, though it is what was published
+    const std::string note = "not a program, though the checksum is right";
+    published();
+    auto go = refused("The download isn't version " + is.text() + ".");
+    set(list, {200, listing(good, static_cast<double>(note.size()))}), set(sum, {200, fc::sha256Hex(note.data(), note.size())}), set(file, {200, note});
+    CHECK(go());
+  }
+  {  // what the last check found can be out of date
+    published();
+    auto go = refused("It is no longer the latest release.");
+    set(list, {200, listing("v0.3.0", 1000)});
+    CHECK(go());
+    published(), set(list, {200, listing("v7.0.0", 1000)});
+    auto u = offered();
+    published();
+    u->install();
+    CHECK(ended(*u, U::Installed) && u->state()->version == is.text() && there(exe) == program);
+  }
+  {
+    published();
+    auto go = refused("GitHub answered with HTTP status 500.");
+    set(list, {500});
+    CHECK(go());
+    published();
+    auto last = refused("This release has no files for an update.");
+    set(list, {200, listing(good, static_cast<double>(program.size()), false)});
+    CHECK(last());
+    published();
+  }
+  {  // after a failure it can be tried again, and the next check offers it again
+    auto u = offered();
+    set(sum, {500});
+    u->install();
+    CHECK(ended(*u, U::Failed));
+    set(list, {500});
+    u->check();
+    Sleep(200);
+    CHECK(u->state()->phase == U::Failed && u->state()->text == "GitHub answered with HTTP status 500.");  // what went wrong stays true
+    published();
+    CHECK(checked(*u)->phase == U::Available && u->state()->text.empty());
+    set(sum, {500});
+    u->install();
+    CHECK(ended(*u, U::Failed));
+    published();
+    u->install();
+    CHECK(ended(*u, U::Installed) && there(exe) == program);
+  }
+
+  // Where it can't be done.
+  auto hold = [](const std::wstring& path, DWORD share) { return CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr); };
+  {  // something else has the exe open: for good, and for a moment
+    auto u = offered();
+    HANDLE h = hold(exe, FILE_SHARE_READ);
+    CHECK(h != INVALID_HANDLE_VALUE && checked(*u)->stuck.empty());
+    u->install();
+    CHECK(ended(*u, U::Failed, 30) && u->state()->text == "Windows didn't let the new version be put in place." && there(exe) == mine && files() == 1);
+    u->install();
+    CHECK(ended(*u, U::Installing));
+    Sleep(400);
+    CloseHandle(h);
+    CHECK(ended(*u, U::Installed) && there(exe) == program && there(old) == mine);
+  }
+  {  // the one from the update before still runs, in another window
+    auto u = offered();
+    fc::writeFileAtomic(old, "the one before");
+    const HANDLE h = hold(old, FILE_SHARE_READ);
+    u->install();
+    CHECK(ended(*u, U::Installed) && there(exe) == program && there(old) == "the one before" && there(old + L"-2") == mine);
+    u.reset();
+    fc::Updater next(from(is.text()), exe, [] {});
+    CHECK(waitFor([&] { return files() == 2; }) && there(old) == "the one before");
+    CloseHandle(h);
+    CHECK(waitFor([&] { return files() == 1; }));  // it has ended
+  }
+  {  // no room for the download
+    CreateDirectoryW(fresh.c_str(), nullptr);
+    auto u = offered();
+    u->install();
+    CHECK(ended(*u, U::Failed) && u->state()->text == "The download couldn't be saved." && there(exe) == mine && files() == 1);
+    RemoveDirectoryW(fresh.c_str());
+  }
+  {  // not allowed to write there
+    afresh();
+    PSECURITY_DESCRIPTOR no = nullptr, yes = nullptr;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;GRGX;;;WD)", SDDL_REVISION_1, &no, nullptr) && ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;GA;;;WD)", SDDL_REVISION_1, &yes, nullptr));
+    CHECK(SetFileSecurityW(exe.c_str(), DACL_SECURITY_INFORMATION, no) && SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION, no));
+    {
+      fc::Updater u(from("0.3.0"), exe, [] {});
+      const std::string why = "Linkglass isn't allowed to change files in " + fc::utf8(dir) + ".";
+      CHECK(checked(u)->phase == U::Available && u.state()->stuck == why);
+      u.install();
+      CHECK(ended(u, U::Failed) && u.state()->text == why && there(exe) == mine);
+    }
+    CHECK(SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION, yes) && SetFileSecurityW(exe.c_str(), DACL_SECURITY_INFORMATION, yes));
+    LocalFree(no), LocalFree(yes);
+  }
+  {  // a copy that was built from source
+    const std::wstring at = dir + L"\\source", built = at + L"\\build\\linkglass.exe";
+    for (const wchar_t* d : {L"", L"\\build", L"\\src"}) CreateDirectoryW((at + d).c_str(), nullptr);
+    fc::writeFileAtomic(built, mine), fc::writeFileAtomic(at + L"\\build.cmd", ""), fc::writeFileAtomic(at + L"\\src\\version.h", "");
+    {
+      fc::Updater u(from("0.3.0"), built, [] {});
+      CHECK(checked(u)->stuck == "This copy was built from source. Build the new version the same way.");
+      u.install();
+      CHECK(ended(u, U::Failed) && there(built) == mine);
+      DeleteFileW((at + L"\\build.cmd").c_str());  // a folder that only has that name
+      CHECK(checked(u)->phase == U::Available && u.state()->stuck.empty());
+    }
+    DeleteFileW(built.c_str()), DeleteFileW((at + L"\\src\\version.h").c_str());
+    for (const wchar_t* d : {L"\\build", L"\\src", L""}) RemoveDirectoryW((at + d).c_str());
+  }
+
+  // Ending while something is under way.
+  for (int k = 0; k < 3; k++) {
+    auto u = offered();
+    (k == 0 ? list : k == 1 ? sum : file).hangs = true;
+    const int before = static_cast<int>(hub.asked().size());
+    u->install();
+    CHECK(waitFor([&] { return static_cast<int>(hub.asked().size()) == before + 1 + k; }));
+    if (k == 2) CHECK(waitFor([&] { return u->state()->part > 0.3f; }) && u->state()->phase == U::Downloading && u->state()->part < 0.7f);
+    Sleep(50);
+    const double t = fc::nowSec();
+    u.reset();
+    CHECK(fc::nowSec() - t < 10 && there(exe) == mine && files() == 1);  // the answer would take 30 s
+    published();
+  }
+  {  // before it is asked anything
+    const double t = fc::nowSec();
+    for (int k = 0; k < 20; k++) fc::Updater(from("0.3.0"), exe, [] {}).automatic(k % 2);
+    CHECK(fc::nowSec() - t < 20);  // and not 5 s each
+  }
+  {  // at any moment: there is always an app, and it is one or the other
+    for (int k = 0; k < 30; k++) {
+      auto u = offered();
+      u->install();
+      Sleep(k * 2);
+      u.reset();
+      const std::string s = there(exe);
+      CHECK(s == mine || s == program);
+      CHECK(files() == (s == mine ? 1 : 2));
+    }
+  }
+  {  // somebody changes their mind
+    auto u = offered();
+    u->cancel();  // there is nothing to cancel
+    set(file, {200, program, "", 0, true});
+    u->install();
+    CHECK(waitFor([&] { return u->state()->part > 0.3f; }));
+    u->cancel();
+    CHECK(ended(*u, U::Available) && u->state()->text.empty() && u->state()->part == 0 && u->state()->version == is.text() && there(exe) == mine && files() == 1);
+    published();
+    u->install();
+    CHECK(ended(*u, U::Installed) && there(exe) == program);
+    u->cancel();
+    CHECK(u->state()->phase == U::Installed);
+  }
+
+  // With a copy that runs, which Windows lets nobody overwrite. There has to be an app under its name at every moment.
+  std::string before;
+  CHECK(fc::readFile(std::wstring(system) + L"\\find.exe", before) && fc::startsWith(before, "MZ") && before != program);
+  if (const size_t at = before.find("\xBD\x04\xEF\xFE"); at != std::string::npos) before.replace(at + 8, 8, std::string("\3\0\0\0\0\0\0\0", 8));
+  CHECK(fc::writeFileAtomic(exe, before) && fc::versionIn(exe) == V{0, 3, 0});
+  struct Copy {
+    std::unique_ptr<Running> runs;
+    std::unique_ptr<fc::Updater> u;
+  };
+  auto runs = [&](DWORD kind = FILE_ATTRIBUTE_NORMAL) {
+    afresh();
+    fc::writeFileAtomic(exe, before);
+    SetFileAttributesW(exe.c_str(), kind);
+    Copy c{std::make_unique<Running>(exe), std::make_unique<fc::Updater>(from("0.3.0"), exe, [] {})};
+    c.u->check();
+    CHECK(ended(*c.u, U::Available) && c.u->state()->stuck.empty());
+    return c;
+  };
+  auto over = [&](Copy& c) {  // the next start of the app leaves only the app
+    c.runs.reset(), c.u.reset();
+    fc::Updater next(from(is.text()), exe, [] {});
+    return waitFor([&] { return files() == 1; }) && there(exe) != "(nothing)";
+  };
+  auto settled = [](Copy& c) { return waitFor([&] { return c.u->state()->phase == U::Failed || c.u->state()->phase == U::Installed; }, 40); };
+  for (const DWORD kind : {FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY}) {
+    Copy c = runs(kind);
+    Watched exeIs(exe);
+    c.u->install();
+    CHECK(ended(*c.u, U::Installed) && exeIs.always() && there(exe) == program && there(old) == before && files() == 2);
+    fc::Updater other(from("0.3.0"), exe, [] {});  // another window, while the one that made way still runs
+    Sleep(50);
+    CHECK(there(old) == before && over(c) && there(exe) == program);
+  }
+  const std::string big = program + std::string(50u << 20, '\0');  // reading it again takes a moment, in which somebody else can get hold of it
+  publish(big);
+  for (int tries = 0, caught = 0; !caught; tries++) {  // somebody holds on to the new one for good: this one stays, as it was
+    Copy c = runs(FILE_ATTRIBUTE_READONLY);
+    Snatch s(fresh, 60);
+    Watched exeIs(exe);
+    c.u->install();
+    CHECK(settled(c) && exeIs.always());
+    caught = c.u->state()->phase == U::Failed;
+    if (caught) CHECK(c.u->state()->text == "Windows didn't let the new version be put in place." && there(exe) == before && there(old) == "(nothing)" && (GetFileAttributesW(exe.c_str()) & FILE_ATTRIBUTE_READONLY));
+    if (tries == 30) CHECK(caught), caught = true;
+    SetFileAttributesW(exe.c_str(), FILE_ATTRIBUTE_NORMAL);
+  }
+  {  // or for a second: it waits
+    Copy c = runs();
+    Snatch s(fresh, 1);
+    Watched exeIs(exe);
+    c.u->install();
+    CHECK(ended(*c.u, U::Installed, 30) && exeIs.always() && there(exe) == big && over(c));
+    published();
+  }
+  {  // somebody has given the file another name since the start
+    Copy c = runs();
+    const std::wstring moved = dir + L"\\my linkglass.exe";
+    CHECK(MoveFileW(exe.c_str(), moved.c_str()));
+    c.u->install();
+    CHECK(ended(*c.u, U::Installed) && there(exe) == program && there(moved) == before);
+    c.runs.reset(), DeleteFileW(moved.c_str());
+    CHECK(over(c));
+  }
+  {  // something takes the new version away again, and this copy is closed
+    Copy c = runs();
+    c.u->install();
+    CHECK(ended(*c.u, U::Installed) && DeleteFileW(exe.c_str()) && files() == 1);
+    c.u.reset();
+    CHECK(there(exe) == before && files() == 1 && over(c));
+  }
+  for (int k = 0; k < 8; k++) {  // two windows at the same time
+    Copy c = runs();
+    fc::Updater other(from("0.3.0"), exe, [] {});
+    other.check();
+    CHECK(ended(other, U::Available));
+    c.u->install(), other.install();
+    CHECK(ended(*c.u, U::Installed, 30) && ended(other, U::Installed, 30) && there(exe) == program && there(old) == before && files() == 2);
+  }
+  auto taken = [&] {
+    const std::string name = fc::lower(fc::utf8(exe));
+    const HANDLE turn = CreateMutexW(nullptr, FALSE, (L"Local\\update-" + fc::wide(fc::sha256Hex(name.data(), name.size()))).c_str());
+    CHECK(turn && WaitForSingleObject(turn, 5000) == WAIT_OBJECT_0);
+    return turn;
+  };
+  {  // another one is at it: this one waits for its turn
+    Copy c = runs();
+    const HANDLE turn = taken();
+    c.u->install();
+    CHECK(ended(*c.u, U::Installing));
+    Sleep(300);
+    CHECK(c.u->state()->phase == U::Installing && there(fresh) == "(nothing)");
+    ReleaseMutex(turn), CloseHandle(turn);
+    CHECK(ended(*c.u, U::Installed) && there(exe) == program && over(c));
+  }
+  {  // and when it has been closed in the meantime, nothing happens any more
+    Copy c = runs();
+    const HANDLE turn = taken();
+    c.u->install();
+    CHECK(ended(*c.u, U::Installing));
+    c.u.reset(), ReleaseMutex(turn);
+    CHECK(WaitForSingleObject(turn, 30000) == WAIT_OBJECT_0 && there(exe) == before && files() == 1);  // the one that waited was first
+    ReleaseMutex(turn), CloseHandle(turn);
+    CHECK(over(c));
+  }
+  {  // one that starts meanwhile leaves alone what isn't in place yet
+    afresh(), fc::writeFileAtomic(exe, before), fc::writeFileAtomic(fresh, program);
+    const HANDLE turn = taken();
+    fc::Updater next(from("0.3.0"), exe, [] {});
+    Sleep(700);
+    CHECK(there(fresh) == program);
+    ReleaseMutex(turn), CloseHandle(turn);
+    CHECK(waitFor([&] { return files() == 1; }) && there(exe) == before);
+  }
+  {  // what is there if one was ended by force before the last step
+    afresh(), fc::writeFileAtomic(exe, before);
+    Running r(exe);
+    CHECK(CreateHardLinkW(old.c_str(), exe.c_str(), nullptr) && fc::writeFileAtomic(fresh, program) && files() == 3);
+    fc::Updater next(from("0.3.0"), exe, [] {});
+    CHECK(waitFor([&] { return files() == 1; }) && there(exe) == before);
+  }
+
+  // Where a file can't have a second name, as on most USB sticks. Here because it has as many as Windows allows.
+  const std::wstring many = dir + L"\\many";
+  CreateDirectoryW(many.c_str(), nullptr);
+  auto name = [&](int i) { return many + L"\\" + std::to_wstring(i); };
+  auto crowd = [&] {
+    Copy c = runs();
+    int n = 0;
+    while (n < 2000 && CreateHardLinkW(name(n).c_str(), exe.c_str(), nullptr)) n++;
+    CHECK(n > 100 && n < 2000 && GetLastError() == ERROR_TOO_MANY_LINKS);
+    return c;
+  };
+  auto alone = [&] {
+    for (int i = 0; DeleteFileW(name(i).c_str()); i++) {}
+  };
+  {
+    Copy c = crowd();
+    c.u->install();
+    CHECK(ended(*c.u, U::Installed) && there(exe) == program && there(old) == before && files() == 2);
+    c.runs.reset(), alone();
+    CHECK(over(c) && there(exe) == program);
+  }
+  publish(big);
+  for (const double most : {1., 60.}) {  // somebody holds on to the new one for a second, or for good: until it is free, this one stays where it is
+    Copy c = crowd();
+    {
+      Snatch s(fresh, most);
+      Watched exeIs(exe);
+      c.u->install();
+      CHECK(settled(c) && exeIs.longest() < 0.5);
+      if (exeIs.longest() >= 0.5) printf("    got: %.3f s\n", exeIs.longest());
+      const bool done = c.u->state()->phase == U::Installed;
+      CHECK(done || (most == 60 && c.u->state()->text == "Windows didn't let the new version be put in place." && exeIs.always()));
+      CHECK(there(exe) == (done ? big : before) && there(old) == (done ? before : "(nothing)"));
+    }
+    c.runs.reset(), alone();
+    CHECK(over(c));
+  }
+  for (const int how : {0, 1, 2}) {  // the new one can't follow, and then this one can't come back at once either
+    const bool both = how > 0;
+    for (int tries = 0, caught = 0; !caught; tries++) {
+      Copy c = crowd();
+      {
+        Snatch s(fresh, 60, exe);
+        std::unique_ptr<Snatch> t;
+        if (both) t = std::make_unique<Snatch>(old, 60);
+        c.u->install();
+        CHECK(settled(c));
+        const std::string why = "Windows didn't let the new version be put in place.";
+        caught = c.u->state()->phase == U::Failed && (there(exe) == "(nothing)") == both;
+        if (caught) CHECK(c.u->state()->text == why + (both ? " This copy is now called linkglass.exe.old-version." : "") && there(both ? old : exe) == before);
+      }
+      if (caught && both) {  // it does as soon as it can
+        if (how == 1) {
+          c.u.reset();
+        } else {
+          set(sum, {500});
+          const auto was = c.u->state();
+          c.u->install();
+          CHECK(waitFor([&] { return c.u->state() != was && c.u->state()->phase == U::Failed; }) && c.u->state()->text == "GitHub answered with HTTP status 500.");
+          publish(big);
+        }
+        CHECK(there(exe) == before && there(old) == "(nothing)");
+      }
+      if (tries == 30) CHECK(caught), caught = true;
+      c.runs.reset(), alone();
+      CHECK(over(c));
+    }
+  }
+  RemoveDirectoryW(many.c_str());
+  published();
+
+  // Starting the new version.
+  std::string self;
+  CHECK(fc::readFile(fc::thisExe(), self));
+  auto placed = [&](const std::string& content, double watch = 30) {  // a copy that runs, and what an update has put in its place
+    auto f = from("0.3.0");
+    f.watch = watch;
+    afresh(), fc::writeFileAtomic(exe, before);
+    Copy c{std::make_unique<Running>(exe), std::make_unique<fc::Updater>(f, exe, [] {})};
+    c.u->check();
+    CHECK(ended(*c.u, U::Available));
+    c.u->install();
+    CHECK(ended(*c.u, U::Installed) && fc::writeFileAtomic(exe, content));
+    return c;
+  };
+  using S = fc::Updater;
+  {
+    Copy c = placed(self);
+    CHECK(c.u->start(L"--child note", SW_HIDE) == S::New && there(exe + L".note") == "--child note updated" && there(exe) == self && there(old) == before);
+    DeleteFileW((exe + L".note").c_str());
+    CHECK(over(c));
+  }
+  {  // one that is still there after a while
+    Copy c = placed(self, 1.5);
+    const double t = fc::nowSec();
+    CHECK(c.u->start(L"--child stay", SW_HIDE) == S::New && fc::nowSec() - t > 1.4 && !DeleteFileW(exe.c_str()));  // it runs
+    fc::writeFileAtomic(exe + L".go", ""), DeleteFileW((exe + L".id").c_str());
+    CHECK(waitFor([&] {
+      const HANDLE h = CreateFileW(exe.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+      return h != INVALID_HANDLE_VALUE && CloseHandle(h);  // it has ended
+    }));
+    DeleteFileW((exe + L".go").c_str());
+    CHECK(over(c));
+  }
+  for (const wchar_t* how : {L"--child crash", L"--child trap"}) {
+    Copy c = placed(self);
+    CHECK(c.u->start(how, SW_HIDE) == S::Back && there(exe) == before && files() == 1 && over(c));
+  }
+  {  // one that needs something this PC doesn't have
+    std::string other = self;
+    int n = 0;
+    for (size_t at = 0; (at = other.find("WINHTTP.dll", at)) != std::string::npos; n++) other[at + 6] = 'X';
+    Copy c = placed(other);
+    const UINT mode = SetErrorMode(0);  // as Windows starts the app. A program inherits this, and a shell may have switched the boxes off
+    const double t = fc::nowSec();
+    CHECK(n && c.u->start(L"--child note", SW_HIDE) == S::Back && fc::nowSec() - t < 25 && there(exe) == before && files() == 1 && over(c));
+    CHECK(GetErrorMode() & SEM_FAILCRITICALERRORS);
+    SetErrorMode(mode);
+  }
+  // A virus scanner takes it away while it runs, and has ended it before or ends it after that, or not at all. At last, somebody only ends it.
+  enum { Before, After, Never, Only };
+  for (const int ends : {Before, After, Never, Only}) {
+    Copy c = placed(self, 3);
+    std::thread scanner([&] {
+      waitFor([&] { return there(exe + L".id") != "(nothing)"; });
+      const HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, strtoul(there(exe + L".id").c_str(), nullptr, 10));
+      const std::wstring away = dir + L"\\taken";
+      if (ends == Before || ends == Only) TerminateProcess(p, 1), Sleep(300);
+      if (ends != Only) CHECK(MoveFileW(exe.c_str(), away.c_str()));
+      if (ends == After) TerminateProcess(p, 1);
+      if (ends == Never) waitFor([&] { return there(exe) != "(nothing)"; }), TerminateProcess(p, 1);
+      CHECK(p && WaitForSingleObject(p, 10000) == WAIT_OBJECT_0);
+      CloseHandle(p), DeleteFileW(away.c_str()), DeleteFileW((exe + L".id").c_str());
+    });
+    const auto how = c.u->start(L"--child stay", SW_HIDE);
+    scanner.join();
+    CHECK(how == (ends == Only ? S::New : S::Back) && there(exe) == (ends == Only ? self : before) && files() == (ends == Only ? 2 : 1) && over(c));
+  }
+  for (int k = 0; k < 3; k++) {  // two windows that start one that crashes
+    Copy c = runs();
+    fc::Updater other(from("0.3.0"), exe, [] {});
+    other.check();
+    CHECK(ended(other, U::Available));
+    c.u->install();
+    CHECK(ended(*c.u, U::Installed));
+    other.install();
+    CHECK(ended(other, U::Installed) && there(old) == before && fc::writeFileAtomic(exe, self));
+    S::Started a{}, b{};
+    std::thread one([&] { a = c.u->start(L"--child crash", SW_HIDE); }), two([&] { Sleep(k * 60), b = other.start(L"--child crash", SW_HIDE); });
+    one.join(), two.join();
+    // The second one may have started the first one again.
+    CHECK((a == S::Back || b == S::Back) && a != S::Neither && b != S::Neither && there(exe) == before && files() == 1 && over(c));
+  }
+  {  // all of it by a program that replaces itself. For one that runs, Windows gives the version it was started with, whatever has taken its place
+    std::string broken = program;
+    const size_t at = broken.find("msvcrt.dll");
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) broken[at] = 'x';
+    publish(broken);
+    struct {
+      WORD size = 92, value = 52, type = 0;
+      wchar_t key[17] = L"VS_VERSION_INFO";
+      VS_FIXEDFILEINFO is{VS_FFI_SIGNATURE, VS_FFI_STRUCVERSION, 3};
+    } info;
+    static_assert(sizeof info == 92);
+    bool stamped = false;
+    for (int i = 0; i < 20 && !stamped; i++) {
+      afresh(), fc::writeFileAtomic(exe, self);
+      const HANDLE h = BeginUpdateResourceW(exe.c_str(), FALSE);
+      stamped = h && UpdateResourceW(h, RT_VERSION, MAKEINTRESOURCEW(1), 0, &info, sizeof info) && EndUpdateResourceW(h, FALSE);
+      if (!stamped) Sleep(100);
+    }
+    CHECK(stamped && fc::versionIn(exe) == V{0, 3, 0});
+    const std::string own = there(exe);
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION p{};
+    std::wstring line = L"\"" + exe + L"\" --child update " + fc::wide(hub.url() + latest + " " + hub.url() + releases) + L" start";
+    CHECK(CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &p) != 0);
+    DWORD code = 0;
+    CHECK(WaitForSingleObject(p.hProcess, 40000) == WAIT_OBJECT_0 && GetExitCodeProcess(p.hProcess, &code) && code == 10 + S::Back && there(exe) == own && files() == 1);
+    CloseHandle(p.hThread), CloseHandle(p.hProcess);
+    published();
+  }
+  {  // one that is no program, and one that was taken away
+    Copy c = placed("not a program");
+    CHECK(c.u->start(L"", SW_HIDE) == S::Back && there(exe) == before && files() == 1 && over(c));
+    Copy d = placed(self);
+    DeleteFileW(exe.c_str());
+    CHECK(d.u->start(L"--child note", SW_HIDE) == S::Back && there(exe) == before && files() == 1 && over(d));
+    Copy e = placed("not a program");
+    const std::wstring moved = dir + L"\\elsewhere.exe";
+    CHECK(MoveFileW(old.c_str(), moved.c_str()) && e.u->start(L"", SW_HIDE) == S::Neither && there(exe) == "not a program");
+    e.runs.reset(), DeleteFileW(moved.c_str());
+    CHECK(over(e));
+  }
+  {  // somebody holds on to it for a second
+    Copy c = placed(self);
+    HANDLE h = hold(exe, 0);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    std::thread later([&] { Sleep(1000), CloseHandle(h); });
+    CHECK(c.u->start(L"--child note", SW_HIDE) == S::New && there(exe + L".note") == "--child note updated");
+    later.join();
+    DeleteFileW((exe + L".note").c_str());
+    CHECK(over(c));
+    Copy d = placed("not a program");
+    h = hold(exe, FILE_SHARE_READ);
+    std::thread then([&] { Sleep(1000), CloseHandle(h); });
+    CHECK(d.u->start(L"", SW_HIDE) == S::Back && there(exe) == before);
+    then.join();
+    CHECK(over(d));
+  }
+
+  // Ended by force, at any moment: while it saves the download and checks it, and when it begins to put it in place.
+  for (int k = 0; k < 48; k++) {
+    const bool late = k >= 24;
+    const std::string& next = k < 8 ? big : program;
+    publish(next);
+    afresh(), fc::writeFileAtomic(exe, self);
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION p{};
+    std::wstring line = L"\"" + exe + L"\" --child update " + fc::wide(hub.url() + latest + " " + hub.url() + releases);
+    CHECK(CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &p) != 0);
+    const double begun = fc::nowSec();
+    while (GetFileAttributesW(late ? old.c_str() : fresh.c_str()) == INVALID_FILE_ATTRIBUTES && fc::nowSec() - begun < 20) {}
+    for (const double t = fc::nowSec(); fc::nowSec() - t < (late ? k % 6 * 0.00002 : k < 8 ? k * 0.008 : (k - 8) * 0.0008);) {}
+    TerminateProcess(p.hProcess, 1), WaitForSingleObject(p.hProcess, 10000);
+    CloseHandle(p.hThread), CloseHandle(p.hProcess);
+    const std::string s = there(exe);
+    CHECK(s == self || s == next);
+    fc::Updater after(from("0.3.0"), exe, [] {});
+    CHECK(waitFor([&] { return files() == 1; }) && there(exe) == s);
+  }
+  afresh();
+  DeleteFileW(exe.c_str());
+  CHECK(files() == 0);
+  RemoveDirectoryW(dir.c_str());
+}
+
 /** What a real console has kept, in counts. */
 static void kept(Live& live) {
   Past& past = *live.past;
@@ -5166,6 +6150,7 @@ static int real(const char* envPath) {
 }
 
 int main(int argc, char** argv) {
+  if (argc > 2 && !strcmp(argv[1], "--child")) return child({argv + 2, argv + argc});  // started by one of the tests
   setvbuf(stdout, nullptr, _IONBF, 0);
   wchar_t tmp[MAX_PATH];
   GetTempPathW(MAX_PATH, tmp);
@@ -5176,7 +6161,7 @@ int main(int argc, char** argv) {
       {"text", text}, {"oddities", oddities}, {"reading", reading}, {"firewall", firewall}, {"hiding", hiding}, {"changing", changing}, {"theAir", theAir}, {"scanning", scanning}, {"disturbed", disturbed},
       {"aboutClients", aboutClients}, {"everyday", everyday}, {"aboutDevices", aboutDevices}, {"clientSettings", clientSettings}, {"aboutItems", aboutItems}, {"readingSettings", readingSettings}, {"editingPolicies", editingPolicies}, {"aboutSetups", aboutSetups}, {"withoutSites", withoutSites}, {"reaching", reaching},
       {"workedOut", workedOut}, {"forms", forms}, {"blockedTraffic", blockedTraffic}, {"creating", creating}, {"exclusions", exclusions}, {"history", history}, {"records", records}, {"ways", ways},
-      {"histories", histories}, {"hidingThePast", hidingThePast}, {"keepingUp", keepingUp}};
+      {"histories", histories}, {"hidingThePast", hidingThePast}, {"keepingUp", keepingUp}, {"updating", updating}};
   for (const auto& [name, run] : all) {  // "--only creating" leaves out the others
     bool wanted = true;
     for (int i = 1; i + 1 < argc; i++)

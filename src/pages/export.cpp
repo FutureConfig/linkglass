@@ -12,6 +12,9 @@ namespace {
 std::mutex g_mu;
 std::wstring g_next;  // where the next one goes in an automated run
 std::string g_press;  // and whose button is to be pressed for it
+std::atomic<bool> g_saving = false;  // Windows asks where to, or the file is being written
+std::string g_loading;               // the table with this name still has to be read to its end
+double g_loadingAt = 0;              // when its page was last seen
 
 bool pressed(const std::string& name) {
   std::lock_guard<std::mutex> lk(g_mu);
@@ -32,8 +35,7 @@ void save(const std::string& name, std::string text) {
     lk.unlock();
     return write(to, text);
   }
-  static std::atomic<bool> open = false;
-  if (background || open.exchange(true)) return;
+  if (background || g_saving.exchange(true)) return;
   std::thread([owner = G.hwnd, name = fc::wide(name), text = std::move(text)] {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     {
@@ -50,11 +52,12 @@ void save(const std::string& name, std::string text) {
       }
     }
     if (SUCCEEDED(com)) CoUninitialize();
-    open = false;
+    g_saving = false;
   }).detach();
 }
 }  // namespace
 
+bool exporting() { return g_saving || (!g_loading.empty() && now() - g_loadingAt <= 1); }
 void exportTo(const std::wstring& path, const std::string& name) {
   std::lock_guard<std::mutex> lk(g_mu);
   g_next = path, g_press = name;
@@ -67,24 +70,22 @@ std::string stamp(double t) {
 std::string megabits(double bytesPerSecond) { return plain(std::round(bytesPerSecond * 8e-4) / 100); }
 std::string plain(double v) { return fc::fmt(v == std::floor(v) ? "%.0f" : "%.2f", v); }
 float exportButton(float right, float cy, const std::string& name, const std::function<Rows()>& make, const std::function<float()>& ready) {
-  static std::string loading;  // the rest of this one
-  static double seen = 0;
   const R b{right - 26, cy - 12, 26, 24};
   const bool hov = hover(b), hit = clicked(b) || pressed(name);
-  if (loading == name && now() - seen > 1) loading.clear();  // its page was left
-  const bool was = loading == name;
-  if (hit) loading = was ? "" : name;
-  const float part = loading == name && ready ? ready() : 1;
+  if (g_loading == name && now() - g_loadingAt > 1) g_loading.clear();  // its page was left
+  const bool was = g_loading == name;
+  if (hit) g_loading = was ? "" : name;
+  const float part = g_loading == name && ready ? ready() : 1;
   if (hov) rfill(b, 6, col(pal::btnHover)), cursor(IDC_HAND);
-  if (loading == name && part >= 1) {
-    loading.clear();
+  if (g_loading == name && part >= 1) {
+    g_loading.clear();
     std::string file = fc::lower(name) + " " + stamp(fc::unixNow()).substr(0, 10) + ".csv";
     for (char& c : file)
       if (static_cast<unsigned char>(c) < 32 || strchr("\\/:*?\"<>|", c)) c = '-';  // a device can be called anything
     save(file, fc::csv(make()));
   }
-  if (loading == name) {
-    seen = now();
+  if (g_loading == name) {
+    g_loadingAt = now();
     if (hov) tip({{"Loading all entries" + (part > 0 ? fc::fmt(", %.0f%%", part * 100) : std::string()), col(pal::text), F_SMALLB}, {"Click to cancel", col(pal::dim)}});
     Dyn turns;
     moving();

@@ -145,7 +145,8 @@ the way it was.
 
 **1. Get it.** Download `linkglass.exe` from the
 [latest release](https://github.com/FutureConfig/linkglass/releases/latest). That
-one file is the whole program; put it anywhere.
+one file is the whole program. Put it in a folder you can write to, and it can
+[update itself](#updates) later.
 
 The exe is not code-signed yet, so Windows SmartScreen will warn the first time
 you run it (*More info*, then *Run anyway*). If you would rather not trust a
@@ -300,8 +301,9 @@ the pages, and **Esc** goes back.
   it can reset some of the network's advanced settings. The other API is undocumented, so a
   UniFi update can break these changes. If the console refuses one, you see its error.
 - **Straight to the console, on your own network.** No cloud, no account, no usage
-  statistics, no update check. The app connects to nothing else. Only a ping or a
-  Wake-on-LAN packet goes to a client directly, when you ask for it.
+  statistics. Besides the console, the app only connects to GitHub, for
+  [new versions](#updates) of itself, and you can turn that off. A ping or a Wake-on-LAN
+  packet goes to a client directly, when you ask for it.
 - **It knows your console again.** Most consoles sign their own certificate, so
   Windows can't vouch for them. The app shows the certificate's fingerprint when
   you connect, remembers it, and checks it on every request before anything is
@@ -323,11 +325,12 @@ the pages, and **Esc** goes back.
 
 What it keeps, in `%LOCALAPPDATA%\Linkglass`: `settings.json` with the console's
 name and address, its certificate's fingerprint, the encrypted key, whether changes
-are allowed, which notifications you want and how you left the window; one `events-….jsonl` for each console with
-what happened in the last 30 days and how fast each cable ran, as text; one
-`around-….json` for each console with the hardware addresses of the neighbouring
-Wi-Fi networks, when each was first heard and which ones you marked as known; and a
-small log of the app's own errors. Delete any of them to start that one afresh.
+are allowed, which notifications you want, whether to check for updates and how you
+left the window; one `events-….jsonl` for each console with what happened in the last 30
+days and how fast each cable ran, as text; one `around-….json` for each console with the
+hardware addresses of the neighbouring Wi-Fi networks, when each was first heard and
+which ones you marked as known; and a small log of the app's own errors. Delete any of
+them to start that one afresh.
 
 Windows only shows notifications from an app it can name. So the first one also puts an
 `icon.png` in that folder, and the app's name and icon in the registry under
@@ -346,6 +349,41 @@ before anything is drawn, the same thing gets the same stand-in everywhere, and 
 new set is made each time the app opens. Makers, models, app names, port numbers
 and the last part of private addresses stay as they are. Changes aren't available
 in this mode.
+
+## Updates
+
+Once a network is open, and once a day after that, Linkglass asks GitHub for the latest
+release of this repository. If there is no answer, it tries again half an hour later. The
+request has the app's name and version in it and nothing about you or your network, though
+GitHub sees the address it comes from, as it does for any visitor. If there is a newer
+version, a bar along the bottom of the window offers it. **What's New** opens its release
+notes, and **Not Now** puts the bar away until the next check.
+
+Nothing is downloaded until you click **Install Update**. Then Linkglass
+
+1. asks GitHub again, in case there is another release by now;
+2. downloads that release's `linkglass.exe` and the checksum published with it;
+3. checks that the file has the size GitHub lists, that checksum, and the right version
+   inside it;
+4. puts the new file in place of the running one and restarts. While the old copy still
+   runs, its file is called `linkglass.exe.old-version`. The new copy then deletes it.
+
+**Cancel** stops the download. Your settings, the key and the history stay as they are. If
+you are in the middle of something, such as a change or saving a file, the restart waits
+until it is finished. If one of these checks fails, nothing is replaced and the bar says
+why. If the new version can't be started, or crashes right away, the old one goes back to
+its place.
+
+The checksum tells you that the download arrived the way it was published. It comes from
+the same place as the app, so it wouldn't help if somebody took over this repository.
+
+A copy in a folder it can't write to, such as Program Files, shows the download page
+instead of installing, and so does one in the `build` folder it was built in. Version
+0.3.0 and older can't update themselves: download the latest release once by hand.
+
+**Settings** has a checkbox for the automatic check, and links to check now and to see all
+releases. With the checkbox off, Linkglass only asks GitHub when you click **Check Now** or
+**Install Update**. The same goes for `--demo` and `--mask`.
 
 ## What it doesn't do yet
 
@@ -367,9 +405,13 @@ in this mode.
 
 No third-party code: only what comes with Windows and its SDK.
 
+Except for `dev`, each build of the app also writes its checksum to
+`build\linkglass.exe.sha256`. A release needs `linkglass.exe` and that file under exactly
+these names and a tag such as `v0.4.0`, because that is what an update looks for.
+
 | File | Role |
 |---|---|
-| `shared/` | The part that isn't about networks, grown out of [Farsight](https://github.com/FutureConfig/farsight) and [Heirloom](https://github.com/FutureConfig/heirloom) and meant for all three: text, files, JSON and encryption (`util`), the reader and the writer with their certificate check (`http`), and the Direct2D interface on an HDR swap chain (`ui`, `draw`) |
+| `shared/` | The part that isn't about networks, grown out of [Farsight](https://github.com/FutureConfig/farsight) and [Heirloom](https://github.com/FutureConfig/heirloom) and meant for all three: text, files, JSON and encryption (`util`), the reader and the writer with their certificate check (`http`), updates (`update`), and the Direct2D interface on an HDR swap chain (`ui`, `draw`) |
 | `src/read.cpp`, `src/model.h` | From the console's answers to a picture of the network |
 | `src/live.*` | Asks the console, each part as often as it changes; keeps the last hours; notices what happened |
 | `src/past.*` | Usage by client and app, and the log of flows, fetched as far back as a page needs them |
@@ -382,9 +424,9 @@ No third-party code: only what comes with Windows and its SDK.
 | `src/health.*` | What is worth a look |
 | `src/mask.cpp` | The stand-ins behind `--mask` |
 | `src/demo*` | The invented house behind `--demo`: it answers like a console, so all the rest runs as usual |
-| `src/pages/` | One file for each page or tab, plus the frame around them (`chrome`), the first connection (`connect`), the boxes for editing something (`forms`, `policy`, `setups`), shared pieces (`parts`, `trends`), notifications (`notify`) and CSV files (`export`) |
+| `src/pages/` | One file for each page or tab, plus the frame around them (`chrome`), the first connection (`connect`), the boxes for editing something (`forms`, `policy`, `setups`), shared pieces (`parts`, `trends`), notifications (`notify`), the bar for updates (`updates`) and CSV files (`export`) |
 | `src/main.cpp` | The window, the drawing thread and the settings |
-| `src/version.h` | The app's name and version |
+| `src/version.h` | The app's name and version, and the repository its updates come from |
 | `tests/tests.cpp` | Everything that works without a window |
 
 For trying things out:
@@ -395,7 +437,10 @@ For trying things out:
 - `--size 1440x900` sets the size of the window's inside.
 - `--script "wait 2; view wifi; shot wifi.png; quit"` plays steps into the window
   while it stays behind the others. The pictures here are made that way. Such a run
-  starts without your settings and leaves none behind; `--keep` makes it use them.
+  starts without your settings and leaves none behind; `--keep` makes it use them. It
+  doesn't ask GitHub for anything either.
+- `--updates http://127.0.0.1:8080` asks a server on this PC instead of GitHub, for
+  trying out an update. It has to answer the same paths.
 
 ## Licence
 

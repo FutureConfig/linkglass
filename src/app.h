@@ -40,6 +40,7 @@ struct Settings {
   bool refused = false;  // the console no longer takes the key
   bool changes = false;  // changing things on the console is allowed; each change is confirmed all the same
   int tell = TELL_INTERNET | TELL_DEVICES | TELL_LINKS | TELL_THREATS;
+  bool updates = true;   // look for a new version of the app by itself
   WINDOWPLACEMENT place{};
   bool placed = false;
 };
@@ -342,6 +343,7 @@ using Rows = std::vector<std::vector<std::string>>;
 /** A small button that writes a table to a CSV file, ending at `right`. `make` gives the headings and then the lines, and is only asked once it is clicked. Returns where the button begins.
     For a list that comes in bit by bit, `ready` asks for the rest and says how much of it is there, from 0 to 1. The file is written when all of it is. */
 float exportButton(float right, float cy, const std::string& name, const std::function<Rows()>& make, const std::function<float()>& ready = nullptr);
+bool exporting();  // from the click on one until its file is written
 std::string stamp(double t);   // "2026-12-24 14:05:09" for a file; nothing for 0
 std::string megabits(double bytesPerSecond);  // "12.34" for a file
 /** What a file says about clients, and about ports. */
@@ -363,6 +365,20 @@ void notifyTest();       // shows one to see what they look like
 int notificationsOff();  // 1: turned off in Windows for this app, 2: for all of them
 void letNotify();        // an automated run shows none without this
 constexpr UINT WM_APP_FRONT = WM_APP + 2;  // someone clicked one: the window should come to the front
+
+// ---- new versions of the app ---------------------------------------------------------------------------
+/** Makes ready to look for them, also `byItself` if the settings allow that. `standIn`: where instead of GitHub, for tests. `was`: the version this one has just replaced. */
+void startUpdates(bool byItself, const std::string& standIn, const std::string& was);
+void stopUpdates();
+/** Starts the version that updates() has announced, at the very end of this one. */
+void startNewVersion(int show);
+/** The drawing thread calls this all the time, also while nobody can see the window. True: a new version is in place, and now is a good moment to start it. */
+bool updates();
+/** What there is to say about one, along the bottom of the window. It takes its room from the area. */
+void updateBar(R& area);
+float updateBarH();
+/** The part of Settings about them. Returns its height. `close`: Settings is in the way of what was clicked. */
+float updateSettings(float x, float y, float w, bool& close);
 
 /** Places what a page is filtered by from left to right, in as many lines as it needs. */
 struct Shelf {
@@ -443,10 +459,13 @@ struct Choice {
     To pick `several`, the list stays open until it is dismissed: each click calls `took`, which picks the one or lets go of it, and then `make` again. */
 void choose(const R& anchor, std::string_view hint, std::function<std::vector<Choice>(const std::string&)> make, std::function<void(const std::string&)> took, bool several = false);
 bool overlayOpen();
+bool confirming();   // the box that asks before a change is open
+bool telling();      // how a change went, or what became of a file, is still to be read at the bottom of the window
 int overlayLayer();  // the one that gets the input: 0 the page, 1 a box over it, 2 a list over both
 void overlays();
 float headerTools(float right, float cy);
 void connectPage(const R& r);
+bool connecting();  // a key has been entered there: the console shows it only once
 
 void overview(const R& r);
 void devicePage(const R& r);

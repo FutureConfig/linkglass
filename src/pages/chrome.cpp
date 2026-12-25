@@ -691,17 +691,18 @@ void confirmOver() {
   const float ow = std::max(86.f, buttonW(other));
   if (button({right - ow, by, ow, 34}, other) || key(VK_ESCAPE) || (!(form && g_confirm.used) && dismissed(box))) g_over = Over::None, dirty(2);
 }
+struct Note {
+  double at;  // when it came to this, which also tells them apart
+  bool under;
+  int mark;
+  std::string text;
+  double stay, since = 0;
+};
+std::vector<Note> g_notes;
+double g_noted = 0;  // how far the last change was
 /** How the last changes went, for a moment each. What a box says about its own change isn't said twice. */
 void notice() {
-  struct Note {
-    double at;  // when it came to this, which also tells them apart
-    bool under;
-    int mark;
-    std::string text;
-    double stay, since = 0;
-  };
-  static std::vector<Note> notes;
-  static double last = 0;
+  std::vector<Note>& notes = g_notes;
   const auto c = live ? live->changing() : nullptr;
   {
     static double count = 0;
@@ -709,20 +710,20 @@ void notice() {
     for (auto& [text, how] : g_news) notes.push_back({count -= 1, false, how, std::move(text), how ? 12. : 5.});
     g_news.clear();
   }
-  if (c && c->at != last) {
-    last = c->at;
-    std::erase_if(notes, [](const Note& x) { return x.under; });  // that one has come further
+  if (!c || c->at != g_noted) std::erase_if(notes, [](const Note& x) { return x.under; });  // that one has come further, or its console is gone
+  if (c && c->at != g_noted) {
+    g_noted = c->at;
     // What was done, and what the console said about it: a warning can come with a change that was made.
     const bool done = c->phase == net::Changing::Done, clean = done && c->text.empty();
-    if (under(*c)) notes.push_back({last, true, 0, net::named(*N, c->what, net::underWay(c->what, false)), 1e9});
-    else notes.push_back({last, false, c->phase == net::Changing::Failed ? 2 : clean ? 0 : 1, done && c->works ? c->noted + (clean ? "" : ". " + c->text) : net::named(*N, c->what, c->text), clean ? 5. : 20.});
+    if (under(*c)) notes.push_back({g_noted, true, 0, net::named(*N, c->what, net::underWay(c->what, false)), 1e9});
+    else notes.push_back({g_noted, false, c->phase == net::Changing::Failed ? 2 : clean ? 0 : 1, done && c->works ? c->noted + (clean ? "" : ". " + c->text) : net::named(*N, c->what, c->text), clean ? 5. : 20.});
   }
   std::erase_if(notes, [](const Note& x) { return x.at == g_told || (x.since && now() - x.since > x.stay); });
   const bool above = g_over == Over::Confirm && g_confirm.bottom > G.H - 70;  // they would hide the buttons of a box that comes down this far
-  float y = above ? 22 : G.H - 22;
+  float y = above ? 22 : G.H - 22 - updateBarH();
   for (size_t i = notes.size(); i-- > 0;) {  // the latest at the edge, and those from before next to it
     Note& x = notes[i];
-    if (x.at == last && g_over == Over::Confirm && g_confirm.sent) continue;
+    if (x.at == g_noted && g_over == Over::Confirm && g_confirm.sent) continue;
     if (!x.since) x.since = now();
     moving();
     const double age = now() - x.since;
@@ -741,17 +742,20 @@ void notice() {
 }
 
 // ---- Settings --------------------------------------------------------------------------------------------------
+Scroll g_settingsScroll;
 void settingsOver() {
-  const float w = 560, h = N->demo ? 378.f : 570.f;
-  const R box{(G.W - w) / 2, std::max(20.f, (G.H - h) / 2 - 20), w, h};
+  static float all = 560;  // how high it is under its title, as it was drawn last
+  const float w = 560, h = std::min(68 + all, G.H - 40);
+  const R box{(G.W - w) / 2, std::max(20.f, (G.H - h) / 2 - 20), w, h}, part{box.x + 1, box.y + 60, w - 2, h - 61};
   shadow(box, 14, 30, 0.9f);
   card(box, 14, col(pal::panel), col(0x2A3348));
   const float x = box.x + 26, vx = box.x + 150, rw = box.r() - 26 - vx;
-  float y = box.y + 22;
-  text(x, y, F_MED, col(pal::text), "Settings");
+  text(x, box.y + 22, F_MED, col(pal::text), "Settings");
   const float cw = buttonW("Close");
-  if (button({box.r() - 20 - cw, y - 4, cw, 32}, "Close")) g_over = Over::None;
-  y += 46;
+  if (button({box.r() - 20 - cw, box.y + 18, cw, 32}, "Close")) g_over = Over::None;
+  pushClip(part);
+  const float first = box.y + 68 - scroll(g_settingsScroll, part, all + 7);
+  float y = first;
   auto line = [&](const char* name) { text(x, y, F_BODY, col(pal::dim), name); };
 
   line("Console");
@@ -802,6 +806,12 @@ void settingsOver() {
     }
     y += 36;
   }
+  if (*APP_REPO) {
+    line("Updates");
+    bool close = false;
+    y += updateSettings(vx, y, rw, close) + 19;
+    if (close) g_over = Over::None;
+  }
   line("Shortcuts");
   static const std::pair<const char*, const char*> keys[] = {{"Ctrl K", "Search"}, {"F5", "Refresh"}, {"Esc", "Back"}, {"Ctrl 1 to 0", "Open a page"}};
   for (int i = 0; i < 4; i++) {
@@ -815,7 +825,9 @@ void settingsOver() {
   y += 24;
   para({vx, y, rw, 90}, F_BODY, col(pal::dim), "Nothing on the console is changed without your confirmation.", 19);
   y += 26;
-  para({vx, y, rw, 60}, F_SMALL, col(pal::soft), "Not made, endorsed or supported by Ubiquiti. UniFi is a trademark of Ubiquiti Inc.", 17);
+  y += para({vx, y, rw, 60}, F_SMALL, col(pal::soft), "Not made, endorsed or supported by Ubiquiti. UniFi is a trademark of Ubiquiti Inc.", 17) + 22;
+  popClip();
+  if (std::abs(y - first - all) > 0.5f) all = y - first, moving();
   if (key(VK_ESCAPE) || dismissed(box)) g_over = Over::None;
 }
 }  // namespace
@@ -846,8 +858,14 @@ void ask(const net::Change& c, Form form, bool enter, float w) {
   g_confirm = {c, false, now() + 0.35, net::question(*N, c), {}, std::move(form), enter, w};
   open(Over::Confirm);
 }
-void openSettings() { open(Over::Settings); }
+void openSettings() { g_settingsScroll = {}, open(Over::Settings); }
 bool overlayOpen() { return overlayLayer() != 0; }
+bool confirming() { return g_over == Over::Confirm; }
+bool telling() {
+  const auto c = live ? live->changing() : nullptr;
+  std::lock_guard<std::mutex> lk(g_newsMu);
+  return !g_notes.empty() || !g_news.empty() || (c && c->at != g_noted);
+}
 int overlayLayer() { return g_choosing ? 2 : g_over != Over::None; }
 void overlays() {
   // A tap goes down and up at once, and isn't meant for what it opened as well.
